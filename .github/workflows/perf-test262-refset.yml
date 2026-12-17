@@ -1,0 +1,43 @@
+name: Perf Test262 refset build
+
+# Builds a new pinned reference set (docs/perf/test262-refset.txt) on the
+# measurement platform. Dispatch-only: a refset version is a deliberate instrument
+# change, never a side effect. Uploads the file as an artifact; committing it,
+# with the version's rationale, is a human step.
+on:
+  workflow_dispatch:
+    inputs:
+      reps:
+        description: 'Full runs to intersect (each ~12.5 min)'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Test262 corpus
+        uses: actions/cache@v4
+        with:
+          path: test262
+          key: test262-${{ hashFiles('.test262-rev') }}
+          restore-keys: test262-
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the refset
+        env:
+          REPS: ${{ github.event.inputs.reps }}
+        run: |
+          set -euo pipefail
+          ./setup-test262.sh
+          scripts/test262-refset-build.sh "${RUNNER_TEMP}/test262-refset.txt" "${REPS:-3}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test262-refset
+          path: ${{ runner.temp }}/test262-refset.txt
