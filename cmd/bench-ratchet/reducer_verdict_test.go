@@ -53,20 +53,23 @@ func TestReducerChoiceChangesRegressionVerdict(t *testing.T) {
 		t.Fatalf("aggregated ratio_to_anchor = %.4f, want %.4f (min-reduced)", got, wantMinRatio)
 	}
 
+	// The fork judges the pkg/vm family on raw ns/op, not ratio_to_anchor (A10,
+	// see judgeMetric), so each entry carries both; the verdict flip holds on either.
+	//
 	// 2. Accepted baseline = the lower envelope (min). Same machine => no fingerprint warning.
 	baseline := Baseline{
 		Machine:    curMin.Machine,
-		Reducer:    curMin.Reducer,
+		Method:     curMin.Method,
 		Anchor:     AnchorRecord{NSPerOp: minOf(anchor)},
-		Benchmarks: map[string]BenchmarkEntry{famKey: {RatioToAnchor: wantMinRatio}},
+		Benchmarks: map[string]BenchmarkEntry{famKey: {RatioToAnchor: wantMinRatio, NSPerOp: minOf(family)}},
 	}
 
 	// 3. Same samples, mean reducer: the ratio inflates past budget.
 	curMean := Baseline{
 		Machine:    curMin.Machine,
-		Reducer:    curMin.Reducer,
+		Method:     curMin.Method,
 		Anchor:     AnchorRecord{NSPerOp: meanOf(anchor)},
-		Benchmarks: map[string]BenchmarkEntry{famKey: {RatioToAnchor: meanOf(family) / meanOf(anchor)}},
+		Benchmarks: map[string]BenchmarkEntry{famKey: {RatioToAnchor: meanOf(family) / meanOf(anchor), NSPerOp: meanOf(family)}},
 	}
 
 	// 4. Drive the real regression check. Reducer choice alone flips the verdict.
