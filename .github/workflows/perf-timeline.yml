@@ -48,6 +48,13 @@ on:
   # Manual backfill: dispatch once per historical commit to fill the timeline.
   # Snapshot identity is derived from the checked-out HEAD (sha + commit time),
   # so the rest of the job is commit-agnostic.
+  # The Test262 macro runs nightly, not per push. Since upstream b6f100f1 the
+  # runner executes every test in both sloppy and strict mode, so one rep takes
+  # ~12.5 min and the three the reducer needs no longer fit a per-push job. A push
+  # still snapshots the micro and Octane families; the nightly run measures main's
+  # head with the macro added.
+  schedule:
+    - cron: '17 9 * * *'
   workflow_dispatch:
     inputs:
       ref:
@@ -69,7 +76,9 @@ jobs:
   snapshot:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A push skips the Test262 macro and fits in 30; three macro reps need ~40 on
+    # top of the ~15-min micro capture.
+    timeout-minutes: ${{ github.event_name == 'push' && 30 || 75 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -195,9 +204,10 @@ jobs:
 
       # Corpus for the Test262 macro series (see "Add Test262 macro" below).
       # Keyed on the checked-out ref's .test262-rev; setup-test262.sh re-pins as needed.
-      # Unconditional on this fork: the dashboard timeline wants a point per
-      # snapshot, where upstream gates the macro behind [perf-test262].
+      # Skipped on push: the macro runs nightly and on dispatch (see `on:`).
+      # Upstream gates it behind [perf-test262] instead.
       - name: Cache Test262 corpus
+        if: github.event_name != 'push'
         uses: actions/cache@v4
         with:
           path: test262
@@ -286,7 +296,7 @@ jobs:
           # historical commits successfully and then threw all five away.
           if jq -e '.method.reducer and .method.count and .method.benchtime' "${out}" >/dev/null 2>&1; then
             echo "method: $(jq -c '.method' "${out}")"
-          elif [ "${{ github.event_name }}" = "push" ]; then
+          elif [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
             echo "::error::bench-ratchet wrote no method provenance" >&2
             exit 1
           else
@@ -304,7 +314,7 @@ jobs:
           # one predating CorpusAt cannot record what it was handed.
           if jq -e '.method.corpus.files_hash' "${out}" >/dev/null 2>&1; then
             echo "corpus: $(jq -c '.method.corpus' "${out}")"
-          elif [ "${{ github.event_name }}" = "push" ]; then
+          elif [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
             echo "::error::snapshot records no corpus — the overlay did not reach the measurement" >&2
             exit 1
           else
@@ -321,6 +331,7 @@ jobs:
       # commits needs scripts/macro-test262.sh grafted in — they don't ship it.
       # Unconditional here; upstream gates this on [perf-test262].
       - name: Add Test262 macro to snapshot
+        if: github.event_name != 'push'
         continue-on-error: true
         env:
           PER_TEST_TIMEOUT: 1.2s
