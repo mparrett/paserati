@@ -13,40 +13,51 @@ type Realm struct {
 	globalsFromGlobalObject map[uint16]bool // Track globals read from GlobalObject
 
 	// Built-in prototypes
-	ObjectPrototype                   Value
-	FunctionPrototype                 Value
-	ArrayPrototype                    Value
-	StringPrototype                   Value
-	NumberPrototype                   Value
-	BigIntPrototype                   Value
-	BooleanPrototype                  Value
-	RegExpPrototype                   Value
-	MapPrototype                      Value
-	SetPrototype                      Value
-	WeakMapPrototype                  Value
-	WeakSetPrototype                  Value
-	WeakRefPrototype                  Value
-	GeneratorPrototype                Value
-	AsyncGeneratorPrototype           Value
-	IteratorPrototype                 Value // %Iterator.prototype% - base for all iterators
-	IteratorHelperPrototype           Value // %IteratorHelperPrototype% - for iterator helper objects
-	WrapForValidIteratorPrototype     Value // For Iterator.from() wrapped iterators
-	ArrayIteratorPrototype            Value
-	MapIteratorPrototype              Value
-	SetIteratorPrototype              Value
-	StringIteratorPrototype           Value
-	RegExpStringIteratorPrototype     Value
-	PromisePrototype                  Value
-	ErrorPrototype                    Value
-	TypeErrorPrototype                Value
-	ReferenceErrorPrototype           Value
-	SyntaxErrorPrototype              Value
-	RangeErrorPrototype               Value
-	URIErrorPrototype                 Value
-	EvalErrorPrototype                Value
-	AggregateErrorPrototype           Value
-	SymbolPrototype                   Value
-	DatePrototype                     Value
+	ObjectPrototype               Value
+	FunctionPrototype             Value
+	ArrayPrototype                Value
+	StringPrototype               Value
+	NumberPrototype               Value
+	BigIntPrototype               Value
+	BooleanPrototype              Value
+	RegExpPrototype               Value
+	MapPrototype                  Value
+	SetPrototype                  Value
+	WeakMapPrototype              Value
+	WeakSetPrototype              Value
+	WeakRefPrototype              Value
+	FinalizationRegistryPrototype Value
+	IntlSegmenterPrototype        Value // %Intl.Segmenter.prototype%
+	IntlNumberFormatPrototype     Value // %Intl.NumberFormat.prototype%
+	IntlDateTimeFormatPrototype   Value // %Intl.DateTimeFormat.prototype%
+	IntlCollatorPrototype         Value // %Intl.Collator.prototype%
+	IntlPluralRulesPrototype      Value // %Intl.PluralRules.prototype%
+	IntlListFormatPrototype       Value // %Intl.ListFormat.prototype%
+	GeneratorPrototype            Value
+	AsyncGeneratorPrototype       Value
+	AsyncIteratorPrototype        Value
+	IteratorPrototype             Value // %Iterator.prototype% - base for all iterators
+	IteratorHelperPrototype       Value // %IteratorHelperPrototype% - for iterator helper objects
+	WrapForValidIteratorPrototype Value // For Iterator.from() wrapped iterators
+	ArrayIteratorPrototype        Value
+	MapIteratorPrototype          Value
+	SetIteratorPrototype          Value
+	StringIteratorPrototype       Value
+	RegExpStringIteratorPrototype Value
+	PromisePrototype              Value
+	ErrorPrototype                Value
+	TypeErrorPrototype            Value
+	ReferenceErrorPrototype       Value
+	SyntaxErrorPrototype          Value
+	RangeErrorPrototype           Value
+	URIErrorPrototype             Value
+	EvalErrorPrototype            Value
+	AggregateErrorPrototype       Value
+	SuppressedErrorPrototype      Value
+	DisposableStackPrototype      Value
+	AsyncDisposableStackPrototype Value
+	SymbolPrototype               Value
+	DatePrototype                 Value
 
 	// TypedArray prototypes
 	TypedArrayPrototype        Value // Abstract %TypedArray%.prototype
@@ -57,6 +68,7 @@ type Realm struct {
 	Uint16ArrayPrototype       Value
 	Uint32ArrayPrototype       Value
 	Int32ArrayPrototype        Value
+	Float16ArrayPrototype      Value
 	Float32ArrayPrototype      Value
 	Float64ArrayPrototype      Value
 	BigInt64ArrayPrototype     Value
@@ -71,12 +83,13 @@ type Realm struct {
 	AsyncGeneratorFunctionPrototype Value // %AsyncGeneratorFunction.prototype%
 
 	// Constructors (cached for instanceof checks and error creation)
-	ErrorConstructor            Value
-	TypedArrayConstructor       Value // Abstract %TypedArray% constructor
-	AsyncFunctionConstructor    Value
-	ArrayConstructor            Value
-	ObjectConstructor           Value
-	FunctionConstructor         Value
+	ErrorConstructor         Value
+	TypedArrayConstructor    Value // Abstract %TypedArray% constructor
+	AsyncFunctionConstructor Value
+	ArrayConstructor         Value
+	ObjectConstructor        Value
+	FunctionConstructor      Value
+	PromiseConstructor       Value
 
 	// Well-known symbols
 	SymbolIterator           Value
@@ -93,6 +106,7 @@ type Realm struct {
 	SymbolUnscopables        Value
 	SymbolAsyncIterator      Value
 	SymbolDispose            Value
+	SymbolAsyncDispose       Value
 
 	// Symbol registry for Symbol.for()
 	SymbolRegistry map[string]Value
@@ -100,8 +114,17 @@ type Realm struct {
 	// Intrinsic functions
 	ThrowTypeErrorFunc Value // %ThrowTypeError% - for strict mode arguments.callee/caller
 
-	// Module system (per-realm)
-	ModuleContexts map[string]*ModuleContext
+	// Module system (per-realm). Module records, namespaces and the bindings
+	// of every module's top level belong to the realm that evaluated them, as
+	// in the spec; only parsing, checking and compiling are shared (they live
+	// in the session's module loader). Evaluating a module in a realm runs a
+	// private instance of its compiled chunk. The VM works on the current
+	// realm's maps (see WithRealm).
+	ModuleContexts     map[string]*ModuleContext
+	deferredNamespaces map[string]Value
+	// realmExports holds, per module record, the export values a host module
+	// built for this realm (see RealmExporter).
+	realmExports map[ModuleRecord]map[string]Value
 
 	// Parent VM reference
 	vm *VM
@@ -119,6 +142,7 @@ func NewRealm(vm *VM, id int) *Realm {
 		Heap:                    NewHeap(64),
 		SymbolRegistry:          make(map[string]Value),
 		ModuleContexts:          make(map[string]*ModuleContext),
+		deferredNamespaces:      make(map[string]Value),
 		globalsFromGlobalObject: make(map[uint16]bool),
 	}
 }
@@ -154,6 +178,8 @@ func (r *Realm) InitializePrototypes() {
 	r.WeakMapPrototype = NewObject(r.ObjectPrototype)
 	r.WeakSetPrototype = NewObject(r.ObjectPrototype)
 	r.WeakRefPrototype = NewObject(r.ObjectPrototype)
+	r.FinalizationRegistryPrototype = NewObject(r.ObjectPrototype)
+	r.IntlSegmenterPrototype = NewObject(r.ObjectPrototype)
 	r.PromisePrototype = NewObject(r.ObjectPrototype)
 	r.ArrayBufferPrototype = NewObject(r.ObjectPrototype)
 	r.SharedArrayBufferPrototype = NewObject(r.ObjectPrototype)
@@ -168,6 +194,9 @@ func (r *Realm) InitializePrototypes() {
 	r.URIErrorPrototype = NewObject(r.ErrorPrototype)
 	r.EvalErrorPrototype = NewObject(r.ErrorPrototype)
 	r.AggregateErrorPrototype = NewObject(r.ErrorPrototype)
+	r.SuppressedErrorPrototype = NewObject(r.ErrorPrototype)
+	r.DisposableStackPrototype = NewObject(r.ObjectPrototype)
+	r.AsyncDisposableStackPrototype = NewObject(r.ObjectPrototype)
 
 	// TypedArray prototypes - inherit from Object.prototype
 	// (TypedArrayPrototype is set up later by initializers)
@@ -179,6 +208,7 @@ func (r *Realm) InitializePrototypes() {
 	r.Uint16ArrayPrototype = NewObject(r.TypedArrayPrototype)
 	r.Uint32ArrayPrototype = NewObject(r.TypedArrayPrototype)
 	r.Int32ArrayPrototype = NewObject(r.TypedArrayPrototype)
+	r.Float16ArrayPrototype = NewObject(r.TypedArrayPrototype)
 	r.Float32ArrayPrototype = NewObject(r.TypedArrayPrototype)
 	r.Float64ArrayPrototype = NewObject(r.TypedArrayPrototype)
 	r.BigInt64ArrayPrototype = NewObject(r.TypedArrayPrototype)
@@ -197,7 +227,8 @@ func (r *Realm) InitializePrototypes() {
 	// Generator prototypes
 	r.GeneratorPrototype = NewObject(r.IteratorPrototype)
 	r.GeneratorFunctionPrototype = NewObject(r.FunctionPrototype)
-	r.AsyncGeneratorPrototype = NewObject(r.ObjectPrototype)
+	r.AsyncIteratorPrototype = NewObject(r.ObjectPrototype)
+	r.AsyncGeneratorPrototype = NewObject(r.AsyncIteratorPrototype)
 	r.AsyncGeneratorFunctionPrototype = NewObject(r.FunctionPrototype)
 	r.AsyncFunctionPrototype = NewObject(r.FunctionPrototype)
 
@@ -205,23 +236,34 @@ func (r *Realm) InitializePrototypes() {
 	r.GlobalObject = NewObject(r.ObjectPrototype).AsPlainObject()
 }
 
-// InitializeSymbols creates well-known symbols for this realm.
-// Each realm has its own set of symbols.
+// InitializeSymbols gives this realm the VM's single canonical set of
+// well-known symbols (see VM.ensureWellKnownSymbols) instead of minting
+// its own. Per ECMA-262 6.1.5.1, well-known symbols are shared by every
+// Realm of the same agent - a second Realm (e.g. one spun up by a host's
+// `vm.createContext()`) must resolve Symbol.replace, Symbol.iterator, etc.
+// to the exact same Symbol values the first Realm uses, or property
+// lookups keyed by one Realm's copy silently miss on an object whose
+// method was registered under another Realm's differently-identitied copy
+// (paserati#486: vm.createContext() permanently broke String.prototype.replace
+// process-wide because each Realm used to get its own distinct
+// Symbol.replace).
 func (r *Realm) InitializeSymbols() {
-	r.SymbolIterator = NewSymbol("Symbol.iterator")
-	r.SymbolToPrimitive = NewSymbol("Symbol.toPrimitive")
-	r.SymbolToStringTag = NewSymbol("Symbol.toStringTag")
-	r.SymbolHasInstance = NewSymbol("Symbol.hasInstance")
-	r.SymbolIsConcatSpreadable = NewSymbol("Symbol.isConcatSpreadable")
-	r.SymbolSpecies = NewSymbol("Symbol.species")
-	r.SymbolMatch = NewSymbol("Symbol.match")
-	r.SymbolMatchAll = NewSymbol("Symbol.matchAll")
-	r.SymbolReplace = NewSymbol("Symbol.replace")
-	r.SymbolSearch = NewSymbol("Symbol.search")
-	r.SymbolSplit = NewSymbol("Symbol.split")
-	r.SymbolUnscopables = NewSymbol("Symbol.unscopables")
-	r.SymbolAsyncIterator = NewSymbol("Symbol.asyncIterator")
-	r.SymbolDispose = NewSymbol("Symbol.dispose")
+	r.vm.ensureWellKnownSymbols()
+	r.SymbolIterator = r.vm.SymbolIterator
+	r.SymbolToPrimitive = r.vm.SymbolToPrimitive
+	r.SymbolToStringTag = r.vm.SymbolToStringTag
+	r.SymbolHasInstance = r.vm.SymbolHasInstance
+	r.SymbolIsConcatSpreadable = r.vm.SymbolIsConcatSpreadable
+	r.SymbolSpecies = r.vm.SymbolSpecies
+	r.SymbolMatch = r.vm.SymbolMatch
+	r.SymbolMatchAll = r.vm.SymbolMatchAll
+	r.SymbolReplace = r.vm.SymbolReplace
+	r.SymbolSearch = r.vm.SymbolSearch
+	r.SymbolSplit = r.vm.SymbolSplit
+	r.SymbolUnscopables = r.vm.SymbolUnscopables
+	r.SymbolAsyncIterator = r.vm.SymbolAsyncIterator
+	r.SymbolDispose = r.vm.SymbolDispose
+	r.SymbolAsyncDispose = r.vm.SymbolAsyncDispose
 }
 
 // GetGlobal retrieves a global variable by name from this realm.

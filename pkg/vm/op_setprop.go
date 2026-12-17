@@ -2,10 +2,55 @@ package vm
 
 import (
 	"fmt"
-	"strconv"
 )
 
 const debugOpSetProp = false
+
+// throwFromCallError turns an error returned by vm.Call into an in-flight VM
+// exception. An ExceptionError already carries a JS value, so it is re-thrown
+// as-is; anything else is a Go-level failure and gets wrapped in a JS Error
+// first. Callers should `return false, InterpretRuntimeError, Undefined`
+// immediately after calling this.
+//
+// The same logic appears inline at ~11 other call sites across this package.
+// This is deliberately NOT a refactor of those - it exists so the two
+// primitive-base paths in opSetProp below, which previously had no error
+// handling at all, can propagate without another 35-line copy each.
+func (vm *VM) throwFromCallError(err error) {
+	if ee, ok := err.(ExceptionError); ok {
+		vm.throwException(ee.GetExceptionValue())
+		return
+	}
+	var excVal Value
+	if errCtor, ok := vm.GetGlobal("Error"); ok {
+		if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
+			excVal = res
+		}
+	}
+	if excVal.Type() == 0 {
+		eo := NewObject(vm.ErrorPrototype).AsPlainObject()
+		eo.SetOwn("name", NewString("Error"))
+		eo.SetOwn("message", NewString(err.Error()))
+		excVal = NewValueFromPlainObject(eo)
+	}
+	vm.throwException(excVal)
+}
+
+// setSideTableProp is ordinary [[Set]] of a string key on a value whose own
+// properties live in its OwnPropertiesTable side table: an accessor on the
+// [[Prototype]] chain wins, otherwise the write goes through setOwnChecked
+// (writability, extensibility, own accessors). The Map/Set/Promise/RegExp
+// cases below open-code the same sequence.
+func (vm *VM) setSideTableProp(objVal *Value, propName string, valueToSet *Value) (bool, InterpretResult, Value) {
+	if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.PrototypeOf(*objVal), propName, objVal, valueToSet); handled {
+		return ok, status, val
+	}
+	props := EnsureOwnPropertiesTable(*objVal)
+	if props == nil {
+		return true, InterpretOK, *valueToSet
+	}
+	return vm.setOwnChecked(props, propName, *objVal, *valueToSet)
+}
 
 func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Value) (bool, InterpretResult, Value) {
 	if debugOpSetProp {
@@ -33,8 +78,15 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			return false, InterpretRuntimeError, Undefined
 		}
 
-		// Check if handler has a set trap (per spec: GetMethod returns undefined for null/undefined)
-		setTrap, ok := proxy.handler.AsPlainObject().GetOwn("set")
+		// Check if handler has a set trap. GetMethod(handler, "set") per
+		// spec: an inherited trap counts, not just an own one -
+		// getInheritedGeneric (not getOwnGeneric) for the same reason
+		// proxyGetTrap replaced a bare handler.AsPlainObject().GetOwn(...)
+		// at the other trap call sites in this package; unlike proxyGetTrap,
+		// getInheritedGeneric also covers the full range of handler kinds
+		// getOwnGeneric already did (Array, Closure, Function, ...), not
+		// just TypeObject/TypeDictObject.
+		setTrap, ok := vm.getInheritedGeneric(proxy.handler, "set")
 		if ok && setTrap.Type() != TypeUndefined && setTrap.Type() != TypeNull {
 			// Validate trap is callable
 			if !setTrap.IsCallable() {
@@ -85,7 +137,8 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			// ECMAScript 10.5.9 invariant validation
 			if !result.IsFalsey() {
 				target := proxy.target
-				if targetObj := target.AsPlainObject(); targetObj != nil {
+				if target.Type() == TypeObject {
+					targetObj := target.AsPlainObject()
 					// Check for non-configurable target properties
 					if g, s, _, c, isAccessor := targetObj.GetOwnAccessor(propName); isAccessor {
 						// Accessor property invariant
@@ -161,14 +214,17 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 					}
 				}
 				// Numeric index
-				if idx, err := strconv.Atoi(propName); err == nil && idx >= 0 {
+				if idx, ok := tryParseArrayIndex(propName); ok {
 					arr.Set(idx, *valueToSet)
 					return true, InterpretOK, *valueToSet
 				}
 				return true, InterpretOK, *valueToSet
 			} else {
-				// For other types, just return the value
-				return true, InterpretOK, *valueToSet
+				// Any other target (functions, class constructors, typed
+				// arrays, ...): its own ordinary [[Set]]. The receiver is
+				// the target rather than the proxy, which differs only for
+				// a setter reached on the target's chain.
+				return vm.opSetProp(ip, &target, propName, valueToSet)
 			}
 		}
 	}
@@ -178,6 +234,11 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		po := AsPlainObject(*objVal)
 		// Module Namespace Exotic Object [[Set]] behavior (ECMAScript 10.4.6.9)
 		if po != nil && po.IsModuleNamespace() {
+			// [[Set]] always returns false; PutValue throws only in strict
+			// code (a sloppy script can reach a namespace via import()).
+			if !vm.IsInStrictMode() {
+				return true, InterpretOK, *valueToSet
+			}
 			vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s' of object '[object Module]'", propName))
 			return false, InterpretRuntimeError, Undefined
 		}
@@ -193,22 +254,20 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			if globalIdx, exists := vm.heap.nameToIndex[propName]; exists {
 				// Check if the property is writable before updating
 				// Global constants like undefined, NaN, Infinity are non-writable
-				for _, f := range po.shape.fields {
-					if f.keyKind == KeyKindString && f.name == propName {
-						if !f.writable {
-							// Property is non-writable
-							// In strict mode, throw TypeError; in non-strict mode, silently fail
-							if vm.IsInStrictMode() {
-								err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
-								if excErr, ok := err.(ExceptionError); ok {
-									vm.throwException(excErr.GetExceptionValue())
-									return false, InterpretRuntimeError, Undefined
-								}
+				if i := po.shape.lookupStringField(propName); i >= 0 {
+					f := po.shape.fields[i]
+					if !f.writable {
+						// Property is non-writable
+						// In strict mode, throw TypeError; in non-strict mode, silently fail
+						if vm.IsInStrictMode() {
+							err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
+							if excErr, ok := err.(ExceptionError); ok {
+								vm.throwException(excErr.GetExceptionValue())
+								return false, InterpretRuntimeError, Undefined
 							}
-							// Non-strict mode: silently succeed without modifying
-							return true, InterpretOK, *valueToSet
 						}
-						break
+						// Non-strict mode: silently succeed without modifying
+						return true, InterpretOK, *valueToSet
 					}
 				}
 				// Update existing global in heap AND the PlainObject
@@ -235,7 +294,7 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 	case TypeFunction:
 		fn := AsFunction(*objVal)
 		if fn.Properties == nil {
-			fn.Properties = NewObject(Undefined).AsPlainObject()
+			fn.Properties = newPropertiesTable()
 		}
 		// Check for accessor property with a setter first (BEFORE prototype lookup)
 		// User-defined static setters named "arguments" or "caller" are allowed
@@ -250,6 +309,14 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 				return false, InterpretRuntimeError, Undefined
 			}
 			return true, InterpretOK, *valueToSet
+		}
+		// Check the function's *custom* [[Prototype]] chain (set via
+		// Object.setPrototypeOf) for an inherited accessor setter — e.g.
+		// chalk's `level` setter defined on a Function-typed prototype.
+		if propName != "prototype" && fn.Prototype.Type() != TypeNull && fn.Prototype.Type() != TypeUndefined {
+			if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(fn.Prototype, propName, objVal, valueToSet); handled {
+				return ok, status, val
+			}
 		}
 		// Check Function.prototype for inherited accessor properties (e.g., caller, arguments)
 		// Only for strict/arrow/generator/async functions; sloppy regular functions allow setting caller/arguments
@@ -269,12 +336,26 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			return true, InterpretOK, *valueToSet
 		}
 		if propName == "prototype" {
-			// Check if prototype already exists and is non-writable
-			if fn.Properties != nil {
-				if _, w, _, _, exists := fn.Properties.GetOwnDescriptor("prototype"); exists && !w {
+			// "prototype" can be non-writable (a class constructor's, or any
+			// function's after Object.freeze), and the properties table can be
+			// non-extensible before "prototype" has been materialized at all.
+			// Both reject the write - silently in sloppy mode, with a TypeError
+			// in strict mode.
+			if allowed, threw := vm.tableSetAllowed(fn.Properties, keyFromString("prototype"), "prototype"); !allowed {
+				if threw {
+					return false, InterpretRuntimeError, Undefined
+				}
+				// A class static field named "prototype" is a
+				// [[DefineOwnProperty]], which throws regardless of the
+				// surrounding code's strictness - and the compiler routes it
+				// through this opcode too. Until the two are distinguished,
+				// a class constructor throws either way; an ordinary function
+				// gets the sloppy-mode silent rejection.
+				if fn.IsClassConstructor {
 					vm.ThrowTypeError("Cannot assign to read only property 'prototype' of function")
 					return false, InterpretRuntimeError, Undefined
 				}
+				return true, InterpretOK, *valueToSet
 			}
 			// Per ECMAScript:
 			// - Class constructors: prototype is {writable: false, enumerable: false, configurable: false}
@@ -282,15 +363,14 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			e, c := false, false
 			w := !fn.IsClassConstructor // writable = true for regular functions, false for class constructors
 			fn.Properties.DefineOwnProperty("prototype", *valueToSet, &w, &e, &c)
-		} else {
-			fn.Properties.SetOwn(propName, *valueToSet)
+			return true, InterpretOK, *valueToSet
 		}
-		return true, InterpretOK, *valueToSet
+		return vm.setOwnChecked(fn.Properties, propName, *objVal, *valueToSet)
 	case TypeClosure:
 		closure := AsClosure(*objVal)
 		// Use closure's own Properties to avoid sharing with other closures using same FunctionObject
 		if closure.Properties == nil {
-			closure.Properties = NewObject(Undefined).AsPlainObject()
+			closure.Properties = newPropertiesTable()
 		}
 		// Check for accessor property with a setter first (BEFORE strict mode caller/arguments check)
 		// User-defined static setters named "arguments" or "caller" are allowed in classes
@@ -322,6 +402,14 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			}
 			return true, InterpretOK, *valueToSet
 		}
+		// Check the closure's *custom* [[Prototype]] chain (set via
+		// Object.setPrototypeOf) for an inherited accessor setter — e.g.
+		// chalk's `level` setter defined on a Function-typed prototype.
+		if propName != "prototype" && closure.GetProto().Type() != TypeNull && closure.GetProto().Type() != TypeUndefined {
+			if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(closure.GetProto(), propName, objVal, valueToSet); handled {
+				return ok, status, val
+			}
+		}
 		// Check Function.prototype for inherited accessor properties (e.g., caller, arguments)
 		// Only for strict/arrow/generator/async functions; sloppy regular functions allow setting caller/arguments
 		if closure.Fn.IsArrowFunction || closure.Fn.IsGenerator || closure.Fn.IsAsync || (closure.Fn.Chunk != nil && closure.Fn.Chunk.IsStrict) {
@@ -340,15 +428,26 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			return true, InterpretOK, *valueToSet
 		}
 		if propName == "prototype" {
-			// Check if prototype already exists and is non-writable
-			// Per ECMAScript, class constructors have prototype: {writable: false, configurable: false}
-			// Attempting to set it should throw TypeError
-			if closure.Properties != nil {
-				if _, w, _, _, exists := closure.Properties.GetOwnDescriptor("prototype"); exists && !w {
-					// Property exists and is not writable - throw TypeError
+			// "prototype" can be non-writable (a class constructor's, or any
+			// function's after Object.freeze), and the properties table can be
+			// non-extensible before "prototype" has been materialized at all.
+			// Both reject the write - silently in sloppy mode, with a TypeError
+			// in strict mode.
+			if allowed, threw := vm.tableSetAllowed(closure.Properties, keyFromString("prototype"), "prototype"); !allowed {
+				if threw {
+					return false, InterpretRuntimeError, Undefined
+				}
+				// A class static field named "prototype" is a
+				// [[DefineOwnProperty]], which throws regardless of the
+				// surrounding code's strictness - and the compiler routes it
+				// through this opcode too. Until the two are distinguished,
+				// a class constructor throws either way; an ordinary function
+				// gets the sloppy-mode silent rejection.
+				if closure.Fn.IsClassConstructor {
 					vm.ThrowTypeError("Cannot assign to read only property 'prototype' of function")
 					return false, InterpretRuntimeError, Undefined
 				}
+				return true, InterpretOK, *valueToSet
 			}
 			// Per ECMAScript:
 			// - Class constructors: prototype is {writable: false, enumerable: false, configurable: false}
@@ -356,10 +455,9 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			e, c := false, false
 			w := !closure.Fn.IsClassConstructor // writable = true for regular functions, false for class constructors
 			closure.Properties.DefineOwnProperty("prototype", *valueToSet, &w, &e, &c)
-		} else {
-			closure.Properties.SetOwn(propName, *valueToSet)
+			return true, InterpretOK, *valueToSet
 		}
-		return true, InterpretOK, *valueToSet
+		return vm.setOwnChecked(closure.Properties, propName, *objVal, *valueToSet)
 	case TypeNativeFunctionWithProps:
 		nfp := objVal.AsNativeFunctionWithProps()
 		if nfp != nil {
@@ -372,10 +470,9 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 				return true, InterpretOK, *valueToSet
 			}
 			if nfp.Properties == nil {
-				nfp.Properties = NewObject(Undefined).AsPlainObject()
+				nfp.Properties = newPropertiesTable()
 			}
-			nfp.Properties.SetOwn(propName, *valueToSet)
-			return true, InterpretOK, *valueToSet
+			return vm.setOwnChecked(nfp.Properties, propName, *objVal, *valueToSet)
 		}
 	case TypeNativeFunction:
 		nf := objVal.AsNativeFunction()
@@ -388,10 +485,9 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 				return true, InterpretOK, *valueToSet
 			}
 			if nf.Properties == nil {
-				nf.Properties = NewObject(Undefined).AsPlainObject()
+				nf.Properties = newPropertiesTable()
 			}
-			nf.Properties.SetOwn(propName, *valueToSet)
-			return true, InterpretOK, *valueToSet
+			return vm.setOwnChecked(nf.Properties, propName, *objVal, *valueToSet)
 		}
 	}
 
@@ -402,12 +498,7 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		}
 		bf := objVal.AsBoundFunction()
 		if bf.Properties != nil {
-			// Check if property exists and is non-writable (e.g., "length", "name")
-			if _, w, _, _, found := bf.Properties.GetOwnDescriptor(propName); found && !w {
-				// Non-writable: silently fail in sloppy mode
-				return true, InterpretOK, *valueToSet
-			}
-			bf.Properties.SetOwn(propName, *valueToSet)
+			return vm.setOwnChecked(bf.Properties, propName, *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	}
@@ -434,6 +525,8 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 			proto = vm.BooleanPrototype
 		case TypeSymbol:
 			proto = vm.SymbolPrototype
+		case TypeBigInt:
+			proto = vm.BigIntPrototype
 		default:
 			// null, undefined, or other non-object types - throw TypeError
 			vm.ThrowTypeError(fmt.Sprintf("Cannot set property '%s' on %s", propName, objVal.TypeName()))
@@ -448,35 +541,73 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 				// Found a proxy in the chain - invoke its set trap
 				proxy := current.AsProxy()
 				if !proxy.Revoked {
-					if setTrap, ok := proxy.handler.AsPlainObject().GetOwn("set"); ok && setTrap.IsCallable() {
+					// getInheritedGeneric (not getOwnGeneric): GetMethod(handler,
+					// "set") per spec counts an inherited trap too - see the
+					// other "set" trap sites in this file for the full
+					// rationale.
+					if setTrap, ok := vm.getInheritedGeneric(proxy.handler, "set"); ok && setTrap.IsCallable() {
 						// Call the set trap: trap(target, property, value, receiver)
 						// receiver is the original primitive coerced to object
 						trapArgs := []Value{proxy.Target(), NewString(propName), *valueToSet, *objVal}
-						if _, err := vm.Call(setTrap, proxy.handler, trapArgs); err == nil {
-							return true, InterpretOK, *valueToSet
+						if _, err := vm.Call(setTrap, proxy.handler, trapArgs); err != nil {
+							// A throwing set trap must propagate, not be
+							// discarded. This used to fall through to the
+							// `continue walking` step below and then to the
+							// "no setter found - silently succeed" return at
+							// the bottom, so `"s".y = 1` with a throwing trap
+							// on String.prototype's [[Prototype]] reported
+							// success and swallowed the exception - while the
+							// identical shape on an object base threw
+							// correctly. Same false-success family as
+							// paserati#65.
+							vm.throwFromCallError(err)
+							return false, InterpretRuntimeError, Undefined
 						}
+						// Trap ran: the Proxy's [[Set]] governs, stop walking.
+						return true, InterpretOK, *valueToSet
 					}
 				}
 			}
-			if current.IsObject() {
+			if current.Type() == TypeObject {
 				po := current.AsPlainObject()
 				// Check for setter in the setters map
 				if po.setters != nil {
 					if setter, hasSetter := po.setters[propKeyHash]; hasSetter && setter.IsCallable() {
 						// Invoke setter with the primitive as 'this'
-						if _, err := vm.Call(setter, *objVal, []Value{*valueToSet}); err == nil {
-							return true, InterpretOK, *valueToSet
+						if _, err := vm.Call(setter, *objVal, []Value{*valueToSet}); err != nil {
+							// Propagate rather than discard - see the matching
+							// comment in the Proxy branch above. Falling
+							// through here also kept walking the prototype
+							// chain past a setter that had already run and
+							// thrown, instead of stopping at it.
+							vm.throwFromCallError(err)
+							return false, InterpretRuntimeError, Undefined
 						}
+						return true, InterpretOK, *valueToSet
 					}
 				}
 				current = po.prototype
+			} else if current.Type() == TypeProxy {
+				// Already handled above (set trap checked); continue walking
+				// past it via the generic [[Prototype]] step.
+				current = vm.prototypeOf(current)
+			} else if current.IsObject() {
+				// Non-PlainObject link (Array, DictObject, ...): this VM's
+				// model doesn't attach setters to those directly, so just
+				// keep walking the chain instead of stopping here.
+				current = vm.prototypeOf(current)
 			} else {
 				break
 			}
 		}
 
-		// No setter found - silently succeed (property assignment to temp object)
-		// The temp object is discarded, but the assignment "succeeds"
+		// No setter found: OrdinarySet with a primitive receiver fails
+		// (the receiver is not an object), which PutValue reports only in
+		// strict code. Sloppy code drops the write.
+		if vm.IsInStrictMode() {
+			vm.ThrowTypeError(fmt.Sprintf("Cannot create property '%s' on %s", propName, objVal.TypeName()))
+			return false, InterpretRuntimeError, Undefined
+		}
 		return true, InterpretOK, *valueToSet
 	}
 
@@ -533,12 +664,10 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		// Per ECMAScript 10.1.9 OrdinarySet: check receiver's own property first.
 		// If receiver has an own DATA property, skip prototype accessor walk entirely.
 		hasOwnDataProperty := false
-		for _, f := range po.shape.fields {
-			if f.keyKind == KeyKindString && f.name == propName {
-				if !f.isAccessor {
-					hasOwnDataProperty = true
-				}
-				break
+		if i := po.shape.lookupStringField(propName); i >= 0 {
+			f := po.shape.fields[i]
+			if !f.isAccessor {
+				hasOwnDataProperty = true
 			}
 		}
 
@@ -603,11 +732,34 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 
 			// Move up the prototype chain
 			protoVal := current.GetPrototype()
-			if !protoVal.IsObject() {
+			// Non-PlainObject prototypes (Array, Function, DictObject, ...) can't hold
+			// accessors via this shape-based lookup; stop walking rather than panic.
+			if protoVal.Type() != TypeObject {
 				break
 			}
 			current = protoVal.AsPlainObject()
 		}
+		// OrdinarySet: a key not owned by po and not found on the plain
+		// prototypes before a Proxy is the proxy's to set, with po as the
+		// receiver (its set trap, or the target's [[Set]]).
+		if ProxySetHook != nil && po.shape.lookupStringField(propName) < 0 {
+			if pv := plainChainProxyFor(po, keyFromString(propName)); pv.Type() == TypeProxy {
+				ok, err := ProxySetHook(vm, pv, propName, *valueToSet, *objVal)
+				if err != nil {
+					vm.throwFromCallError(err)
+					return false, InterpretRuntimeError, Undefined
+				}
+				if !ok && vm.IsInStrictMode() {
+					err := vm.NewTypeError(fmt.Sprintf("Cannot assign to property '%s'", propName))
+					if excErr, ok := err.(ExceptionError); ok {
+						vm.throwException(excErr.GetExceptionValue())
+						return false, InterpretRuntimeError, Undefined
+					}
+				}
+				return true, InterpretOK, *valueToSet
+			}
+		}
+
 		// Data property path
 		if debugOpSetProp {
 			fmt.Printf("[DEBUG opSetProp] No accessor found, using data property path\n")
@@ -615,23 +767,21 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 
 		// Check if property exists on object or prototype and is non-writable
 		propertyExists := false
-		for _, f := range po.shape.fields {
-			if f.keyKind == KeyKindString && f.name == propName {
-				propertyExists = true
-				if !f.writable {
-					// Property exists but is not writable
-					// In strict mode, throw TypeError; in non-strict mode, silently fail
-					if vm.IsInStrictMode() {
-						err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
-						if excErr, ok := err.(ExceptionError); ok {
-							vm.throwException(excErr.GetExceptionValue())
-							return false, InterpretRuntimeError, Undefined
-						}
+		if i := po.shape.lookupStringField(propName); i >= 0 {
+			f := po.shape.fields[i]
+			propertyExists = true
+			if !f.writable {
+				// Property exists but is not writable
+				// In strict mode, throw TypeError; in non-strict mode, silently fail
+				if vm.IsInStrictMode() {
+					err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
+					if excErr, ok := err.(ExceptionError); ok {
+						vm.throwException(excErr.GetExceptionValue())
+						return false, InterpretRuntimeError, Undefined
 					}
-					// Non-strict mode: silently succeed without modifying
-					return true, InterpretOK, *valueToSet
 				}
-				break
+				// Non-strict mode: silently succeed without modifying
+				return true, InterpretOK, *valueToSet
 			}
 		}
 
@@ -639,29 +789,27 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		// Per ECMAScript spec, you cannot shadow a non-writable property from prototype
 		if !propertyExists {
 			protoChain := po.GetPrototype()
-			for protoChain.IsObject() {
+			for protoChain.Type() == TypeObject {
 				protoObj := protoChain.AsPlainObject()
 				if protoObj == nil {
 					break
 				}
 				// Check if property exists on this prototype
-				for _, f := range protoObj.shape.fields {
-					if f.keyKind == KeyKindString && f.name == propName {
-						// Found property on prototype
-						if !f.isAccessor && !f.writable {
-							// Non-writable data property on prototype - cannot shadow it
-							// In strict mode, throw TypeError; in non-strict mode, silently fail
-							if vm.IsInStrictMode() {
-								err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
-								if excErr, ok := err.(ExceptionError); ok {
-									vm.throwException(excErr.GetExceptionValue())
-									return false, InterpretRuntimeError, Undefined
-								}
+				if i := protoObj.shape.lookupStringField(propName); i >= 0 {
+					f := protoObj.shape.fields[i]
+					// Found property on prototype
+					if !f.isAccessor && !f.writable {
+						// Non-writable data property on prototype - cannot shadow it
+						// In strict mode, throw TypeError; in non-strict mode, silently fail
+						if vm.IsInStrictMode() {
+							err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
+							if excErr, ok := err.(ExceptionError); ok {
+								vm.throwException(excErr.GetExceptionValue())
+								return false, InterpretRuntimeError, Undefined
 							}
-							// Non-strict mode: silently succeed without modifying
-							return true, InterpretOK, *valueToSet
 						}
-						break
+						// Non-strict mode: silently succeed without modifying
+						return true, InterpretOK, *valueToSet
 					}
 				}
 				protoChain = protoObj.GetPrototype()
@@ -685,11 +833,9 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 
 		// Update cache if shape didn't change (existing property)
 		// or if shape changed (new property added)
-		for _, field := range po.shape.fields {
-			if field.name == propName {
-				cache.updateCache(po.shape, propName, field.offset, field.isAccessor, field.writable)
-				break
-			}
+		if i := po.shape.lookupStringField(propName); i >= 0 {
+			field := po.shape.fields[i]
+			cache.updateCache(po.shape, propName, field.offset, field.isAccessor, field.writable)
 		}
 
 		// If shape changed significantly, we might want to invalidate related caches
@@ -708,65 +854,7 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 	}
 	switch objVal.Type() {
 	case TypeArray:
-		arr := objVal.AsArray()
-		if propName == "length" {
-			// Setting length truncates or expands the array
-			// First validate the length value per ECMAScript spec
-			// Use toPrimitive to handle Number objects like new Number(6)
-			primValue := vm.toPrimitive(*valueToSet, "number")
-			newLenFloat := primValue.ToFloat()
-			newLen := uint32(newLenFloat)
-			// Check if the value is a valid array length (non-negative integer < 2^32)
-			if newLenFloat != float64(newLen) || newLenFloat < 0 {
-				err := vm.NewRangeError("Invalid array length")
-				if excErr, ok := err.(ExceptionError); ok {
-					vm.throwException(excErr.GetExceptionValue())
-					return false, InterpretRuntimeError, Undefined
-				}
-			}
-			// Frozen arrays can't have length changed
-			if !arr.IsExtensible() {
-				// In strict mode, throw TypeError; in non-strict, silently fail
-				if vm.IsInStrictMode() {
-					err := vm.NewTypeError("Cannot assign to read only property 'length'")
-					if excErr, ok := err.(ExceptionError); ok {
-						vm.throwException(excErr.GetExceptionValue())
-						return false, InterpretRuntimeError, Undefined
-					}
-				}
-				return true, InterpretOK, *valueToSet // Silently fail in non-strict
-			}
-			arr.SetLength(int(newLen))
-		} else {
-			// Check if property exists
-			_, exists := arr.GetOwn(propName)
-			// Check if we're trying to add a new property to a non-extensible array
-			if !exists && !arr.IsExtensible() {
-				// In strict mode, throw TypeError; in non-strict, silently fail
-				if vm.IsInStrictMode() {
-					err := vm.NewTypeError(fmt.Sprintf("Cannot add property '%s', object is not extensible", propName))
-					if excErr, ok := err.(ExceptionError); ok {
-						vm.throwException(excErr.GetExceptionValue())
-						return false, InterpretRuntimeError, Undefined
-					}
-				}
-				return true, InterpretOK, *valueToSet // Silently fail in non-strict
-			}
-			// Frozen arrays also can't have existing properties changed
-			if exists && !arr.IsExtensible() {
-				// In strict mode, throw TypeError; in non-strict, silently fail
-				if vm.IsInStrictMode() {
-					err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
-					if excErr, ok := err.(ExceptionError); ok {
-						vm.throwException(excErr.GetExceptionValue())
-						return false, InterpretRuntimeError, Undefined
-					}
-				}
-				return true, InterpretOK, *valueToSet // Silently fail in non-strict
-			}
-			arr.SetOwn(propName, *valueToSet)
-		}
-		return true, InterpretOK, *valueToSet
+		return vm.arraySetNamed(objVal.AsArray(), objVal, propName, valueToSet)
 	case TypeDictObject:
 		if debugOpSetProp {
 			fmt.Printf("[DEBUG opSetProp] Fallback: TypeDictObject path\n")
@@ -787,39 +875,21 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		}
 		d.SetOwn(propName, *valueToSet)
 	case TypeArguments:
+		// Every key goes through the arguments object's [[Set]]: indices
+		// (write-through while mapped), length, callee (strict mode's is a
+		// throwing accessor), and named properties - with redefined
+		// attributes, freeze and preventExtensions respected (paserati#535).
 		argObj := objVal.AsArguments()
-		switch propName {
-		case "callee":
-			if argObj.IsStrict() {
-				// In strict mode, callee is a throwing accessor - setting throws TypeError
-				vm.ThrowTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-				if !vm.unwinding {
-					return true, InterpretOK, *valueToSet
-				}
+		if err := vm.argumentsSet(argObj, propName, *valueToSet, vm.IsInStrictMode()); err != nil {
+			if excErr, ok := err.(ExceptionError); ok {
+				vm.throwException(excErr.GetExceptionValue())
 				return false, InterpretRuntimeError, Undefined
 			}
-			// Store override in named props so reads check there first
-			argObj.SetNamedProp("callee", *valueToSet)
-		case "length":
-			// Store override in named props so reads check there first
-			argObj.SetNamedProp("length", *valueToSet)
-		default:
-			// Check for numeric string index
-			if idx, err := strconv.Atoi(propName); err == nil && idx >= 0 {
-				// For mapped arguments, write directly to the register
-				if idx < argObj.numMapped && argObj.mappedRegs != nil {
-					argObj.mappedRegs[idx] = *valueToSet
-				} else {
-					// Expand args array if needed
-					for len(argObj.args) <= idx {
-						argObj.args = append(argObj.args, Undefined)
-					}
-					argObj.args[idx] = *valueToSet
-				}
-			} else {
-				// Store in overflow named properties
-				argObj.SetNamedProp(propName, *valueToSet)
+			vm.ThrowTypeError(err.Error())
+			if !vm.unwinding {
+				return false, InterpretOK, Undefined
 			}
+			return false, InterpretRuntimeError, Undefined
 		}
 		return true, InterpretOK, *valueToSet
 	case TypeTypedArray:
@@ -830,15 +900,22 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		if ta == nil {
 			return true, InterpretOK, *valueToSet
 		}
-		// Check for numeric string index
-		if idx, err := strconv.Atoi(propName); err == nil && idx >= 0 && idx < ta.GetLength() {
-			ta.SetElement(idx, *valueToSet)
+		// 10.4.5.5 [[Set]]: a canonical numeric index string (including
+		// "-0", "1.5", "-1", "Infinity") never reaches the ordinary path -
+		// TypedArraySetElement converts the value (observable) and writes
+		// only a valid integer index.
+		if idx, ok := CanonicalNumericIndexString(propName); ok {
+			if !vm.typedArraySetForInterpreter(ta, idx, *valueToSet) {
+				return false, InterpretRuntimeError, Undefined
+			}
 		} else {
-			// Non-index property - store in own properties
+			// Non-index property - an ordinary own property on the side
+			// table, with the same inherited-accessor precedence and
+			// writability/extensibility checks as the other exotic kinds.
 			if debugOpSetProp {
 				fmt.Printf("[DEBUG opSetProp] Setting own property on TypedArray: %q = %v\n", propName, *valueToSet)
 			}
-			ta.SetOwnProperty(propName, *valueToSet)
+			return vm.setSideTableProp(objVal, propName, valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	case TypeRegExp:
@@ -847,49 +924,85 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		if regex != nil {
 			// Handle lastIndex specially - it's stored on the internal RegExpObject
 			if propName == "lastIndex" {
-				regex.SetLastIndex(int(valueToSet.ToFloat()))
+				if !regex.LastIndexWritable() {
+					if vm.IsInStrictMode() {
+						vm.ThrowTypeError("Cannot assign to read only property 'lastIndex'")
+						return false, InterpretRuntimeError, Undefined
+					}
+					return true, InterpretOK, *valueToSet
+				}
+				regex.SetLastIndexValue(*valueToSet)
 				return true, InterpretOK, *valueToSet
 			}
-			if regex.Properties == nil {
-				regex.Properties = NewObject(Undefined).AsPlainObject()
+			// An inherited accessor on the [[Prototype]] chain wins over
+			// creating an own property: without this, `re.global = x` (whose
+			// accessor on RegExp.prototype is getter-only) silently stored a
+			// shadowing own data property, which test262's
+			// verifyNotWritable checks reject. TypeObject's set path has
+			// always done this walk; the side-table kinds went straight to
+			// setOwnChecked, whose only accessor awareness is the OWN table's.
+			ownExists := regex.Properties != nil && regex.Properties.HasOwn(propName)
+			if !ownExists {
+				if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.PrototypeOf(*objVal), propName, objVal, valueToSet); handled {
+					return ok, status, val
+				}
 			}
-			regex.Properties.SetOwn(propName, *valueToSet)
+			if regex.Properties == nil {
+				regex.Properties = newPropertiesTable()
+			}
+			return vm.setOwnChecked(regex.Properties, propName, *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	case TypeMap:
 		// Map objects can have user-defined properties
 		mapObj := objVal.AsMap()
 		if mapObj != nil {
-			if mapObj.Properties == nil {
-				mapObj.Properties = NewObject(Undefined).AsPlainObject()
+			// Same inherited-accessor precedence as the RegExp case above.
+			if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.PrototypeOf(*objVal), propName, objVal, valueToSet); handled {
+				return ok, status, val
 			}
-			mapObj.Properties.SetOwn(propName, *valueToSet)
+			if mapObj.Properties == nil {
+				mapObj.Properties = newPropertiesTable()
+			}
+			return vm.setOwnChecked(mapObj.Properties, propName, *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	case TypeSet:
 		// Set objects can have user-defined properties
 		setObj := objVal.AsSet()
 		if setObj != nil {
-			if setObj.Properties == nil {
-				setObj.Properties = NewObject(Undefined).AsPlainObject()
+			// Same inherited-accessor precedence as the RegExp case above.
+			if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.PrototypeOf(*objVal), propName, objVal, valueToSet); handled {
+				return ok, status, val
 			}
-			setObj.Properties.SetOwn(propName, *valueToSet)
+			if setObj.Properties == nil {
+				setObj.Properties = newPropertiesTable()
+			}
+			return vm.setOwnChecked(setObj.Properties, propName, *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
-	case TypeArrayBuffer:
-		// ArrayBuffer objects can have user-defined properties (e.g., constructor override)
-		ab := objVal.AsArrayBuffer()
-		if ab != nil {
-			ab.SetOwnProperty(propName, *valueToSet)
+	case TypePromise:
+		// Promise objects can have user-defined properties (e.g. a subclass
+		// constructor doing `this.foo = 1` after super()).
+		promiseObj := objVal.AsPromise()
+		if promiseObj != nil {
+			// Same inherited-accessor precedence as the RegExp case above.
+			if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.PrototypeOf(*objVal), propName, objVal, valueToSet); handled {
+				return ok, status, val
+			}
+			if promiseObj.Properties == nil {
+				promiseObj.Properties = newPropertiesTable()
+			}
+			return vm.setOwnChecked(promiseObj.Properties, propName, *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
-	case TypeSharedArrayBuffer:
-		// SharedArrayBuffer objects can have user-defined properties (e.g., constructor override)
-		sab := objVal.AsSharedArrayBuffer()
-		if sab != nil {
-			sab.SetOwnProperty(propName, *valueToSet)
-		}
-		return true, InterpretOK, *valueToSet
+	case TypeArrayBuffer, TypeSharedArrayBuffer, TypeDataView, TypeWeakMap, TypeWeakSet,
+		TypeWeakRef, TypeFinalizationRegistry, TypeGenerator, TypeAsyncGenerator:
+		// Ordinary objects apart from their internal slots: user properties
+		// live on the side table. DataView, the weak collections, WeakRef,
+		// FinalizationRegistry and generators used to fall to the default
+		// branch below and drop the write (paserati#529).
+		return vm.setSideTableProp(objVal, propName, valueToSet)
 	default:
 		// Check if value is a PlainObject (TypeObject)
 		if objVal.Type() != TypeObject {
@@ -907,18 +1020,16 @@ func (vm *VM) opSetProp(ip int, objVal *Value, propName string, valueToSet *Valu
 		po := AsPlainObject(*objVal)
 		// Check if property exists
 		propertyExists := false
-		for _, f := range po.shape.fields {
-			if f.keyKind == KeyKindString && f.name == propName {
-				propertyExists = true
-				if !f.writable {
-					// Property exists but is not writable - throw TypeError
-					err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
-					if excErr, ok := err.(ExceptionError); ok {
-						vm.throwException(excErr.GetExceptionValue())
-						return false, InterpretRuntimeError, Undefined
-					}
+		if i := po.shape.lookupStringField(propName); i >= 0 {
+			f := po.shape.fields[i]
+			propertyExists = true
+			if !f.writable {
+				// Property exists but is not writable - throw TypeError
+				err := vm.NewTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propName))
+				if excErr, ok := err.(ExceptionError); ok {
+					vm.throwException(excErr.GetExceptionValue())
+					return false, InterpretRuntimeError, Undefined
 				}
-				break
 			}
 		}
 		// Check if we're trying to add a new property to a non-extensible object
@@ -961,8 +1072,10 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 			return false, InterpretRuntimeError, Undefined
 		}
 
-		// Check if handler has a set trap
-		setTrap, ok := proxy.handler.AsPlainObject().GetOwn("set")
+		// Check if handler has a set trap. getInheritedGeneric (not
+		// getOwnGeneric): GetMethod(handler, "set") per spec counts an
+		// inherited trap too.
+		setTrap, ok := vm.getInheritedGeneric(proxy.handler, "set")
 		if ok && setTrap.IsCallable() {
 			// Call the set trap: handler.set(target, propertyKey, value, receiver)
 			trapArgs := []Value{proxy.target, symKey, *valueToSet, *objVal}
@@ -994,8 +1107,18 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 			}
 			return true, InterpretOK, result
 		} else {
-			// No set trap, fallback to target - implement directly to avoid recursion
+			// No set trap: per spec, return target.[[Set]](P, V, Receiver) -
+			// mirrors opSetProp's own string-key TypeProxy recursion just
+			// above in this file (this symbol-key sibling never got the
+			// same fix): a target that is itself a Proxy used to fall
+			// straight to the `else { return true, InterpretOK,
+			// *valueToSet }` below and silently do nothing (not even
+			// write), instead of resolving through that inner proxy's own
+			// trap-or-fallback.
 			target := proxy.target
+			if target.Type() == TypeProxy {
+				return vm.opSetPropSymbol(ip, &target, symKey, valueToSet)
+			}
 			if target.Type() == TypeObject {
 				po := target.AsPlainObject()
 				key := NewSymbolKey(symKey)
@@ -1034,8 +1157,11 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 				po.DefineOwnPropertyByKey(key, *valueToSet, nil, nil, nil)
 				return true, InterpretOK, *valueToSet
 			} else {
-				// For other types, just return the value
-				return true, InterpretOK, *valueToSet
+				// Any other target (functions, class constructors, typed
+				// arrays, ...): its own ordinary [[Set]]. The receiver is
+				// the target rather than the proxy, which differs only for
+				// a setter reached on the target's chain.
+				return vm.opSetPropSymbol(ip, &target, symKey, valueToSet)
 			}
 		}
 	}
@@ -1045,8 +1171,11 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 	if objVal.Type() == TypeObject {
 		po := objVal.AsPlainObject()
 		if po != nil && po.IsModuleNamespace() {
-			// [[Set]] always returns false for namespace objects
-			// Namespaces only exist in module context which is always strict, so throw TypeError
+			// [[Set]] always returns false for namespace objects; PutValue
+			// throws only in strict code (import() reaches sloppy scripts).
+			if !vm.IsInStrictMode() {
+				return true, InterpretOK, *valueToSet
+			}
 			vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s' of object '[object Module]'", symKey.ToString()))
 			return false, InterpretRuntimeError, Undefined
 		}
@@ -1057,10 +1186,9 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 		regex := objVal.AsRegExpObject()
 		if regex != nil {
 			if regex.Properties == nil {
-				regex.Properties = NewObject(Undefined).AsPlainObject()
+				regex.Properties = newPropertiesTable()
 			}
-			key := NewSymbolKey(symKey)
-			regex.Properties.DefineOwnPropertyByKey(key, *valueToSet, nil, nil, nil)
+			return vm.setOwnCheckedByKey(regex.Properties, NewSymbolKey(symKey), *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	}
@@ -1069,32 +1197,73 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 	if objVal.Type() == TypeFunction {
 		funcObj := objVal.AsFunction()
 		if funcObj.Properties == nil {
-			funcObj.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+			funcObj.Properties = newPropertiesTable()
 		}
-		key := NewSymbolKey(symKey)
-		funcObj.Properties.DefineOwnPropertyByKey(key, *valueToSet, nil, nil, nil)
-		return true, InterpretOK, *valueToSet
+		return vm.setOwnCheckedByKey(funcObj.Properties, NewSymbolKey(symKey), *objVal, *valueToSet)
 	}
 
 	// Closure objects: store symbol properties on their Properties object
 	if objVal.Type() == TypeClosure {
 		closure := objVal.AsClosure()
 		if closure.Properties == nil {
-			closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+			closure.Properties = newPropertiesTable()
 		}
-		key := NewSymbolKey(symKey)
-		closure.Properties.DefineOwnPropertyByKey(key, *valueToSet, nil, nil, nil)
-		return true, InterpretOK, *valueToSet
+		return vm.setOwnCheckedByKey(closure.Properties, NewSymbolKey(symKey), *objVal, *valueToSet)
 	}
 
-	// Array objects: store symbol properties directly on the array
+	// Array objects: store symbol properties directly on the array. A
+	// symbol-keyed accessor defined via Object.defineProperty(arr, sym,
+	// {get, set}) takes priority over the plain symbolProps slot, mirroring
+	// the named-property write path and this function's own RegExp/Proxy
+	// branches above - see ArrayObject.GetOwnSymbolAccessor and
+	// ArrayDefineOwnSymbolProperty (array_props.go).
 	if objVal.Type() == TypeArray {
 		arr := objVal.AsArray()
 		if arr != nil {
 			sym := symKey.AsSymbolObject()
 			if sym != nil {
+				if arr.HasSymbolAccessors() {
+					if _, setter, _, _, ok := arr.GetOwnSymbolAccessor(sym); ok {
+						if setter.Type() != TypeUndefined {
+							_, err := vm.Call(setter, *objVal, []Value{*valueToSet})
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+									return false, InterpretRuntimeError, Undefined
+								}
+								vm.ThrowTypeError(err.Error())
+								return false, InterpretRuntimeError, Undefined
+							}
+						}
+						// A getter-only accessor silently swallows the write in
+						// sloppy mode, matching ArrayPrototypeSetterFor's
+						// identical rule for a named-property accessor.
+						return true, InterpretOK, *valueToSet
+					}
+				}
 				arr.SetSymbolProp(sym, *valueToSet)
 			}
+		}
+		return true, InterpretOK, *valueToSet
+	}
+
+	// Every remaining exotic kind that keeps its ordinary own properties in
+	// a lazily-allocated side table (OwnPropertiesTable/
+	// EnsureOwnPropertiesTable, pkg/vm/properties_table.go, via
+	// ownPropertiesSlot) shares this one branch - Map/Set/Promise here
+	// alongside BoundFunction/NativeFunctionWithProps/NativeFunction, which
+	// (unlike TypeFunction/TypeClosure/TypeRegExp just above) had no
+	// explicit case at all. A symbol-keyed bracket assignment
+	// (obj[sym] = v) on any of these silently did nothing - falling all
+	// the way through to the "ignore symbol set" branch below - even
+	// though the equivalent string-keyed assignment (opSetProp, called by
+	// OpSetIndex's outer switch) already writes into the exact same table.
+	switch objVal.Type() {
+	case TypeMap, TypeSet, TypePromise, TypeBoundFunction, TypeNativeFunctionWithProps, TypeNativeFunction,
+		TypeTypedArray, TypeArrayBuffer, TypeSharedArrayBuffer, TypeDataView, TypeWeakMap, TypeWeakSet,
+		TypeWeakRef, TypeFinalizationRegistry, TypeGenerator, TypeAsyncGenerator:
+		if props := EnsureOwnPropertiesTable(*objVal); props != nil {
+			return vm.setOwnCheckedByKey(props, NewSymbolKey(symKey), *objVal, *valueToSet)
 		}
 		return true, InterpretOK, *valueToSet
 	}
@@ -1164,7 +1333,11 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 				}
 				return true, InterpretOK, *valueToSet
 			}
-			// No setter: ignore in non-strict
+			// No setter: ignored in sloppy code, a TypeError in strict code.
+			if vm.IsInStrictMode() {
+				vm.ThrowTypeError(fmt.Sprintf("Cannot set property %s of object which has only a getter", symKey.AsSymbol()))
+				return false, InterpretRuntimeError, Undefined
+			}
 			return true, InterpretOK, *valueToSet
 		}
 
@@ -1208,7 +1381,11 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 			}
 			return true, InterpretOK, *valueToSet
 		}
-		// No setter: ignore
+		// No setter: ignored in sloppy code, a TypeError in strict code.
+		if vm.IsInStrictMode() {
+			vm.ThrowTypeError(fmt.Sprintf("Cannot set property %s of object which has only a getter", symKey.AsSymbol()))
+			return false, InterpretRuntimeError, Undefined
+		}
 		return true, InterpretOK, *valueToSet
 	}
 
@@ -1218,6 +1395,10 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 		if f.keyKind == KeyKindSymbol && f.symbolVal.obj == symKey.obj {
 			if debugVM {
 				fmt.Printf("[DBG opSetPropSymbol] Updating existing symbol property on obj=%p, symbol=%s, offset=%d, writable=%v, value=%s\n", po, symKey.AsSymbol(), f.offset, f.writable, valueToSet.Inspect())
+			}
+			if !f.writable && vm.IsInStrictMode() {
+				vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s' of object", symKey.AsSymbol()))
+				return false, InterpretRuntimeError, Undefined
 			}
 			if f.writable && f.offset < len(po.properties) {
 				po.properties[f.offset] = *valueToSet
@@ -1237,6 +1418,14 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 	if debugVM {
 		fmt.Printf("[DBG opSetPropSymbol] Defining new symbol property on obj=%p, symbol=%s, value=%s\n", po, symKey.AsSymbol(), valueToSet.Inspect())
 	}
+	// OrdinarySet → CreateDataProperty fails on a non-extensible object.
+	if !po.IsExtensible() {
+		if vm.IsInStrictMode() {
+			vm.ThrowTypeError(fmt.Sprintf("Cannot add property %s, object is not extensible", symKey.AsSymbol()))
+			return false, InterpretRuntimeError, Undefined
+		}
+		return true, InterpretOK, *valueToSet
+	}
 	w, e, c := true, true, true
 	po.DefineOwnPropertyByKey(NewSymbolKey(symKey), *valueToSet, &w, &e, &c)
 	// Find new field to cache
@@ -1248,3 +1437,99 @@ func (vm *VM) opSetPropSymbol(ip int, objVal *Value, symKey Value, valueToSet *V
 	}
 	return true, InterpretOK, *valueToSet
 }
+
+// arraySetNamed is OrdinarySet (ECMA-262 10.1.9.2) for a string key on an
+// Array exotic object, as reached by `arr.name = v`: "length" goes through
+// ArraySetLength, an own accessor calls its setter, an own non-writable
+// property or a non-extensible array rejects the write (TypeError in strict
+// code, silently ignored otherwise), and an inherited setter wins over
+// creating a new own property.
+func (vm *VM) arraySetNamed(arr *ArrayObject, objVal *Value, propName string, valueToSet *Value) (bool, InterpretResult, Value) {
+	reject := func(msg string) (bool, InterpretResult, Value) {
+		if vm.IsInStrictMode() {
+			if excErr, ok := vm.NewTypeError(msg).(ExceptionError); ok {
+				vm.throwException(excErr.GetExceptionValue())
+				return false, InterpretRuntimeError, Undefined
+			}
+		}
+		return true, InterpretOK, *valueToSet
+	}
+	if propName == "length" {
+		// ArraySetLength steps 3-5 (toPrimitive handles a Number wrapper).
+		primValue := vm.toPrimitive(*valueToSet, "number")
+		if vm.unwinding {
+			return false, InterpretRuntimeError, Undefined
+		}
+		newLenFloat := primValue.ToFloat()
+		newLen := uint32(newLenFloat)
+		if newLenFloat != float64(newLen) || newLenFloat < 0 {
+			if excErr, ok := vm.NewRangeError("Invalid array length").(ExceptionError); ok {
+				vm.throwException(excErr.GetExceptionValue())
+				return false, InterpretRuntimeError, Undefined
+			}
+		}
+		if !arr.ArraySetLength(true, int(newLen), nil, nil, nil, false) {
+			return reject("Cannot assign to read only property 'length' of object '[object Array]'")
+		}
+		return true, InterpretOK, *valueToSet
+	}
+	if arr.HasAccessors() {
+		if _, setter, _, _, ok := arr.GetOwnAccessor(propName); ok {
+			if setter.Type() == TypeUndefined {
+				return reject(fmt.Sprintf("Cannot set property %s of [object Array] which has only a getter", propName))
+			}
+			if _, err := vm.Call(setter, *objVal, []Value{*valueToSet}); err != nil {
+				if ee, ok := err.(ExceptionError); ok {
+					vm.throwException(ee.GetExceptionValue())
+					return false, InterpretRuntimeError, Undefined
+				}
+				vm.ThrowTypeError(err.Error())
+				return false, InterpretRuntimeError, Undefined
+			}
+			return true, InterpretOK, *valueToSet
+		}
+	}
+	if idx, isIndex := tryParseArrayIndex(propName); isIndex {
+		if !arr.HasOwnIndexProperty(propName, idx) {
+			if handled, err := vm.ArrayPrototypeSetterFor(*objVal, idx, *valueToSet); err != nil {
+				if ee, ok := err.(ExceptionError); ok {
+					vm.throwException(ee.GetExceptionValue())
+				}
+				return false, InterpretRuntimeError, Undefined
+			} else if handled {
+				return true, InterpretOK, *valueToSet
+			}
+		}
+		if !arr.CanSetIndex(idx) {
+			return reject(fmt.Sprintf("Cannot assign to read only property '%s' of object '[object Array]'", propName))
+		}
+		arr.Set(idx, *valueToSet)
+		return true, InterpretOK, *valueToSet
+	}
+	if _, desc, exists := arr.GetOwnPropertyDescriptor(propName); exists {
+		if !desc.Writable || arr.frozen {
+			return reject(fmt.Sprintf("Cannot assign to read only property '%s' of object '[object Array]'", propName))
+		}
+		arr.SetOwn(propName, *valueToSet)
+		return true, InterpretOK, *valueToSet
+	}
+	if handled, ok, status, val := vm.checkCustomProtoChainAccessorSetter(vm.arrayProto(arr), propName, objVal, valueToSet); handled {
+		return ok, status, val
+	}
+	if !arr.IsExtensible() {
+		return reject(fmt.Sprintf("Cannot add property %s, object is not extensible", propName))
+	}
+	arr.SetOwn(propName, *valueToSet)
+	return true, InterpretOK, *valueToSet
+}
+
+// ProxySetHook is the Proxy [[Set]](P, V, Receiver), installed by the
+// builtins package (which owns the trap logic) so ordinary [[Set]] can hand
+// over to a Proxy found on a plain object's prototype chain.
+var ProxySetHook func(vm *VM, proxy Value, propName string, value Value, receiver Value) (bool, error)
+
+// CallableDeleteHook is [[Delete]] of a symbol-keyed property on a function
+// value (whose own properties live in side tables), installed by the
+// builtins package next to Reflect.deleteProperty. It returns false when the
+// property exists and is non-configurable.
+var CallableDeleteHook func(target Value, key Value) bool

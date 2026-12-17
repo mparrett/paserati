@@ -1,4 +1,4 @@
-// expect_compile_error: unknown type name
+// expect: infer simple test
 
 // Test that infer parsing works
 

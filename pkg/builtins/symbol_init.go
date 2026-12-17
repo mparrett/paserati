@@ -13,22 +13,23 @@ var (
 	symbolRegistryMutex  sync.RWMutex
 )
 
-// Well-known symbols
+// Well-known symbols: the process-wide singletons (see vm.WellKnownSymbols).
 var (
-	SymbolIterator           vm.Value
-	SymbolToStringTag        vm.Value
-	SymbolHasInstance        vm.Value
-	SymbolToPrimitive        vm.Value
-	SymbolIsConcatSpreadable vm.Value
-	SymbolSpecies            vm.Value
-	SymbolMatch              vm.Value
-	SymbolMatchAll           vm.Value
-	SymbolReplace            vm.Value
-	SymbolSearch             vm.Value
-	SymbolSplit              vm.Value
-	SymbolUnscopables        vm.Value
-	SymbolAsyncIterator      vm.Value
-	SymbolDispose            vm.Value
+	SymbolIterator           = vm.WellKnownSymbols.Iterator
+	SymbolToStringTag        = vm.WellKnownSymbols.ToStringTag
+	SymbolHasInstance        = vm.WellKnownSymbols.HasInstance
+	SymbolToPrimitive        = vm.WellKnownSymbols.ToPrimitive
+	SymbolIsConcatSpreadable = vm.WellKnownSymbols.IsConcatSpreadable
+	SymbolSpecies            = vm.WellKnownSymbols.Species
+	SymbolMatch              = vm.WellKnownSymbols.Match
+	SymbolMatchAll           = vm.WellKnownSymbols.MatchAll
+	SymbolReplace            = vm.WellKnownSymbols.Replace
+	SymbolSearch             = vm.WellKnownSymbols.Search
+	SymbolSplit              = vm.WellKnownSymbols.Split
+	SymbolUnscopables        = vm.WellKnownSymbols.Unscopables
+	SymbolAsyncIterator      = vm.WellKnownSymbols.AsyncIterator
+	SymbolDispose            = vm.WellKnownSymbols.Dispose
+	SymbolAsyncDispose       = vm.WellKnownSymbols.AsyncDispose
 )
 
 type SymbolInitializer struct{}
@@ -47,20 +48,21 @@ func (s *SymbolInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("for", types.NewSimpleFunction([]types.Type{types.String}, types.Symbol)).
 		WithProperty("keyFor", types.NewSimpleFunction([]types.Type{types.Any}, types.NewUnionType(types.String, types.Undefined))).
 		// Well-known symbols
-		WithProperty("iterator", types.Symbol).
-		WithProperty("toStringTag", types.Symbol).
-		WithProperty("hasInstance", types.Symbol).
-		WithProperty("toPrimitive", types.Symbol).
-		WithProperty("isConcatSpreadable", types.Symbol).
-		WithProperty("species", types.Symbol).
-		WithProperty("match", types.Symbol).
-		WithProperty("matchAll", types.Symbol).
-		WithProperty("replace", types.Symbol).
-		WithProperty("search", types.Symbol).
-		WithProperty("split", types.Symbol).
-		WithProperty("unscopables", types.Symbol).
-		WithProperty("asyncIterator", types.Symbol).
-		WithProperty("dispose", types.Symbol).
+		WithReadOnlyProperty("iterator", types.Symbol).
+		WithReadOnlyProperty("toStringTag", types.Symbol).
+		WithReadOnlyProperty("hasInstance", types.Symbol).
+		WithReadOnlyProperty("toPrimitive", types.Symbol).
+		WithReadOnlyProperty("isConcatSpreadable", types.Symbol).
+		WithReadOnlyProperty("species", types.Symbol).
+		WithReadOnlyProperty("match", types.Symbol).
+		WithReadOnlyProperty("matchAll", types.Symbol).
+		WithReadOnlyProperty("replace", types.Symbol).
+		WithReadOnlyProperty("search", types.Symbol).
+		WithReadOnlyProperty("split", types.Symbol).
+		WithReadOnlyProperty("unscopables", types.Symbol).
+		WithReadOnlyProperty("asyncIterator", types.Symbol).
+		WithReadOnlyProperty("dispose", types.Symbol).
+		WithReadOnlyProperty("asyncDispose", types.Symbol).
 		// Symbol constructor signature - returns symbol
 		WithSimpleCallSignature([]types.Type{}, types.Symbol). // Symbol()
 		WithSimpleCallSignature(
@@ -79,6 +81,12 @@ func (s *SymbolInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("description", types.NewUnionType(types.String, types.Undefined))
 
 	ctx.SetPrimitivePrototype("symbol", symbolProtoType)
+	// The Symbol interface (the wrapper object type) is the prototype's
+	// shape; `symbol` is assignable to it, but not the other way round.
+	symbolProtoType.DisplayName = "Symbol"
+	if err := ctx.DefineTypeAlias("Symbol", symbolProtoType); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -88,6 +96,10 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Use the VM's Symbol.prototype
 	symbolProto := vmInstance.SymbolPrototype.AsPlainObject()
+	// The VM allocates %Symbol.prototype% before ObjectInitializer installs the
+	// real %Object.prototype%, so re-parent it now; otherwise Symbol wrapper
+	// objects never see Object.prototype (getters, hasOwnProperty, ...).
+	symbolProto.SetPrototype(vmInstance.ObjectPrototype)
 
 	// thisSymbolValue extracts the symbol from `this`:
 	// - If `this` is a Symbol primitive, return it directly
@@ -99,12 +111,10 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return thisVal, nil
 		}
 		// Check for Symbol wrapper object
-		if thisVal.IsObject() {
+		if thisVal.Type() == vm.TypeObject {
 			po := thisVal.AsPlainObject()
-			if po != nil {
-				if pv, ok := po.GetOwn("[[PrimitiveValue]]"); ok && pv.IsSymbol() {
-					return pv, nil
-				}
+			if pv, ok := po.GetInternal("[[PrimitiveValue]]"); ok && pv.IsSymbol() {
+				return pv, nil
 			}
 		}
 		return vm.Undefined, vmInstance.NewTypeError("Symbol.prototype.valueOf requires that 'this' be a Symbol")
@@ -170,8 +180,15 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.NewSymbolNoDescription(), nil
 		}
 
-		// Create new symbol with description
-		return vm.NewSymbol(args[0].ToString()), nil
+		// Create new symbol with description: ToString(description)
+		desc, err := getStringValueWithVM(vmInstance, args[0])
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		}
+		return vm.NewSymbol(desc), nil
 	})
 
 	// Mark Symbol as a constructor for class extends validation
@@ -179,7 +196,7 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 	ctorWithProps.AsNativeFunctionWithProps().IsConstructor = true
 
 	// Add prototype property - use the VM's SymbolPrototype
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("prototype", vmInstance.SymbolPrototype)
+	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vmInstance.SymbolPrototype)
 
 	// Symbol.prototype.constructor
 	symbolProto.SetOwnNonEnumerable("constructor", ctorWithProps)
@@ -195,50 +212,16 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 		)
 	}
 
-	// Initialize well-known symbols - reuse existing ones if already created
-	// This ensures symbols are true singletons across VM resets
-	if vmInstance.SymbolIterator.Type() != vm.TypeSymbol {
-		// First initialization - create new symbols
-		SymbolIterator = vm.NewSymbol("Symbol.iterator")
-		SymbolToStringTag = vm.NewSymbol("Symbol.toStringTag")
-		SymbolHasInstance = vm.NewSymbol("Symbol.hasInstance")
-		SymbolToPrimitive = vm.NewSymbol("Symbol.toPrimitive")
-		SymbolIsConcatSpreadable = vm.NewSymbol("Symbol.isConcatSpreadable")
-		SymbolSpecies = vm.NewSymbol("Symbol.species")
-		SymbolMatch = vm.NewSymbol("Symbol.match")
-		SymbolMatchAll = vm.NewSymbol("Symbol.matchAll")
-		SymbolReplace = vm.NewSymbol("Symbol.replace")
-		SymbolSearch = vm.NewSymbol("Symbol.search")
-		SymbolSplit = vm.NewSymbol("Symbol.split")
-		SymbolUnscopables = vm.NewSymbol("Symbol.unscopables")
-		SymbolAsyncIterator = vm.NewSymbol("Symbol.asyncIterator")
-		SymbolDispose = vm.NewSymbol("Symbol.dispose")
-	} else {
-		// Reuse ALL existing symbols from VM (all are now stored as singletons)
-		SymbolIterator = vmInstance.SymbolIterator
-		SymbolToStringTag = vmInstance.SymbolToStringTag
-		SymbolToPrimitive = vmInstance.SymbolToPrimitive
-		SymbolHasInstance = vmInstance.SymbolHasInstance
-		SymbolIsConcatSpreadable = vmInstance.SymbolIsConcatSpreadable
-		SymbolSpecies = vmInstance.SymbolSpecies
-		SymbolMatch = vmInstance.SymbolMatch
-		SymbolMatchAll = vmInstance.SymbolMatchAll
-		SymbolReplace = vmInstance.SymbolReplace
-		SymbolSearch = vmInstance.SymbolSearch
-		SymbolSplit = vmInstance.SymbolSplit
-		SymbolUnscopables = vmInstance.SymbolUnscopables
-		SymbolAsyncIterator = vmInstance.SymbolAsyncIterator
-		SymbolDispose = vmInstance.SymbolDispose
-	}
-
 	// Add static methods
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("for", vm.NewNativeFunction(1, false, "for", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			// Should throw TypeError, but return undefined for now
-			return vm.Undefined, nil
+		// Symbol.for(key): stringKey = ? ToString(key)
+		key, err := getStringValueWithVM(vmInstance, argAt(args, 0))
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
 		}
-
-		key := args[0].ToString()
 
 		symbolRegistryMutex.Lock()
 		defer symbolRegistryMutex.Unlock()
@@ -256,8 +239,7 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("keyFor", vm.NewNativeFunction(1, false, "keyFor", func(args []vm.Value) (vm.Value, error) {
 		if len(args) == 0 || !args[0].IsSymbol() {
-			// Should throw TypeError, but return undefined for now
-			return vm.Undefined, nil
+			return vm.Undefined, vmInstance.NewTypeError("Symbol.keyFor: argument is not a symbol")
 		}
 
 		sym := args[0]
@@ -295,6 +277,7 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 		props.DefineOwnProperty("unscopables", SymbolUnscopables, &wFalse, &eFalse, &cFalse)
 		props.DefineOwnProperty("asyncIterator", SymbolAsyncIterator, &wFalse, &eFalse, &cFalse)
 		props.DefineOwnProperty("dispose", SymbolDispose, &wFalse, &eFalse, &cFalse)
+		props.DefineOwnProperty("asyncDispose", SymbolAsyncDispose, &wFalse, &eFalse, &cFalse)
 	}
 
 	symbolCtor := ctorWithProps
@@ -314,6 +297,7 @@ func (s *SymbolInitializer) InitRuntime(ctx *RuntimeContext) error {
 	vmInstance.SymbolUnscopables = SymbolUnscopables
 	vmInstance.SymbolAsyncIterator = SymbolAsyncIterator
 	vmInstance.SymbolDispose = SymbolDispose
+	vmInstance.SymbolAsyncDispose = SymbolAsyncDispose
 
 	// Symbol.prototype[Symbol.toPrimitive] - per 20.4.3.5
 	// Must be defined after well-known symbols are initialized

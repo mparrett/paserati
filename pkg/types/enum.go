@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -11,29 +12,60 @@ type EnumType struct {
 	Members   map[string]*EnumMemberType // Map of member name to member type
 	IsConst   bool                       // True for const enums
 	IsNumeric bool                       // True if all members are numeric
+
+	// MemberOrder lists the member names in declaration order, which is the
+	// order TypeScript prints and unions them in. Members itself is a map.
+	MemberOrder []string
+}
+
+// OrderedMemberNames returns the member names in declaration order, falling
+// back to alphabetical order for enums built without recording one.
+func (e *EnumType) OrderedMemberNames() []string {
+	if len(e.MemberOrder) == len(e.Members) {
+		return e.MemberOrder
+	}
+	names := make([]string, 0, len(e.Members))
+	for name := range e.Members {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // EnumMemberType represents a specific enum member literal type (e.g., Color.Red)
 type EnumMemberType struct {
 	EnumName   string      // Parent enum name
 	MemberName string      // Member name
-	Value      interface{} // Runtime value (int or string)
+	Value      interface{} // Runtime value (int, float64 or string)
+	Parent     *EnumType   // The enum this member belongs to (nil if unknown)
+}
+
+// UnionOfMembers returns the enum as a type: the union of all its members.
+func (e *EnumType) UnionOfMembers() Type {
+	members := make([]Type, 0, len(e.Members))
+	names := make([]string, 0, len(e.Members))
+	for name := range e.Members {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		members = append(members, e.Members[name])
+	}
+	return &UnionType{Types: members}
 }
 
 // String returns the string representation of the enum type
 func (e *EnumType) String() string {
-	if e.IsConst {
-		return fmt.Sprintf("const enum %s", e.Name)
-	}
-	return fmt.Sprintf("enum %s", e.Name)
+	// The enum object, as tsc prints it.
+	return fmt.Sprintf("typeof %s", e.Name)
 }
 
 // TypeString returns the type string representation
 func (e *EnumType) TypeString() string {
 	// For type contexts, enum type is the union of all its members
 	var memberTypes []string
-	for _, member := range e.Members {
-		memberTypes = append(memberTypes, member.String())
+	for _, memberName := range e.OrderedMemberNames() {
+		memberTypes = append(memberTypes, e.Members[memberName].String())
 	}
 	return strings.Join(memberTypes, " | ")
 }
@@ -45,6 +77,11 @@ func (e *EnumType) GetName() string {
 
 // String returns the string representation of the enum member type
 func (em *EnumMemberType) String() string {
+	// The member of a single-member enum is the enum type itself, which
+	// tsc prints by the enum's name.
+	if em.Parent != nil && len(em.Parent.Members) == 1 {
+		return em.EnumName
+	}
 	return fmt.Sprintf("%s.%s", em.EnumName, em.MemberName)
 }
 
@@ -75,7 +112,8 @@ func IsEnumMemberType(t Type) bool {
 // are treated as compatible with 'number' for operators like +, -, *, /, %, **.
 func IsNumericEnumLikeType(t Type) bool {
 	if em, ok := t.(*EnumMemberType); ok {
-		if _, isNumeric := em.Value.(int); isNumeric {
+		switch em.Value.(type) {
+		case int, float64:
 			return true
 		}
 		return false

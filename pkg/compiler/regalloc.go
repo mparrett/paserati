@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"sync/atomic"
 	"sort"
 )
 
@@ -15,20 +16,117 @@ type Register uint8 // Assuming max 256 registers per function for now
 const NoHint Register = 255
 const BadRegister Register = 254
 
+// registerLimit is the exclusive upper bound on allocatable register indices:
+// valid data registers are 0..254 (255 total), matching TryAlloc's own
+// `nextReg < 255` guard - register 255 is permanently reserved as NoHint and
+// must never be handed out as real storage. Every capacity check in this
+// file must compare against this, not a raw 256: `Register` is a uint8, so
+// `firstReg + Register(count)` silently wraps to 0 the moment a block's end
+// reaches exactly 256 (255 + 1 mod 256), and a boundary of "<= 256" lets
+// that happen right at the edge instead of one slot earlier where it's safe.
+// That wraparound previously zeroed nextReg after a contiguous allocation
+// that happened to land exactly on the register-count boundary, which
+// MaxRegs() then misread as "no registers used at all" (nextReg == 0) and
+// reported a function's RegisterSize as 0 despite its bytecode using far
+// more - an undersized register window the VM then indexed straight past
+// (issue #244). #242's chain-folding fix didn't introduce this: it made
+// long comma chains so much cheaper that functions built by patterns like a
+// large module-bootstrap bundle now compile successfully far enough to
+// reach a contiguous allocation landing on this exact boundary, where they
+// used to exhaust their register budget (via the old, register-hungry
+// comma path) long before ever getting there.
+const registerLimit = 255
+
 // VariableRegisterThreshold is the register index above which new variables
 // should be spilled to make room for temporaries and function call arguments.
 // Temporaries can still use registers 200-254 for intermediate calculations.
 const VariableRegisterThreshold Register = 200
 
+// ParamRegisterThreshold is the register index above which a function's
+// remaining named parameters (and its rest parameter, if any) are bound to
+// spill slots instead of registers - see paserati#467, the callee-side
+// counterpart to paserati#461's caller-side argument-overflow fix.
+//
+// It deliberately equals VariableRegisterThreshold rather than pushing all
+// the way to registerLimit (255): a parameter is, from the body's point of
+// view, just a pre-initialized local variable, and the two compete for the
+// exact same register file. Reusing the higher, 255-adjacent ceiling
+// paserati#459 established (functions binding every register through 253
+// to parameters, with none left over) works fine for a bare parameter list
+// with a trivial body, but leaves only the couple of registers above 253
+// for everything the body itself needs - its own locals, its expression
+// temporaries, bodyReg, spillTempReg. A function with, say, 300 parameters
+// and a body that computes anything beyond immediately returning one of
+// them exhausts that sliver of headroom and panics moments after
+// parameter binding "succeeded", trading one register-exhaustion failure
+// for another, harder-to-diagnose one. Capping parameter registers at the
+// same boundary local variables already respect leaves the intended
+// 200-254 temporary/computation headroom (VariableRegisterThreshold's own
+// job) actually available to a heavily-parameterized function's body, at
+// the cost of a few more of its parameters spilling than the bare minimum
+// required - exactly the cost/only-when-needed tradeoff paserati#467 is
+// for. Below this threshold - the overwhelming majority of functions -
+// parameter binding is byte-for-byte identical to before this change.
+const ParamRegisterThreshold Register = VariableRegisterThreshold
+
+// TryAllocForParam attempts to allocate a register for a function parameter
+// or its rest-parameter slot. Like TryAllocForVariable, it fails early - at
+// ParamRegisterThreshold rather than the hard 255 limit - so the caller can
+// fall back to a spill slot (paserati#467) instead of the register
+// allocator panicking. Parameters are always the very first thing a fresh
+// function scope allocates, before anything is ever freed, so in practice
+// the free-list branch below never fires; it's here for symmetry with
+// TryAllocForVariable and so a future caller that doesn't preserve that
+// invariant doesn't silently misbehave.
+func (ra *RegisterAllocator) TryAllocForParam() (Register, bool) {
+	if len(ra.freeRegs) > 0 {
+		for i := len(ra.freeRegs) - 1; i >= 0; i-- {
+			if ra.freeRegs[i] < ParamRegisterThreshold {
+				reg := ra.freeRegs[i]
+				ra.freeRegs = append(ra.freeRegs[:i], ra.freeRegs[i+1:]...)
+				ra.track(reg)
+				if debugRegAlloc {
+					fmt.Printf("[REGALLOC %s] REUSE FOR PARAM R%d (from free list, %d available)\n", ra.functionName, reg, len(ra.freeRegs))
+				}
+				return reg, true
+			}
+		}
+	}
+
+	if ra.nextReg < ParamRegisterThreshold {
+		reg := ra.nextReg
+		ra.nextReg++
+		ra.track(reg)
+		if debugRegAlloc {
+			fmt.Printf("[REGALLOC %s] NEW FOR PARAM R%d (nextReg now %d, threshold %d)\n", ra.functionName, reg, ra.nextReg, ParamRegisterThreshold)
+		}
+		return reg, true
+	}
+
+	if debugRegAlloc {
+		fmt.Printf("[REGALLOC] TryAllocForParam FAILED! nextReg=%d >= threshold=%d\n", ra.nextReg, ParamRegisterThreshold)
+	}
+	return 0, false
+}
+
 // RegisterAllocator manages the allocation of registers within a function scope.
 // This initial implementation uses a simple stack-like allocation.
 // Global counter for allocator IDs
-var allocatorIDCounter int32 = 0
+var allocatorIDCounter atomic.Int32
 
 type RegisterAllocator struct {
 	allocatorID int32    // Unique ID for debugging
 	nextReg     Register // Index of the next register to allocate
 	maxReg      Register // Highest register index allocated so far
+	// usedAny is true once any register has ever been handed out. MaxRegs
+	// used to infer this from nextReg == 0 instead of tracking it directly -
+	// which meant an unrelated arithmetic slip that zeroed nextReg (issue
+	// #244: a uint8 wraparound in TryAllocContiguous/AllocContiguous) turned
+	// into MaxRegs() silently reporting "no registers used" for a function
+	// that had used well over a hundred, instead of surfacing as a loud
+	// failure. Tracking it explicitly here means the next bug of that shape
+	// - wherever it turns up - can't repeat that particular amplification.
+	usedAny bool
 	// Could add a free list later for more complex allocation
 	freeRegs []Register // Stack of available registers to reuse
 	// Pinning mechanism to prevent important registers from being freed
@@ -43,8 +141,7 @@ type RegisterAllocator struct {
 
 // NewRegisterAllocator creates a new allocator for a scope (e.g., a function).
 func NewRegisterAllocator() *RegisterAllocator {
-	id := allocatorIDCounter
-	allocatorIDCounter++
+	id := allocatorIDCounter.Add(1) - 1
 	return &RegisterAllocator{
 		allocatorID: id,
 		nextReg:     0,
@@ -52,6 +149,21 @@ func NewRegisterAllocator() *RegisterAllocator {
 		freeRegs:     make([]Register, 0, 16), // Initialize with some capacity
 		pinnedRegs:   make(map[Register]bool), // Initialize pinned registers map
 		capturedRegs: make(map[Register]bool), // Initialize captured registers set
+	}
+}
+
+// track records that reg has just been handed out to a caller: it updates
+// maxReg (if reg is a new high) and unconditionally marks usedAny, so
+// MaxRegs() has a source of truth for "has anything been allocated" that
+// doesn't depend on nextReg's own arithmetic staying correct. Every
+// register-producing success path in this file should call this exactly
+// once for the register it returns, instead of repeating the old inline
+// "if reg > ra.maxReg { ra.maxReg = reg }" (which updated maxReg but had no
+// equivalent for usedAny).
+func (ra *RegisterAllocator) track(reg Register) {
+	ra.usedAny = true
+	if reg > ra.maxReg {
+		ra.maxReg = reg
 	}
 }
 
@@ -65,10 +177,7 @@ func (ra *RegisterAllocator) TryAlloc() (Register, bool) {
 		lastIdx := len(ra.freeRegs) - 1
 		reg = ra.freeRegs[lastIdx]
 		ra.freeRegs = ra.freeRegs[:lastIdx]
-		// Update maxReg to track highest register ever used
-		if reg > ra.maxReg {
-			ra.maxReg = reg
-		}
+		ra.track(reg)
 		if debugRegAlloc {
 			fmt.Printf("[REGALLOC %s] REUSE R%d (from free list, %d available, maxReg now %d)\n", ra.functionName, reg, len(ra.freeRegs), ra.maxReg)
 		}
@@ -79,9 +188,7 @@ func (ra *RegisterAllocator) TryAlloc() (Register, bool) {
 	if ra.nextReg < 255 { // Check before incrementing to avoid overflow wrap-around
 		reg = ra.nextReg
 		ra.nextReg++
-		if reg > ra.maxReg {
-			ra.maxReg = reg
-		}
+		ra.track(reg)
 		if debugRegAlloc {
 			fmt.Printf("[REGALLOC %s] NEW R%d (nextReg now %d, maxReg %d, %d free)\n", ra.functionName, reg, ra.nextReg, ra.maxReg, len(ra.freeRegs))
 		}
@@ -97,12 +204,37 @@ func (ra *RegisterAllocator) TryAlloc() (Register, bool) {
 	return 0, false
 }
 
+// registerExhaustionPanic is the panic value Alloc raises when a function's
+// register budget (255, the bytecode operand width) is exhausted. It is a
+// distinct type so that Compile's top-level recover (compiler.go) can
+// identify it specifically and turn it into a normal, catchable
+// errors.PaseratiError instead of crashing the process — the panic still
+// propagates through the hundreds of unchecked Alloc() call sites (see
+// issue #239), but it can no longer escape compilation itself. Any other
+// panic value is re-raised unchanged, so genuine compiler bugs still fail
+// loudly rather than being laundered into a "compile error".
+//
+// contiguousCount is 0 for an ordinary single-register Alloc() failure, and
+// the requested block size for an AllocContiguous failure (used for a
+// function's parameter list, or a call/new expression's argument list -
+// anything that needs many registers at once rather than spread across many
+// statements). Compile's recover uses this to give a much more targeted
+// message than the old, unconditional "expression too deeply nested" - which
+// is actively misleading for a flat parameter or argument list and sent the
+// paserati#455 investigation looking for deep nesting/recursion for a while
+// before the real trigger (raw parameter/argument count) was found.
+type registerExhaustionPanic struct {
+	functionName    string
+	contiguousCount int
+}
+
 // Alloc allocates the next available register.
-// Panics if no registers are available. Use TryAlloc for non-panicking version.
+// Panics (with a registerExhaustionPanic) if no registers are available.
+// Use TryAlloc for a non-panicking version.
 func (ra *RegisterAllocator) Alloc() Register {
 	reg, ok := ra.TryAlloc()
 	if !ok {
-		panic("Compiler Error: Ran out of registers!")
+		panic(registerExhaustionPanic{functionName: ra.functionName})
 	}
 	return reg
 }
@@ -121,9 +253,7 @@ func (ra *RegisterAllocator) TryAllocForVariable() (Register, bool) {
 				reg = ra.freeRegs[i]
 				// Remove from free list
 				ra.freeRegs = append(ra.freeRegs[:i], ra.freeRegs[i+1:]...)
-				if reg > ra.maxReg {
-					ra.maxReg = reg
-				}
+				ra.track(reg)
 				if debugRegAlloc {
 					fmt.Printf("[REGALLOC %s] REUSE FOR VAR R%d (from free list, %d available)\n", ra.functionName, reg, len(ra.freeRegs))
 				}
@@ -136,9 +266,7 @@ func (ra *RegisterAllocator) TryAllocForVariable() (Register, bool) {
 	if ra.nextReg < VariableRegisterThreshold {
 		reg = ra.nextReg
 		ra.nextReg++
-		if reg > ra.maxReg {
-			ra.maxReg = reg
-		}
+		ra.track(reg)
 		if debugRegAlloc {
 			fmt.Printf("[REGALLOC %s] NEW FOR VAR R%d (nextReg now %d, threshold %d)\n", ra.functionName, reg, ra.nextReg, VariableRegisterThreshold)
 		}
@@ -191,16 +319,13 @@ func (ra *RegisterAllocator) AllocContiguous(count int) Register {
 	firstReg := ra.nextReg
 
 	// Check if we have enough room
-	if int(firstReg)+count > 256 {
-		panic("Compiler Error: Not enough registers for contiguous allocation")
+	if int(firstReg)+count > registerLimit {
+		panic(registerExhaustionPanic{functionName: ra.functionName, contiguousCount: count})
 	}
 
 	// Allocate the block
 	for i := 0; i < count; i++ {
-		reg := firstReg + Register(i)
-		if reg > ra.maxReg {
-			ra.maxReg = reg
-		}
+		ra.track(firstReg + Register(i))
 	}
 
 	ra.nextReg = firstReg + Register(count)
@@ -221,7 +346,7 @@ func (ra *RegisterAllocator) TryAllocContiguous(count int) (Register, bool) {
 	}
 	if count == 1 {
 		// Single register always possible unless we're at hard limit
-		if int(ra.nextReg) < 256 {
+		if int(ra.nextReg) < registerLimit {
 			return ra.Alloc(), true
 		}
 		if len(ra.freeRegs) > 0 {
@@ -248,10 +373,7 @@ func (ra *RegisterAllocator) TryAllocContiguous(count int) (Register, bool) {
 				// Remove these from free list and update maxReg
 				for j := 0; j < count; j++ {
 					regToRemove := firstReg + Register(j)
-					// Update maxReg to track highest register ever used
-					if regToRemove > ra.maxReg {
-						ra.maxReg = regToRemove
-					}
+					ra.track(regToRemove)
 					for k := 0; k < len(ra.freeRegs); k++ {
 						if ra.freeRegs[k] == regToRemove {
 							ra.freeRegs = append(ra.freeRegs[:k], ra.freeRegs[k+1:]...)
@@ -268,13 +390,10 @@ func (ra *RegisterAllocator) TryAllocContiguous(count int) (Register, bool) {
 	}
 
 	// Tail space from nextReg
-	if int(ra.nextReg)+count <= 256 {
+	if int(ra.nextReg)+count <= registerLimit {
 		firstReg := ra.nextReg
 		for i := 0; i < count; i++ {
-			reg := firstReg + Register(i)
-			if reg > ra.maxReg {
-				ra.maxReg = reg
-			}
+			ra.track(firstReg + Register(i))
 		}
 		ra.nextReg = firstReg + Register(count)
 		if debugRegAlloc {
@@ -287,9 +406,9 @@ func (ra *RegisterAllocator) TryAllocContiguous(count int) (Register, bool) {
 }
 
 // AvailableTotal returns the approximate number of registers that can still be allocated
-// without exceeding the 256 limit, counting both the tail and the free list.
+// without exceeding registerLimit, counting both the tail and the free list.
 func (ra *RegisterAllocator) AvailableTotal() int {
-	tail := 256 - int(ra.nextReg)
+	tail := registerLimit - int(ra.nextReg)
 	if tail < 0 {
 		tail = 0
 	}
@@ -297,10 +416,10 @@ func (ra *RegisterAllocator) AvailableTotal() int {
 }
 
 // MaxContiguousAvailable returns the maximum size of a contiguous block currently available
-// either in the free list or from the tail (nextReg..255).
+// either in the free list or from the tail (nextReg..254).
 func (ra *RegisterAllocator) MaxContiguousAvailable() int {
 	// Tail run size
-	maxRun := 256 - int(ra.nextReg)
+	maxRun := registerLimit - int(ra.nextReg)
 	if maxRun < 0 {
 		maxRun = 0
 	}
@@ -365,9 +484,7 @@ func (ra *RegisterAllocator) reserve(reg Register) {
 	// If beyond nextReg, advance nextReg
 	if reg >= ra.nextReg {
 		ra.nextReg = reg + 1
-		if reg > ra.maxReg {
-			ra.maxReg = reg
-		}
+		ra.track(reg)
 		if debugRegAlloc {
 			fmt.Printf("[REGALLOC] RESERVE R%d (advanced nextReg to %d)\n", reg, ra.nextReg)
 		}
@@ -383,7 +500,7 @@ func (ra *RegisterAllocator) Peek() Register {
 // MaxRegs returns the maximum register index allocated by this allocator + 1
 // (representing the number of register slots needed).
 func (ra *RegisterAllocator) MaxRegs() Register {
-	if ra.nextReg == 0 {
+	if !ra.usedAny {
 		if debugRegAlloc {
 			fmt.Printf("[REGALLOC] MaxRegs = 0 (no registers allocated)\n")
 		}
@@ -400,6 +517,7 @@ func (ra *RegisterAllocator) MaxRegs() Register {
 func (ra *RegisterAllocator) Reset() {
 	ra.nextReg = 0
 	ra.maxReg = 0
+	ra.usedAny = false
 	ra.freeRegs = ra.freeRegs[:0]             // Clear free list (keeps allocated capacity)
 	ra.pinnedRegs = make(map[Register]bool)   // Clear pinned registers
 	ra.capturedRegs = make(map[Register]bool) // Clear captured registers

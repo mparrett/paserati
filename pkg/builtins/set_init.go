@@ -37,9 +37,10 @@ func (s *SetInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("delete", types.NewSimpleFunction([]types.Type{tType}, types.Boolean)).
 		WithProperty("clear", types.NewSimpleFunction([]types.Type{}, types.Void)).
 		WithProperty("forEach", types.NewSimpleFunction([]types.Type{forEachCallbackType}, types.Void)).
-		WithProperty("keys", types.NewSimpleFunction([]types.Type{}, types.Any)).    // IterableIterator<T>
-		WithProperty("values", types.NewSimpleFunction([]types.Type{}, types.Any)).  // IterableIterator<T>
-		WithProperty("entries", types.NewSimpleFunction([]types.Type{}, types.Any)). // IterableIterator<[T, T]>
+		WithProperty("keys", types.NewSimpleFunction([]types.Type{}, types.Any)).                                                                           // IterableIterator<T>
+		WithProperty("values", types.NewSimpleFunction([]types.Type{}, types.Any)).                                                                         // IterableIterator<T>
+		WithProperty("entries", types.NewSimpleFunction([]types.Type{}, types.Any)).                                                                        // IterableIterator<[T, T]>
+		WithProperty("__COMPUTED_PROPERTY__", types.NewSimpleFunction(nil, types.NewInstantiatedType(types.IterableIteratorGeneric, []types.Type{tType}))). // [Symbol.iterator]()
 		// ES2024 Set methods
 		WithProperty("union", types.NewSimpleFunction([]types.Type{setType}, setType)).
 		WithProperty("intersection", types.NewSimpleFunction([]types.Type{setType}, setType)).
@@ -52,6 +53,8 @@ func (s *SetInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Now set the body of the generic type
 	setType.Body = setInstanceType
+	setInstanceType.GenericName = "Set"
+	setInstanceType.GenericArgs = []types.Type{tType}
 
 	// Create Set.prototype type for runtime (same structure)
 	setProtoType := types.NewObjectType().
@@ -63,6 +66,7 @@ func (s *SetInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("keys", types.NewSimpleFunction([]types.Type{}, types.Any)).
 		WithProperty("values", types.NewSimpleFunction([]types.Type{}, types.Any)).
 		WithProperty("entries", types.NewSimpleFunction([]types.Type{}, types.Any)).
+		WithProperty("__COMPUTED_PROPERTY__", types.NewSimpleFunction(nil, types.NewInstantiatedType(types.IterableIteratorGeneric, []types.Type{tType}))).
 		WithProperty("union", types.NewSimpleFunction([]types.Type{setType}, setType)).
 		WithProperty("intersection", types.NewSimpleFunction([]types.Type{setType}, setType)).
 		WithProperty("difference", types.NewSimpleFunction([]types.Type{setType}, setType)).
@@ -85,6 +89,20 @@ func (s *SetInitializer) InitTypes(ctx *TypeContext) error {
 	// Define Set constructor in global environment
 	err := ctx.DefineGlobal("Set", setCtorType)
 	if err != nil {
+		return err
+	}
+
+	// ReadonlySet<T>: Set<T> without the mutating methods
+	readonlyBody := types.NewObjectType()
+	for name, propType := range setInstanceType.Props() {
+		switch name {
+		case "add", "delete", "clear":
+		default:
+			readonlyBody.WithProperty(name, propType)
+		}
+	}
+	readonlySet := &types.GenericType{Name: "ReadonlySet", TypeParameters: []*types.TypeParameter{tParam}, Body: readonlyBody}
+	if err := ctx.DefineTypeAlias("ReadonlySet", readonlySet); err != nil {
 		return err
 	}
 
@@ -659,7 +677,7 @@ func (s *SetInitializer) InitRuntime(ctx *RuntimeContext) error {
 			val, exists := setObj.GetValueAt(i)
 			if exists {
 				// forEach callback receives (value, value, set) - value is passed twice for consistency with Map
-				_, err := vmInstance.Call(callback, thisArg, []vm.Value{val, val, thisSet})
+				_, err := vmInstance.CallArgs3(callback, thisArg, val, val, thisSet)
 				if err != nil {
 					return vm.Undefined, err
 				}
@@ -747,7 +765,11 @@ func (s *SetInitializer) InitRuntime(ctx *RuntimeContext) error {
 	setProto.DefineAccessorProperty("size", sizeGetter, true, vm.Undefined, false, &e, &c)
 
 	// Create Set constructor function (before setting prototype, so we can reference it)
+	arrayValues := arrayValuesIntrinsic(vmInstance)
 	setConstructor := vm.NewConstructorWithProps(0, false, "Set", func(args []vm.Value) (vm.Value, error) {
+		if !vmInstance.IsConstructorCall() {
+			return vm.Undefined, vmInstance.NewTypeError("Constructor Set requires 'new'")
+		}
 		// Create new Set instance
 		newSet := vm.NewSet()
 		setObj := newSet.AsSet()
@@ -762,43 +784,8 @@ func (s *SetInitializer) InitRuntime(ctx *RuntimeContext) error {
 			}
 		}
 
-		// If an iterable argument is provided, add all its elements
-		if len(args) > 0 && !args[0].IsUndefined() && args[0].Type() != vm.TypeNull {
-			iterable := args[0]
-
-			// Handle different iterable types
-			switch iterable.Type() {
-			case vm.TypeArray:
-				// Array: iterate and add all elements
-				arr := iterable.AsArray()
-				for i := 0; i < arr.Length(); i++ {
-					setObj.Add(arr.Get(i))
-				}
-			case vm.TypeString:
-				// String: iterate and add each character
-				str := iterable.AsString()
-				for _, char := range str {
-					setObj.Add(vm.NewString(string(char)))
-				}
-			case vm.TypeSet:
-				// Set: copy all values from the source set
-				srcSet := iterable.AsSet()
-				srcSet.ForEach(func(val vm.Value) {
-					setObj.Add(val)
-				})
-			case vm.TypeMap:
-				// Map: add all [key, value] pairs
-				srcMap := iterable.AsMap()
-				srcMap.ForEach(func(key vm.Value, val vm.Value) {
-					pairVal := vm.NewArray()
-					pairArr := pairVal.AsArray()
-					pairArr.Append(key)
-					pairArr.Append(val)
-					setObj.Add(pairVal)
-				})
-				// For other types, we'd need full iterator protocol support
-				// For now, silently ignore non-iterable arguments
-			}
+		if err := collectionFromIterable(vmInstance, newSet, argAt(args, 0), "add", false, arrayValues); err != nil {
+			return vm.Undefined, err
 		}
 
 		return newSet, nil
@@ -826,5 +813,7 @@ func (s *SetInitializer) InitRuntime(ctx *RuntimeContext) error {
 	}
 
 	// Define Set constructor in global scope
+	defineSpeciesAccessor(vmInstance, setConstructor.AsNativeFunctionWithProps().Properties)
+
 	return ctx.DefineGlobal("Set", setConstructor)
 }

@@ -2,9 +2,12 @@ package vm
 
 import (
 	"fmt"
-	// "github.com/nooga/paserati/pkg/value" // No longer needed
-	//"github.com/nooga/paserati/pkg/value"
+	"math"
+	"slices"
+	"sort"
 	"strings"
+
+	"github.com/nooga/paserati/pkg/source"
 )
 
 // OpCode defines the type for bytecode instructions.
@@ -34,8 +37,8 @@ const (
 	OpStringConcat OpCode = 49 // Rx Ry Rz: Rx = Ry + Rz (optimized string concatenation)
 
 	// Unary
-	OpNegate         OpCode = 11 // Rx Ry: Rx = -Ry
-	OpNot            OpCode = 12 // Rx Ry: Rx = !Ry (logical not)
+	OpNegate         OpCode = 11  // Rx Ry: Rx = -Ry
+	OpNot            OpCode = 12  // Rx Ry: Rx = !Ry (logical not)
 	OpTypeof         OpCode = 48  // Rx Ry: Rx = typeof Ry (returns string)
 	OpToNumber       OpCode = 50  // Rx Ry: Rx = Number(Ry) (unary plus conversion)
 	OpToNumeric      OpCode = 123 // Rx Ry: Rx = ToNumeric(Ry) (preserves BigInt, converts others to Number)
@@ -73,8 +76,8 @@ const (
 	OpReturnUndefined OpCode = 25 // No operands: Return undefined value from current function.
 
 	// Control Flow
-	OpJumpIfFalse OpCode = 26 // Rx Offset(16bit): Jump by Offset if Rx is falsey.
-	OpJump        OpCode = 27 // Offset(16bit): Unconditionally jump by Offset.
+	OpJumpIfFalse OpCode = 26 // Rx Offset(32bit): Jump by Offset if Rx is falsey.
+	OpJump        OpCode = 27 // Offset(32bit): Unconditionally jump by Offset.
 
 	// Array Operations (NEW)
 	OpMakeArray OpCode = 28 // DestReg StartReg Count: Create array in DestReg from Count values starting at StartReg.
@@ -107,12 +110,12 @@ const (
 	OpTypeofIdentifier OpCode = 88 // Rx NameIdx(16bit): Rx = typeof identifier - returns "undefined" if identifier doesn't exist (no ReferenceError)
 
 	// --- Private Field Operations (ECMAScript # fields) ---
-	OpGetPrivateField     OpCode = 91  // Rx Ry NameIdx(16bit): Rx = Ry.#field (private field access)
-	OpSetPrivateField     OpCode = 92  // Rx Ry NameIdx(16bit): Rx.#field = Ry (private field assignment)
-	OpSetPrivateMethod    OpCode = 98  // Rx Ry NameIdx(16bit): Rx.#method = Ry (private method - not writable)
-	OpHasPrivateField     OpCode = 99  // Rx Ry NameIdx(16bit): Rx = #field in Ry (check private field presence)
-	OpSetPrivateAccessor  OpCode = 106 // Rx GetterReg SetterReg NameIdx(16bit): Set up private getter/setter on Rx
-	OpCallPrivateSetter   OpCode = 161 // Rx Ry NameIdx(16bit): Rx.#setter = Ry (calls setter, throws if not exist)
+	OpGetPrivateField    OpCode = 91  // Rx Ry NameIdx(16bit): Rx = Ry.#field (private field access)
+	OpSetPrivateField    OpCode = 92  // Rx Ry NameIdx(16bit): Rx.#field = Ry (private field assignment)
+	OpSetPrivateMethod   OpCode = 98  // Rx Ry NameIdx(16bit): Rx.#method = Ry (private method - not writable)
+	OpHasPrivateField    OpCode = 99  // Rx Ry NameIdx(16bit): Rx = #field in Ry (check private field presence)
+	OpSetPrivateAccessor OpCode = 106 // Rx GetterReg SetterReg NameIdx(16bit): Set up private getter/setter on Rx
+	OpCallPrivateSetter  OpCode = 161 // Rx Ry NameIdx(16bit): Rx.#setter = Ry (calls setter, throws if not exist)
 
 	// --- Type Guards for Runtime Validation ---
 	OpTypeGuardIterable       OpCode = 93 // Rx: Throw TypeError if Rx is not iterable
@@ -133,6 +136,7 @@ const (
 	OpCheckUninitialized             OpCode = 141 // Rx: Check if register Rx is uninitialized (TDZ), throw ReferenceError if so. Self-rewrites to OpNop on success.
 	OpCloseUpvalue                   OpCode = 142 // Rx: Close any open upvalue pointing to register Rx (for per-iteration bindings in for loops)
 	OpIteratorCleanupAbrupt          OpCode = 143 // IteratorReg: Call iterator.return() with error suppression (for exception cleanup per ECMAScript IteratorClose with throw completion)
+	OpAsyncIteratorCleanupAbrupt     OpCode = 220 // IteratorReg ResultReg FlagReg: OpIteratorCleanupAbrupt for for-await; leaves return()'s result to await in ResultReg (FlagReg: whether to await)
 	OpIteratorCleanupAbruptIfNotDone OpCode = 155 // IteratorReg DoneReg: Only call iterator.return() if done is false (per spec: don't close if iteration itself threw)
 	OpDefineMethodComputed           OpCode = 116 // ObjReg ValueReg KeyReg: Define non-enumerable method on object with computed key (sets [[HomeObject]])
 	OpDefineMethodEnumerable         OpCode = 117 // ObjReg ValueReg NameIdx(16bit): Define enumerable method on object (for object literals, sets [[HomeObject]])
@@ -147,6 +151,9 @@ const (
 	// --- Caller Scope Access (for direct eval) ---
 	OpGetCallerLocal OpCode = 127 // Rx CallerRegIdx: Load value from caller's register into Rx
 	OpSetCallerLocal OpCode = 128 // CallerRegIdx Rx: Store value from Rx into caller's register
+	// Direct eval access to the calling closure's upvalues (ScopeDescriptor.UpvalueNames).
+	OpGetCallerUpvalue OpCode = 183 // Rx UpvalIdx(16bit): Load the caller's upvalue into Rx (TDZ-checked)
+	OpSetCallerUpvalue OpCode = 184 // UpvalIdx(16bit) Rx: Store Rx into the caller's upvalue (TDZ-checked)
 	// --- END Caller Scope Access ---
 
 	// --- With Statement Support ---
@@ -200,9 +207,30 @@ const (
 	// Rx Ry Rz: step the built-in iterator behind next-method Rz: Rx = value, Ry = done. No call, no result object.
 	OpFastIterNext OpCode = 173
 
+	// --- Array-destructuring fast path (const [a,b] = arr, for-of element patterns) ---
+	// Rx Ry: Rx = true if Ry is a plain array whose Symbol.iterator is still the
+	// canonical array iterator - so destructuring can read elements by index
+	// directly instead of building an iterator object and calling next() per element.
+	OpArrayDestructFastCheck OpCode = 174
+	// Rx Ry Idx(16bit): Rx = Ry.AsArray().Get(Idx), or undefined if out of range /
+	// Ry is not an array. Bit-identical to what the built-in array iterator's Step
+	// yields, so it stands in for one next() on the fast destructuring path.
+	OpArrayRawGetInt OpCode = 175
+	// Rx Ry NameIdx(16bit): Rx.#field = Ry (private field initialization / PrivateFieldAdd -
+	// throws TypeError if the private field already exists on Rx; unlike OpSetPrivateField,
+	// which requires the field to already exist)
+	OpDefinePrivateField OpCode = 176
+	// SpillIdx: Close any open upvalue pointing at spillSlots[SpillIdx] (8-bit
+	// index). Spill-slot counterpart to OpCloseUpvalue, needed for per-iteration
+	// bindings that live in a spill slot instead of a register - e.g. a class
+	// declared inside a loop body, whose name binding is always spill-based (#128).
+	OpCloseUpvalueSpill OpCode = 177
+	// SpillIdxHi SpillIdxLo: Like OpCloseUpvalueSpill but with a 16-bit spill index.
+	OpCloseUpvalueSpill16 OpCode = 178
+
 	// --- NEW: Global Variable Operations ---
-	OpGetGlobal     OpCode = 46 // Rx GlobalIdx(16bit): Rx = Globals[GlobalIdx] (direct indexed access)
-	OpSetGlobal     OpCode = 47 // GlobalIdx(16bit) Ry: Globals[GlobalIdx] = Ry (direct indexed access)
+	OpGetGlobal     OpCode = 46  // Rx GlobalIdx(16bit): Rx = Globals[GlobalIdx] (direct indexed access)
+	OpSetGlobal     OpCode = 47  // GlobalIdx(16bit) Ry: Globals[GlobalIdx] = Ry (direct indexed access)
 	OpSetGlobalInit OpCode = 145 // GlobalIdx(16bit) Ry: Globals[GlobalIdx] = Ry (init at declaration, bypasses TDZ check)
 	// --- END NEW ---
 
@@ -212,9 +240,9 @@ const (
 	OpIsNullish   OpCode = 53 // Rx Ry: Rx = (Ry === null || Ry === undefined) - efficient nullish check
 
 	// Jump variants for control flow optimization
-	OpJumpIfNull      OpCode = 54 // Ry Offset(16bit): Jump if Ry === null
-	OpJumpIfUndefined OpCode = 55 // Ry Offset(16bit): Jump if Ry === undefined
-	OpJumpIfNullish   OpCode = 56 // Ry Offset(16bit): Jump if Ry is null or undefined
+	OpJumpIfNull      OpCode = 54 // Ry Offset(32bit): Jump if Ry === null
+	OpJumpIfUndefined OpCode = 55 // Ry Offset(32bit): Jump if Ry === undefined
+	OpJumpIfNullish   OpCode = 56 // Ry Offset(32bit): Jump if Ry is null or undefined
 
 	// --- NEW: Spread Call Support ---
 	OpSpreadCall       OpCode = 57 // Rx FuncReg SpreadArgReg: Call function with spread array as arguments, result in Rx
@@ -251,8 +279,8 @@ const (
 
 	// --- Phase 4a: Handle Pending Actions ---
 	OpHandlePending OpCode = 67  // Handle pending actions after finally block
-	OpPushBreak     OpCode = 107 // TargetPC(16): Push break completion for try-finally
-	OpPushContinue  OpCode = 108 // TargetPC(16): Push continue completion for try-finally
+	OpPushBreak     OpCode = 107 // TargetPC(32): Push break completion for try-finally
+	OpPushContinue  OpCode = 108 // TargetPC(32): Push continue completion for try-finally
 	// --- END Phase 4a ---
 
 	// --- Module System ---
@@ -275,11 +303,47 @@ const (
 
 	// --- Module Support ---
 	OpLoadImportMeta OpCode = 96 // Rx: Load 'import.meta' object from current module context into register Rx
-	OpDynamicImport  OpCode = 97 // Rx SpecifierReg: Dynamically import module at runtime (specifier in SpecifierReg), store namespace in Rx
+	OpDynamicImport  OpCode = 97 // Rx SpecifierReg OptionsReg Flags: import() the module named in SpecifierReg (phase and whether OptionsReg holds options in Flags), store the promise in Rx
 
 	// --- Large Literal Support ---
 	OpAllocArray OpCode = 77 // Rx Len(16bit): Preallocate array of length Len into Rx, filled with undefined
 	OpArrayCopy  OpCode = 78 // Rx DestOffset(16bit) StartReg Count: Copy Count registers starting at StartReg into Rx at DestOffset
+
+	// --- Spread-Literal Element Append ---
+	// OpArrayAppendRaw appends the raw value in Ry to the end of the array in
+	// Rx (growing .length by 1), the same plain slice-append ArrayObject.Append
+	// already does in Go - unlike OpArraySpread, it never reads Ry through the
+	// iterator protocol first, so a Hole value (an array-literal elision - see
+	// compileArrayLiteralElement, paserati#300) survives the append unchanged
+	// instead of being resolved to Undefined. compileArrayLiteralWithSpread
+	// uses this for every regular (non-spread) element in a literal that also
+	// has a spread element, since the destination array's length at that
+	// point is only known at runtime (a prior spread may have contributed a
+	// variable number of items), ruling out OpArrayCopy's compile-time offset.
+	OpArrayAppendRaw OpCode = 179 // Rx Ry: Rx.elements = append(Rx.elements, Ry); Rx.length++
+
+	// --- Async iteration ---
+	// OpAsyncFromSyncIterator wraps the sync iterator in Ry as
+	// CreateAsyncFromSyncIterator does (reading its next method), for
+	// for-await and yield* over an iterable with no Symbol.asyncIterator.
+	OpAsyncFromSyncIterator OpCode = 180 // Rx Ry: Rx = CreateAsyncFromSyncIterator(Ry)
+	// OpAsyncYieldStar suspends an async generator for yield*: the async
+	// generator driver runs the delegation over the iterator in IterReg
+	// (next method in NextReg) and resumes the body with the result, or with
+	// a throw/return completion, storing a normal result in OutputReg.
+	OpAsyncYieldStar OpCode = 181 // OutputReg IterReg NextReg
+	OpCreateDeferredNamespace OpCode = 182 // Rx ModulePathIdx: the module's deferred (import defer) namespace, store in Rx
+	// OpTruncateWith drops the current frame's with objects beyond the first
+	// N, for control leaving `with` bodies by break/continue or exception.
+	OpTruncateWith OpCode = 185 // N
+	// OpDeclareGlobal creates an eval-declared global var or function binding
+	// (flags: DeclareGlobal*), leaving an existing var binding untouched and
+	// reflecting it on the global object; Ry is the function's value.
+	OpDeclareGlobal OpCode = 186 // GlobalIdx(16bit) NameIdx(16bit) Flags Ry
+	// OpPushPrivateEnv / OpPopPrivateEnv bracket one evaluation of a class
+	// declaring private names (see private_env.go).
+	OpPushPrivateEnv OpCode = 187 // BrandID(16bit)
+	OpPopPrivateEnv  OpCode = 188 // No operands
 
 	// --- Accessor Property Support ---
 	OpDefineAccessor        OpCode = 80 // ObjReg GetterReg SetterReg NameIdx(16bit): Define accessor property on object
@@ -361,6 +425,10 @@ func (op OpCode) String() string {
 		return "OpIterFastCheck"
 	case OpFastIterNext:
 		return "OpFastIterNext"
+	case OpArrayDestructFastCheck:
+		return "OpArrayDestructFastCheck"
+	case OpArrayRawGetInt:
+		return "OpArrayRawGetInt"
 	case OpEqual:
 		return "OpEqual"
 	case OpNotEqual:
@@ -455,6 +523,8 @@ func (op OpCode) String() string {
 		return "OpGetPrivateField"
 	case OpSetPrivateField:
 		return "OpSetPrivateField"
+	case OpDefinePrivateField:
+		return "OpDefinePrivateField"
 	case OpSetPrivateMethod:
 		return "OpSetPrivateMethod"
 	case OpHasPrivateField:
@@ -491,8 +561,14 @@ func (op OpCode) String() string {
 		return "OpCheckUninitialized"
 	case OpCloseUpvalue:
 		return "OpCloseUpvalue"
+	case OpCloseUpvalueSpill:
+		return "OpCloseUpvalueSpill"
+	case OpCloseUpvalueSpill16:
+		return "OpCloseUpvalueSpill16"
 	case OpIteratorCleanupAbrupt:
 		return "OpIteratorCleanupAbrupt"
+	case OpAsyncIteratorCleanupAbrupt:
+		return "OpAsyncIteratorCleanupAbrupt"
 	case OpIteratorCleanupAbruptIfNotDone:
 		return "OpIteratorCleanupAbruptIfNotDone"
 	case OpValidateSuperclass:
@@ -607,6 +683,16 @@ func (op OpCode) String() string {
 		return "OpGetModuleExport"
 	case OpCreateNamespace:
 		return "OpCreateNamespace"
+	case OpCreateDeferredNamespace:
+		return "OpCreateDeferredNamespace"
+	case OpTruncateWith:
+		return "OpTruncateWith"
+	case OpDeclareGlobal:
+		return "OpDeclareGlobal"
+	case OpPushPrivateEnv:
+		return "OpPushPrivateEnv"
+	case OpPopPrivateEnv:
+		return "OpPopPrivateEnv"
 
 	// --- Arguments Object ---
 	case OpGetArguments:
@@ -639,6 +725,12 @@ func (op OpCode) String() string {
 		return "OpAllocArray"
 	case OpArrayCopy:
 		return "OpArrayCopy"
+	case OpArrayAppendRaw:
+		return "OpArrayAppendRaw"
+	case OpAsyncFromSyncIterator:
+		return "OpAsyncFromSyncIterator"
+	case OpAsyncYieldStar:
+		return "OpAsyncYieldStar"
 	case OpDefineAccessor:
 		return "OpDefineAccessor"
 	case OpDefineAccessorDynamic:
@@ -673,6 +765,10 @@ func (op OpCode) String() string {
 		return "OpGetCallerLocal"
 	case OpSetCallerLocal:
 		return "OpSetCallerLocal"
+	case OpGetCallerUpvalue:
+		return "OpGetCallerUpvalue"
+	case OpSetCallerUpvalue:
+		return "OpSetCallerUpvalue"
 
 	default:
 		return fmt.Sprintf("UnknownOpcode(%d)", op)
@@ -719,6 +815,17 @@ type ScopeDescriptor struct {
 	// LocalNames[i] is the name of the variable in register i, or "" if not a named local.
 	LocalNames []string
 
+	// UpvalueNames maps the calling closure's upvalue index to the name it
+	// captures. A function containing direct eval captures every binding
+	// visible to it, so eval code can reach outer-function variables too.
+	UpvalueNames []string
+
+	// EvalEnvNames lists, innermost first, the names (among LocalNames and
+	// UpvalueNames) of the eval env objects visible at the eval: hidden
+	// bindings that hold the vars sloppy direct evals create in their
+	// callers' variable environments.
+	EvalEnvNames []string
+
 	// HasArgumentsBinding indicates if the caller's scope has an 'arguments' binding.
 	// This is true for functions (implicit arguments object) or when there's an 'arguments' parameter.
 	// Used for EvalDeclarationInstantiation to reject 'var arguments' that would conflict.
@@ -729,6 +836,26 @@ type ScopeDescriptor struct {
 	// already contains the function's implicit 'arguments' binding, causing a conflict.
 	InDefaultParameterScope bool
 
+	// ParamScopeHasArguments: the function's parameter scope binds
+	// 'arguments' (implicit arguments object, or a parameter so named).
+	ParamScopeHasArguments bool
+
+	// HasLexicalArguments: the function declares a let/const 'arguments'.
+	HasLexicalArguments bool
+
+	// ParameterNames are the calling function's parameter names, recorded
+	// when it has a direct eval in a parameter initializer: there the
+	// parameters live in an environment between the eval and the var
+	// environment its vars land in, so `var <parameter>` is a SyntaxError
+	// (EvalDeclarationInstantiation step 3).
+	ParameterNames []string
+
+	// ImmutableNames maps the immutable bindings visible at the eval (a named
+	// function expression's own name, a class's inner name) to whether an
+	// assignment to them throws even in sloppy code (true for class names;
+	// a sloppy assignment to a function expression's name is ignored).
+	ImmutableNames map[string]bool
+
 	// LexicalBindings contains names of let/const bindings in the caller's scope chain
 	// between the eval and the variable environment. Used to reject var declarations
 	// that would conflict with these lexical bindings (per 19.2.1.3 step 5.d).
@@ -738,6 +865,10 @@ type ScopeDescriptor struct {
 	// meaning super property access is valid. This is true when eval is called from
 	// within a method (class method or object method with concise syntax).
 	HasSuperBinding bool
+
+	// NewTargetAvailable indicates the caller is function code (or an arrow
+	// nested in function code), so eval code may reference new.target.
+	NewTargetAvailable bool
 
 	// InClassFieldInitializer indicates if direct eval is called from a class field initializer.
 	// Per ECMAScript, accessing 'arguments' in eval inside a class field initializer is a SyntaxError
@@ -755,40 +886,197 @@ type ScopeDescriptor struct {
 	CurrentPrivateBrandInfo *PrivateBrandInfoVM
 }
 
+// ColumnEntry records the source column in effect starting at Offset, in a
+// Chunk's sparse Columns table. See Chunk.Columns.
+type ColumnEntry struct {
+	Offset int // Byte offset into Chunk.Code where this column starts applying
+	Column int // 1-based column number (rune index within the line)
+}
+
 // Chunk represents a sequence of bytecode instructions and associated data.
 type Chunk struct {
-	Code           []byte             // The bytecode instructions (OpCodes and operands)
-	Constants      []Value            // Constant pool (Now uses Value from vm package)
-	Lines          []int              // Line number for each byte in Code (parallel array)
+	Code      []byte  // The bytecode instructions (OpCodes and operands)
+	Constants []Value // Constant pool (Now uses Value from vm package)
+	// lineRuns records the source line of each byte of Code as runs of equal
+	// lines (a run starts at the offset where the line changes): a byte of code
+	// costs a fraction of a byte here rather than a whole int, which is most of
+	// a compiled module's size otherwise. Read it through GetLine.
+	lineRuns  []lineRun
+	lineBytes int // bytes of Code with a recorded line
+	// Columns is a sparse, offset-ordered side table of column numbers, unlike
+	// Lines: recording one entry per source line the compiler crosses while
+	// emitting this chunk (see Compiler.markPosition) rather than one per byte
+	// of Code. GetColumn recovers the column in effect at a given offset by
+	// finding the latest entry at or before it - approximate (the start of
+	// whatever line was most recently entered, not necessarily the exact
+	// token at that offset) but enough to point a runtime error's caret at
+	// more than column 1 (#153). Empty for chunks compiled before this table
+	// existed and for hand-assembled chunks; GetColumn degrades to 0 (caller
+	// falls back to column 1) in that case.
+	Columns []ColumnEntry
+	// Source is the file this chunk was compiled from, so a runtime error can
+	// name and quote the right file. Without it every VM-raised error's
+	// Position.Source stayed nil and errors.DisplayErrors fell back to whatever
+	// source the embedder passed - the entry script - printing a line of the
+	// wrong file underneath an otherwise-correct line number (#148). Nil for
+	// hand-assembled chunks and any compile path that has no source file.
+	Source *source.SourceFile
+	// ModulePath is the module this chunk was compiled as part of (the loader's
+	// resolved path, or the driver's entry-module name), inherited by nested
+	// function chunks. Dynamic import() and import.meta inside a function body
+	// resolve against it, because the function may run long after its module
+	// finished, called from code in another module: the VM's "current module"
+	// is then the caller's, not the one containing the code (#183 follow-up).
+	// Empty for script (non-module) compiles.
+	ModulePath     string
 	ExceptionTable []ExceptionHandler // Exception handlers for try/catch blocks
-	IsStrict              bool               // Whether this chunk runs in strict mode
-	HasSimpleParameterList bool              // True if all params are plain identifiers (no defaults, rest, or destructuring)
-	ScopeDesc             *ScopeDescriptor   // Scope info for direct eval (nil if not needed)
-	MaxRegs        int                // Maximum registers needed to execute this chunk
-	NumSpillSlots  int                // Number of spill slots needed (for register overflow)
-	currentLine    int                // Current line for operand bytes (internal use)
+	// CallSiteNames names the callee of call instructions for error messages
+	// ("o.run is not a function"), keyed by the offset just past the
+	// instruction. Read-only once compiled; nil when nothing was recorded.
+	CallSiteNames map[int]string
+	// BuiltinGlobalNames and GlobalNames record the compiler's indexed global
+	// layout. InterpretChunk consumers use them to reject incompatible VMs before
+	// bytecode can read or overwrite a different binding at the same index.
+	// Empty metadata denotes a legacy chunk whose layout is unknown.
+	BuiltinGlobalNames     []string
+	GlobalNames            []string
+	IsStrict               bool             // Whether this chunk runs in strict mode
+	IsModule               bool             // A module's top-level code (its top-level this is undefined)
+	HasSimpleParameterList bool             // True if all params are plain identifiers (no defaults, rest, or destructuring)
+	ScopeDesc              *ScopeDescriptor // Scope info for direct eval (nil if not needed)
+	MaxRegs                int              // Maximum registers needed to execute this chunk
+	NumSpillSlots          int              // Number of spill slots needed (for register overflow)
+	currentLine            int              // Current line for operand bytes (internal use)
 	// Inline caches for property access sites within this chunk, indexed by bytecode offset
 	// (the IP where the opcode starts). This avoids a global map lookup per property access.
 	propInlineCaches []*PropInlineCache
 	// VarGlobalIndices tracks global indices that are var declarations (non-configurable per ECMAScript)
 	// These indices should have their heap slots marked as non-configurable (DontDelete)
 	VarGlobalIndices []uint16
+	// EvalSiteLexicals maps the offset of an OpDirectEval to the let/const/class
+	// names between that call and its variable environment (ScopeDescriptor's
+	// LexicalBindings for that call). Sites with none are absent.
+	EvalSiteLexicals map[int][]string
 	// Constant deduplication caches for O(1) lookup (avoids O(n) linear search)
-	stringConstCache  map[string]uint16  // Cache for string constants
-	intConstCache     map[int64]uint16   // Cache for integer constants
-	floatConstCache   map[float64]uint16 // Cache for float constants
+	stringConstCache map[string]uint16  // Cache for string constants
+	intConstCache    map[int64]uint16   // Cache for integer constants
+	// floatConstCache is keyed by the constant's raw IEEE-754 bit pattern,
+	// not the float64 itself: Go's built-in float equality (and so its map
+	// key equality) treats +0.0 == -0.0 as true and NaN == NaN as always
+	// false. A plain float64 key would therefore alias -0 constants onto an
+	// existing +0 entry (a silent wrong-value bug - see A5's dedup
+	// acceptance criteria) while making every NaN constant uncacheable
+	// (harmless before the pool had a hard cap; now it needlessly spends
+	// slots against constantPoolCapacity). Bit-pattern keys make both
+	// distinctions exact and let repeated identical NaN literals dedup
+	// normally.
+	floatConstCache map[uint64]uint16
 }
 
-// GetLine returns the source line number corresponding to a given bytecode offset.
-// It assumes the Lines slice is populated correctly (same length as Code, storing line per OpCode).
+type lineRun struct {
+	start int32 // first code offset of the run
+	line  int32
+}
+
+// addLine records the line of the next byte of Code.
+func (c *Chunk) addLine(line int) {
+	if n := len(c.lineRuns); n == 0 || c.lineRuns[n-1].line != int32(line) {
+		c.lineRuns = append(c.lineRuns, lineRun{int32(c.lineBytes), int32(line)})
+	}
+	c.lineBytes++
+}
+
+// SetLines records the line of each byte of Code, for hand-assembled chunks.
+func (c *Chunk) SetLines(lines ...int) {
+	c.lineRuns, c.lineBytes = nil, 0
+	for _, l := range lines {
+		c.addLine(l)
+	}
+}
+
+// LineBytes is the number of bytes of code that have a recorded line.
+func (c *Chunk) LineBytes() int { return c.lineBytes }
+
+// GetLine returns the source line number corresponding to a given bytecode
+// offset, or 0 for an offset without line information.
 func (c *Chunk) GetLine(offset int) int {
-	// Basic bounds check
-	if offset < 0 || offset >= len(c.Lines) {
-		// Return 0 or -1 to indicate an invalid offset or missing line info?
-		// Let's return 0, assuming line numbers are 1-based.
+	if offset < 0 || offset >= c.lineBytes {
 		return 0
 	}
-	return c.Lines[offset]
+	runs := c.lineRuns
+	i := sort.Search(len(runs), func(i int) bool { return int(runs[i].start) > offset })
+	return int(runs[i-1].line)
+}
+
+// compact releases the spare capacity append left on the chunk's buffers. A
+// compiled chunk is never appended to again, and a session keeps every module
+// it compiled.
+func (c *Chunk) compact() {
+	c.Code = slices.Clip(c.Code)
+	c.Constants = slices.Clip(c.Constants)
+	c.lineRuns = slices.Clip(c.lineRuns)
+}
+
+// Compact trims the chunk and the function chunks in its constants.
+func (c *Chunk) Compact() {
+	c.compact()
+	for _, k := range c.Constants {
+		if k.Type() == TypeFunction {
+			if fn := k.AsFunction(); fn != nil && fn.Chunk != nil {
+				fn.Chunk.Compact()
+			}
+		}
+	}
+}
+
+// GetColumn returns the column in effect at a given bytecode offset, per the
+// sparse Columns table (see Chunk.Columns) - the column of the latest entry
+// at or before offset. Returns 0 (not a valid 1-based column) when Columns is
+// empty or offset precedes every entry, so callers can tell "no data" apart
+// from a genuine column and fall back accordingly.
+func (c *Chunk) GetColumn(offset int) int {
+	entries := c.Columns
+	lo, hi := 0, len(entries)-1
+	result := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if entries[mid].Offset <= offset {
+			result = entries[mid].Column
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return result
+}
+
+// MarkColumn records that, starting at the given bytecode offset, source
+// column applies. Called by the compiler at the same points it tracks the
+// current line (Compiler.markPosition) with offset always len(chunk.Code) at
+// that moment, so across the calls building up one chunk, offset is always
+// non-decreasing (Code only grows by appending, never truncated) and can
+// repeat only immediately - GetColumn's binary search relies on that
+// ordering. A call at the same offset as the table's current last entry
+// (e.g. two line changes with no code emitted between them) overwrites that
+// entry rather than appending a sibling one, so the table never carries two
+// entries for the same offset; only the last entry is ever checked for a
+// repeat; an out-of-order offset older than the last entry is a caller bug,
+// not something this method can safely paper over.
+func (c *Chunk) MarkColumn(offset, column int) {
+	if n := len(c.Columns); n > 0 && c.Columns[n-1].Offset == offset {
+		c.Columns[n-1].Column = column
+		return
+	}
+	c.Columns = append(c.Columns, ColumnEntry{Offset: offset, Column: column})
+}
+
+// SetCallSiteName records the callee description of the call instruction
+// ending at offset.
+func (c *Chunk) SetCallSiteName(offset int, name string) {
+	if c.CallSiteNames == nil {
+		c.CallSiteNames = make(map[int]string)
+	}
+	c.CallSiteNames[offset] = name
 }
 
 // NewChunk creates a new, empty Chunk.
@@ -796,7 +1084,6 @@ func NewChunk() *Chunk {
 	return &Chunk{
 		Code:             make([]byte, 0),
 		Constants:        make([]Value, 0),
-		Lines:            make([]int, 0),
 		ExceptionTable:   make([]ExceptionHandler, 0),
 		VarGlobalIndices: make([]uint16, 0),
 	}
@@ -817,7 +1104,7 @@ func (c *Chunk) AddVarGlobalIndex(idx uint16) {
 // The line number is tracked for error reporting.
 func (c *Chunk) WriteOpCode(op OpCode, line int) {
 	c.Code = append(c.Code, byte(op))
-	c.Lines = append(c.Lines, line)
+	c.addLine(line)
 	c.currentLine = line // Track for subsequent operand bytes
 }
 
@@ -826,22 +1113,75 @@ func (c *Chunk) WriteOpCode(op OpCode, line int) {
 // Note: Named EmitByte instead of WriteByte to avoid conflict with io.ByteWriter interface.
 func (c *Chunk) EmitByte(b byte) {
 	c.Code = append(c.Code, b)
-	c.Lines = append(c.Lines, c.currentLine) // Keep Lines parallel to Code
+	c.addLine(c.currentLine)
 }
 
 // WriteUint16 adds a 16-bit unsigned integer operand (e.g., for larger constant indices or jump offsets).
 // Encoded as Big Endian. Uses the line number from the most recent WriteOpCode call.
 func (c *Chunk) WriteUint16(val uint16) {
 	c.Code = append(c.Code, byte(val>>8))
-	c.Lines = append(c.Lines, c.currentLine)
+	c.addLine(c.currentLine)
 	c.Code = append(c.Code, byte(val&0xff))
-	c.Lines = append(c.Lines, c.currentLine)
+	c.addLine(c.currentLine)
+}
+
+// WriteUint32 adds a 32-bit unsigned integer operand (used for jump/branch
+// offsets, which need a wider range than 16 bits can hold for very large
+// compiled functions - see #482). Encoded as Big Endian. Uses the line number
+// from the most recent WriteOpCode call.
+func (c *Chunk) WriteUint32(val uint32) {
+	c.Code = append(c.Code, byte(val>>24))
+	c.addLine(c.currentLine)
+	c.Code = append(c.Code, byte(val>>16))
+	c.addLine(c.currentLine)
+	c.Code = append(c.Code, byte(val>>8))
+	c.addLine(c.currentLine)
+	c.Code = append(c.Code, byte(val&0xff))
+	c.addLine(c.currentLine)
+}
+
+// readInt32BE decodes a signed 32-bit Big Endian value from the first 4 bytes
+// of b (used to decode jump/branch offsets in the VM's dispatch loop).
+func readInt32BE(b []byte) int32 {
+	return int32(uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]))
+}
+
+// constantPoolCapacity is the number of distinct constants a chunk can hold:
+// LoadConst and friends address the pool with a uint16 operand, so indices
+// 0..65535 are representable and a 65,537th distinct entry is not (A5).
+const constantPoolCapacity = 65536
+
+// ConstantPoolExhaustionPanic is the panic value AddConstant raises when a
+// chunk's constant pool is already at constantPoolCapacity and a genuinely
+// new (non-duplicate) constant is requested. It is a distinct, exported type
+// so a caller in another package - the compiler's top-level recover in
+// Compile() - can identify it specifically and turn it into a normal,
+// catchable errors.PaseratiError instead of either crashing the process or
+// (the bug this replaces) silently narrowing the overflowed index back into
+// uint16 range and returning the wrong existing constant. AddConstant is
+// called from well over a hundred unchecked compiler call sites, so
+// panicking here - rather than threading an error return through all of
+// them - mirrors regalloc.go's registerExhaustionPanic for the same reason.
+type ConstantPoolExhaustionPanic struct {
+	// Capacity is the pool's fixed capacity (constantPoolCapacity) at the
+	// time of the panic, included so callers don't need to import the
+	// unexported constant to report a useful message.
+	Capacity int
+}
+
+func (p ConstantPoolExhaustionPanic) Error() string {
+	return fmt.Sprintf("too many distinct constants in one chunk: exceeds the %d-entry limit addressable by a constant-pool index", p.Capacity)
 }
 
 // AddConstant adds a value to the chunk's constant pool and returns its index.
 // Returns a uint16 as we might need more than 256 constants.
-// Deduplicates constants to avoid storing the same value multiple times.
+// Deduplicates constants to avoid storing the same value multiple times: an
+// already-present constant is always returned from cache/scan, even once the
+// pool is at capacity, so filling the pool cannot break code that only
+// re-references constants it already emitted.
 // Uses type-specific caches for O(1) lookup of common types (strings, integers, floats).
+// Panics with ConstantPoolExhaustionPanic (see above) if a genuinely new
+// constant would push the pool past constantPoolCapacity.
 func (c *Chunk) AddConstant(v Value) uint16 {
 	// Fast path: use type-specific caches for common types
 	switch v.Type() {
@@ -852,6 +1192,7 @@ func (c *Chunk) AddConstant(v Value) uint16 {
 		} else if idx, exists := c.stringConstCache[s]; exists {
 			return idx
 		}
+		c.checkConstantPoolCapacity()
 		// Add new constant
 		c.Constants = append(c.Constants, v)
 		idx := uint16(len(c.Constants) - 1)
@@ -865,32 +1206,31 @@ func (c *Chunk) AddConstant(v Value) uint16 {
 		} else if idx, exists := c.intConstCache[i]; exists {
 			return idx
 		}
+		c.checkConstantPoolCapacity()
 		c.Constants = append(c.Constants, v)
 		idx := uint16(len(c.Constants) - 1)
 		c.intConstCache[i] = idx
 		return idx
 
 	case TypeFloatNumber:
-		f := v.AsFloat()
+		bits := math.Float64bits(v.AsFloat())
 		if c.floatConstCache == nil {
-			c.floatConstCache = make(map[float64]uint16)
-		} else if idx, exists := c.floatConstCache[f]; exists {
+			c.floatConstCache = make(map[uint64]uint16)
+		} else if idx, exists := c.floatConstCache[bits]; exists {
 			return idx
 		}
+		c.checkConstantPoolCapacity()
 		c.Constants = append(c.Constants, v)
 		idx := uint16(len(c.Constants) - 1)
-		c.floatConstCache[f] = idx
+		c.floatConstCache[bits] = idx
 		return idx
 
 	case TypeDictObject:
 		// Skip deduplication for DictObject to avoid memory corruption issues
 		// (DictObjects like enums are typically unique anyway)
+		c.checkConstantPoolCapacity()
 		c.Constants = append(c.Constants, v)
-		idx := len(c.Constants) - 1
-		if idx > 65535 {
-			panic("Too many constants in one chunk.")
-		}
-		return uint16(idx)
+		return uint16(len(c.Constants) - 1)
 	}
 
 	// Fallback: linear search for other types (functions, objects, etc.)
@@ -901,12 +1241,19 @@ func (c *Chunk) AddConstant(v Value) uint16 {
 	}
 
 	// Constant doesn't exist, add it
+	c.checkConstantPoolCapacity()
 	c.Constants = append(c.Constants, v)
-	idx := len(c.Constants) - 1
-	if idx > 65535 {
-		panic("Too many constants in one chunk.")
+	return uint16(len(c.Constants) - 1)
+}
+
+// checkConstantPoolCapacity panics with ConstantPoolExhaustionPanic if the
+// pool is already full. Call immediately before appending a confirmed-new
+// constant - never after, which would let a 65,537th entry get appended (and
+// so be observably reachable by a stale index range) before the check fires.
+func (c *Chunk) checkConstantPoolCapacity() {
+	if len(c.Constants) >= constantPoolCapacity {
+		panic(ConstantPoolExhaustionPanic{Capacity: constantPoolCapacity})
 	}
-	return uint16(idx)
 }
 
 // --- Disassembly ---
@@ -1001,11 +1348,16 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		OpIn, OpInstanceof,
 		OpBitwiseAnd, OpBitwiseOr, OpBitwiseXor,
 		OpShiftLeft, OpShiftRight, OpUnsignedShiftRight,
-		OpIterFastCheck:
+		OpIterFastCheck, OpAsyncIteratorCleanupAbrupt:
 		return c.registerRegisterRegisterInstruction(builder, instruction.String(), offset) // Rx, Ry, Rz
 
 	case OpFastIterNext:
 		return c.registerRegisterRegisterRegisterInstruction(builder, instruction.String(), offset) // Rx, Ry, Rz, Rw
+
+	case OpArrayDestructFastCheck:
+		return c.registerRegisterInstruction(builder, instruction.String(), offset) // Rx, Ry
+	case OpArrayRawGetInt:
+		return c.registerRegisterUint16Instruction(builder, instruction.String(), offset, "Idx") // Rx, Ry, Idx(16bit)
 
 	case OpCall, OpTailCall:
 		return c.callInstruction(builder, instruction.String(), offset)
@@ -1064,6 +1416,12 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		return c.registerRegisterRegisterInstruction(builder, instruction.String(), offset)
 	case OpArraySpread:
 		return c.registerRegisterInstruction(builder, instruction.String(), offset)
+	case OpArrayAppendRaw:
+		return c.registerRegisterInstruction(builder, instruction.String(), offset)
+	case OpAsyncFromSyncIterator:
+		return c.registerRegisterInstruction(builder, instruction.String(), offset)
+	case OpAsyncYieldStar:
+		return c.registerRegisterRegisterInstruction(builder, instruction.String(), offset)
 	case OpObjectSpread:
 		return c.registerRegisterInstruction(builder, instruction.String(), offset)
 
@@ -1079,10 +1437,15 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 	case OpToPropertyKey:
 		return c.simpleInstruction(builder, instruction.String(), offset)
 	case OpTypeofIdentifier:
-		return c.registerConstantInstruction(builder, instruction.String(), offset, false)
+		// Rx NameIdx(16bit): a 1-byte register operand followed by a 2-byte
+		// constant index (see the VM's execution case), not the 1-byte
+		// constant index isUint16Const=false would decode (#109).
+		return c.registerConstantInstruction(builder, instruction.String(), offset, true)
 	case OpGetPrivateField:
 		return c.registerRegisterConstantInstruction(builder, instruction.String(), offset, "NameIdx")
 	case OpSetPrivateField:
+		return c.registerRegisterConstantInstruction(builder, instruction.String(), offset, "NameIdx")
+	case OpDefinePrivateField:
 		return c.registerRegisterConstantInstruction(builder, instruction.String(), offset, "NameIdx")
 	case OpSetPrivateMethod:
 		return c.registerRegisterConstantInstruction(builder, instruction.String(), offset, "NameIdx")
@@ -1136,6 +1499,8 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		return c.registerInstruction(builder, instruction.String(), offset) // ObjReg
 	case OpPopWithObject:
 		return c.simpleInstruction(builder, instruction.String(), offset) // No operands
+	case OpTruncateWith:
+		return c.byteOperandInstruction(builder, instruction.String(), offset) // N
 	case OpGetWithProperty:
 		return c.registerConstantInstruction(builder, instruction.String(), offset, true) // Rx NameIdx(16bit)
 	case OpSetWithProperty:
@@ -1189,8 +1554,8 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 	case OpHandlePending:
 		return c.simpleInstruction(builder, instruction.String(), offset) // No operands
 	case OpPushBreak, OpPushContinue:
-		// Format: OpPushBreak/Continue(1) + TargetOffset(2 bytes, 16-bit signed)
-		return c.constantInstruction16(builder, instruction.String(), offset)
+		// Format: OpPushBreak/Continue(1) + TargetOffset(4 bytes, 32-bit signed) - see #482
+		return c.pushCompletionInstruction(builder, instruction.String(), offset)
 	// --- END Phase 4a ---
 
 	// --- Module System ---
@@ -1200,6 +1565,26 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		return c.registerConstantConstantInstruction(builder, "OpGetModuleExport", offset)
 	case OpCreateNamespace:
 		return c.registerConstantInstruction(builder, "OpCreateNamespace", offset, true)
+	case OpCreateDeferredNamespace:
+		return c.registerConstantInstruction(builder, "OpCreateDeferredNamespace", offset, true)
+	case OpPushPrivateEnv:
+		if offset+2 >= len(c.Code) {
+			builder.WriteString("OpPushPrivateEnv (missing operand)\n")
+			return offset + 1
+		}
+		builder.WriteString(fmt.Sprintf("%-16s brand %d\n", "OpPushPrivateEnv", uint16(c.Code[offset+1])<<8|uint16(c.Code[offset+2])))
+		return offset + 3
+	case OpPopPrivateEnv:
+		return c.simpleInstruction(builder, "OpPopPrivateEnv", offset)
+	case OpDeclareGlobal:
+		if offset+6 >= len(c.Code) {
+			builder.WriteString("OpDeclareGlobal (missing operands)\n")
+			return offset + 1
+		}
+		gi := uint16(c.Code[offset+1])<<8 | uint16(c.Code[offset+2])
+		ni := uint16(c.Code[offset+3])<<8 | uint16(c.Code[offset+4])
+		builder.WriteString(fmt.Sprintf("%-16s G%d %s flags=%d R%d\n", "OpDeclareGlobal", gi, c.Constants[ni].Inspect(), c.Code[offset+5], c.Code[offset+6]))
+		return offset + 7
 
 	// --- Arguments Object ---
 	case OpGetArguments:
@@ -1226,7 +1611,7 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 	case OpLoadImportMeta:
 		return c.loadThisInstruction(builder, instruction.String(), offset) // Same format as OpLoadThis: one register operand
 	case OpDynamicImport:
-		return c.registerRegisterInstruction(builder, "OpDynamicImport", offset) // Rx SpecifierReg
+		return c.registerRegisterRegisterRegisterInstruction(builder, "OpDynamicImport", offset) // Rx SpecifierReg OptionsReg Flags
 
 	// --- Large Literal Support ---
 	case OpAllocArray:
@@ -1347,6 +1732,26 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		builder.WriteString(fmt.Sprintf("%-16s Spill[%d], R%d\n", "OpStoreSpill16", spillIdx, srcReg))
 		return offset + 4
 
+	case OpCloseUpvalueSpill:
+		// SpillIdx: Close any open upvalue pointing at spillSlots[SpillIdx]
+		if offset+1 >= len(c.Code) {
+			builder.WriteString("OpCloseUpvalueSpill (missing operands)\n")
+			return offset + 1
+		}
+		spillIdx := c.Code[offset+1]
+		builder.WriteString(fmt.Sprintf("%-16s Spill[%d]\n", "OpCloseUpvalueSpill", spillIdx))
+		return offset + 2
+
+	case OpCloseUpvalueSpill16:
+		// SpillIdxHi SpillIdxLo: Close any open upvalue pointing at spillSlots[SpillIdx] (16-bit index)
+		if offset+2 >= len(c.Code) {
+			builder.WriteString("OpCloseUpvalueSpill16 (missing operands)\n")
+			return offset + 1
+		}
+		spillIdx := uint16(c.Code[offset+1])<<8 | uint16(c.Code[offset+2])
+		builder.WriteString(fmt.Sprintf("%-16s Spill[%d]\n", "OpCloseUpvalueSpill16", spillIdx))
+		return offset + 3
+
 	case OpArrayCopy:
 		// Rx, DestOffset(16), StartReg, Count
 		if offset+5 >= len(c.Code) {
@@ -1393,6 +1798,20 @@ func (c *Chunk) disassembleInstruction(builder *strings.Builder, offset int) int
 		builder.WriteString(fmt.Sprintf("%-20s CallerR%d R%d\n", "OpSetCallerLocal", callerReg, srcReg))
 		return offset + 3
 
+	case OpGetCallerUpvalue, OpSetCallerUpvalue:
+		if offset+3 >= len(c.Code) {
+			builder.WriteString(OpCode(c.Code[offset]).String() + " (missing operands)\n")
+			return offset + 1
+		}
+		if OpCode(c.Code[offset]) == OpGetCallerUpvalue {
+			idx := int(c.Code[offset+2])<<8 | int(c.Code[offset+3])
+			builder.WriteString(fmt.Sprintf("%-20s R%d CallerU%d\n", "OpGetCallerUpvalue", c.Code[offset+1], idx))
+		} else {
+			idx := int(c.Code[offset+1])<<8 | int(c.Code[offset+2])
+			builder.WriteString(fmt.Sprintf("%-20s CallerU%d R%d\n", "OpSetCallerUpvalue", idx, c.Code[offset+3]))
+		}
+		return offset + 4
+
 	default:
 		builder.WriteString(fmt.Sprintf("Unknown opcode %d\n", instruction))
 		return offset + 1 // Advance by 1 for unknown opcodes
@@ -1407,6 +1826,16 @@ func (c *Chunk) registerInstruction(builder *strings.Builder, name string, offse
 	}
 	reg := c.Code[offset+1]
 	builder.WriteString(fmt.Sprintf("%-16s R%d\n", name, reg))
+	return offset + 2
+}
+
+// byteOperandInstruction handles disassembly of instructions like OpCode N
+func (c *Chunk) byteOperandInstruction(builder *strings.Builder, name string, offset int) int {
+	if offset+1 >= len(c.Code) {
+		builder.WriteString(fmt.Sprintf("%s (missing operand)\n", name))
+		return offset + 1
+	}
+	builder.WriteString(fmt.Sprintf("%-16s %d\n", name, c.Code[offset+1]))
 	return offset + 2
 }
 
@@ -1521,6 +1950,21 @@ func (c *Chunk) deleteWithPropertyInstruction(builder *strings.Builder, name str
 }
 
 // constantInstruction16 handles OpCode ConstIdx(16bit) - for instructions that only take a constant index
+// pushCompletionInstruction disassembles OpPushBreak/OpPushContinue: OpCode(1)
+// + TargetOffset(4 bytes, 32-bit signed), relative to the position right after
+// the offset (see the VM's OpPushBreak/OpPushContinue handlers for the same
+// arithmetic used at runtime).
+func (c *Chunk) pushCompletionInstruction(builder *strings.Builder, name string, offset int) int {
+	if offset+4 >= len(c.Code) {
+		builder.WriteString(fmt.Sprintf("%s (missing operands)\n", name))
+		return offset + 1
+	}
+	targetOffset := readInt32BE(c.Code[offset+1 : offset+5])
+	targetPC := offset + 5 + int(targetOffset)
+	builder.WriteString(fmt.Sprintf("%-16s %d (to %04d)\n", name, targetOffset, targetPC))
+	return offset + 5 // Opcode + 4 bytes for offset
+}
+
 func (c *Chunk) constantInstruction16(builder *strings.Builder, name string, offset int) int {
 	if offset+2 >= len(c.Code) {
 		builder.WriteString(fmt.Sprintf("%s (missing operands)\n", name))
@@ -1754,8 +2198,8 @@ func (c *Chunk) jumpInstruction(builder *strings.Builder, name string, offset in
 		operandOffset = 2
 	}
 
-	// Need 2 bytes for the jump offset
-	if offset+operandOffset+1 >= len(c.Code) {
+	// Need 4 bytes for the jump offset (see #482 - widened from 16 to 32 bits)
+	if offset+operandOffset+3 >= len(c.Code) {
 		builder.WriteString(fmt.Sprintf("%s (missing jump offset)\n", name))
 		// Approximate return offset
 		if offset+operandOffset < len(c.Code) {
@@ -1767,16 +2211,15 @@ func (c *Chunk) jumpInstruction(builder *strings.Builder, name string, offset in
 		return offset + 1
 	}
 
-	jumpOffset := int16(uint16(c.Code[offset+operandOffset])<<8 | uint16(c.Code[offset+operandOffset+1]))
-	jumpTarget := offset + 3 + int(jumpOffset) // Offset relative to *after* this instruction
+	jumpOffset := readInt32BE(c.Code[offset+operandOffset : offset+operandOffset+4])
+	jumpTarget := offset + operandOffset + 4 + int(jumpOffset) // Offset relative to *after* this instruction
 	if hasRegister {
-		jumpTarget++ // Account for register byte
 		reg := c.Code[offset+1]
 		builder.WriteString(fmt.Sprintf("%-16s R%d, %d (to %04d)\n", name, reg, jumpOffset, jumpTarget))
-		return offset + 4 // Op + Reg + Offset(2)
+		return offset + 6 // Op + Reg + Offset(4)
 	} else {
 		builder.WriteString(fmt.Sprintf("%-16s %d (to %04d)\n", name, jumpOffset, jumpTarget))
-		return offset + 3 // Op + Offset(2)
+		return offset + 5 // Op + Offset(4)
 	}
 }
 
@@ -1873,6 +2316,20 @@ func (c *Chunk) registerRegisterConstantInstruction(builder *strings.Builder, na
 
 	builder.WriteString(fmt.Sprintf("%-16s R%d, R%d, %s %d (%s)\n", name, regX, regY, constName, constIdx, constValue))
 	return offset + 5 // Opcode + Rx + Ry + ConstIdx(2 bytes)
+}
+
+// registerRegisterUint16Instruction handles OpCode Rx Ry Imm(16bit) where the
+// 16-bit operand is a raw immediate (not a constant-pool index).
+func (c *Chunk) registerRegisterUint16Instruction(builder *strings.Builder, name string, offset int, immName string) int {
+	if offset+4 >= len(c.Code) {
+		builder.WriteString(fmt.Sprintf("%s (missing operands)\n", name))
+		return offset + 5
+	}
+	regX := c.Code[offset+1]
+	regY := c.Code[offset+2]
+	imm := uint16(c.Code[offset+3])<<8 | uint16(c.Code[offset+4])
+	builder.WriteString(fmt.Sprintf("%-16s R%d, R%d, %s %d\n", name, regX, regY, immName, imm))
+	return offset + 5 // Opcode + Rx + Ry + Imm(2 bytes)
 }
 
 // registerRegisterRegisterConstantInstruction handles OpCode Rx Ry Rz ConstIdx(16bit)

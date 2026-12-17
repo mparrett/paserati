@@ -17,8 +17,8 @@ func (t *TextEncoderInitializer) InitTypes(ctx *TypeContext) error {
 	if uint8ArrayCtor, ok := ctx.GetType("Uint8Array"); ok {
 		if objType, ok2 := uint8ArrayCtor.(*types.ObjectType); ok2 {
 			// Use the constructor's call signature return type (the instance type)
-			if len(objType.CallSignatures) > 0 && objType.CallSignatures[0].ReturnType != nil {
-				encodeReturnType = objType.CallSignatures[0].ReturnType
+			if len(objType.CallSigs()) > 0 && objType.CallSigs()[0].ReturnType != nil {
+				encodeReturnType = objType.CallSigs()[0].ReturnType
 			}
 		}
 	}
@@ -52,12 +52,15 @@ func (t *TextEncoderInitializer) InitRuntime(ctx *RuntimeContext) error {
 			input = args[0].ToString()
 		}
 		data := []byte(input)
-		arr := vm.NewArray()
-		arrObj := arr.AsArray()
-		for _, b := range data {
-			arrObj.Append(vm.NumberValue(float64(b)))
-		}
-		return arr, nil
+		// Per spec, TextEncoder.prototype.encode() returns a real Uint8Array,
+		// not a plain array of byte values - callers routinely branch on
+		// .byteLength (e.g. undici's extractBody guards enqueue() with
+		// `if (buffer.byteLength)`), which is undefined (falsy) on a plain
+		// Array and silently drops/hangs every such stream (#393).
+		bufVal := vm.NewArrayBuffer(len(data))
+		backing := bufVal.AsArrayBuffer()
+		copy(backing.GetData(), data)
+		return vm.NewTypedArray(vm.TypedArrayUint8, backing, 0, -1), nil
 	}))
 
 	ctor := vm.NewNativeFunction(0, true, "TextEncoder", func(args []vm.Value) (vm.Value, error) {
@@ -65,10 +68,11 @@ func (t *TextEncoderInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return inst, nil
 	})
 
-	if nf := ctor.AsNativeFunction(); nf != nil {
+	if ctor.Type() == vm.TypeNativeFunction {
+		nf := ctor.AsNativeFunction()
 		withProps := vm.NewConstructorWithProps(nf.Arity, nf.Variadic, nf.Name, nf.Fn)
 		ctorProps := withProps.AsNativeFunctionWithProps()
-		ctorProps.Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(encoderProto))
+		ctorProps.Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(encoderProto))
 		encoderProto.SetOwnNonEnumerable("constructor", withProps)
 		return ctx.DefineGlobal("TextEncoder", withProps)
 	}
@@ -88,14 +92,26 @@ func (t *TextDecoderInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("encoding", types.String).
 		WithProperty("fatal", types.Boolean).
 		WithProperty("ignoreBOM", types.Boolean).
-		WithProperty("decode", types.NewSimpleFunction([]types.Type{}, types.String))
+		// decode(input?: AllowSharedBufferSource, options?: TextDecodeOptions)
+		// FIXME: the runtime ignores options.stream (a multi-byte sequence
+		// split across chunks is not carried over).
+		WithProperty("decode", types.NewFunctionType(&types.Signature{
+			ParameterNames: []string{"input", "options"},
+			ParameterTypes: []types.Type{types.Any, types.NewObjectType().WithOptionalProperty("stream", types.Boolean)},
+			ReturnType:     types.String,
+			OptionalParams: []bool{true, true},
+		}))
 
-	// TextDecoder constructor type - takes optional encoding string
+	// new TextDecoder(label?: string, options?: TextDecoderOptions)
+	decoderOptions := types.NewObjectType().
+		WithOptionalProperty("fatal", types.Boolean).
+		WithOptionalProperty("ignoreBOM", types.Boolean)
 	ctorType := types.NewObjectType().
 		WithSimpleCallSignature([]types.Type{}, protoType).
 		WithSimpleCallSignature([]types.Type{types.String}, protoType).
 		WithSimpleConstructSignature([]types.Type{}, protoType).
 		WithSimpleConstructSignature([]types.Type{types.String}, protoType).
+		WithSimpleConstructSignature([]types.Type{types.String, decoderOptions}, protoType).
 		WithProperty("prototype", protoType)
 
 	return ctx.DefineGlobal("TextDecoder", ctorType)
@@ -110,20 +126,70 @@ func (t *TextDecoderInitializer) InitRuntime(ctx *RuntimeContext) error {
 	decoderProto.SetOwnNonEnumerable("ignoreBOM", vm.BooleanValue(false))
 
 	decoderProto.SetOwnNonEnumerable("decode", vm.NewNativeFunction(1, false, "decode", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
+		// input is a WebIDL optional BufferSource with no explicit default -
+		// per the WHATWG WebIDL ECMAScript binding, an omitted argument and
+		// one explicitly passed as `undefined` are equivalent for such a
+		// parameter (unlike an ECMA-262 native whose spec text says "if X is
+		// not present", e.g. Array.prototype.reduce's initialValue - see
+		// arguments_length_optional_params.ts for that distinction), so
+		// `decoder.decode(undefined)` must return "" exactly like
+		// `decoder.decode()` does, not stringify the value to "undefined".
+		if len(args) == 0 || args[0].IsUndefined() {
 			return vm.NewString(""), nil
 		}
 		input := args[0]
-		// Handle ArrayObject (Uint8Array-like)
-		if arrObj := input.AsArray(); arrObj != nil {
+		switch input.Type() {
+		case vm.TypeTypedArray:
+			// A real Uint8Array (or any other TypedArray view) - the case that
+			// matters most, since every ReadableStream/fetch body chunk is one
+			// (#212). Per spec, decode() treats the input as a raw byte range:
+			// the view's byteOffset/byteLength window into its backing buffer,
+			// regardless of the view's element kind.
+			ta := input.AsTypedArray()
+			raw := ta.GetBufferData().GetData()
+			start := ta.GetByteOffset()
+			end := start + ta.GetByteLength()
+			if start > len(raw) {
+				start = len(raw)
+			}
+			if end > len(raw) {
+				end = len(raw)
+			}
+			if start > end {
+				start = end
+			}
+			return vm.NewString(string(raw[start:end])), nil
+		case vm.TypeDataView:
+			// Another ArrayBufferView (#581): same byteOffset/byteLength window.
+			dv := input.AsDataView()
+			raw := dv.GetBufferData().GetData()
+			start := dv.GetByteOffset()
+			end := start + dv.GetByteLength()
+			if end > len(raw) {
+				end = len(raw)
+			}
+			if start > end {
+				start = end
+			}
+			return vm.NewString(string(raw[start:end])), nil
+		case vm.TypeArrayBuffer:
+			ab := input.AsArrayBuffer()
+			return vm.NewString(string(ab.GetData())), nil
+		case vm.TypeArray:
+			// Not a real BufferSource. TextEncoder.encode() no longer returns
+			// one of these (#393 - it returns a real Uint8Array now), but
+			// decode() stays lenient for any other plain array of byte values
+			// a caller might hand it.
+			arrObj := input.AsArray()
 			bytes := make([]byte, arrObj.Length())
 			for i := 0; i < arrObj.Length(); i++ {
 				val := arrObj.Get(i)
 				bytes[i] = byte(val.ToFloat())
 			}
 			return vm.NewString(string(bytes)), nil
+		default:
+			return vm.NewString(input.ToString()), nil
 		}
-		return vm.NewString(input.ToString()), nil
 	}))
 
 	ctor := vm.NewNativeFunction(0, true, "TextDecoder", func(args []vm.Value) (vm.Value, error) {
@@ -138,10 +204,11 @@ func (t *TextDecoderInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.NewValueFromPlainObject(inst), nil
 	})
 
-	if nf := ctor.AsNativeFunction(); nf != nil {
+	if ctor.Type() == vm.TypeNativeFunction {
+		nf := ctor.AsNativeFunction()
 		withProps := vm.NewConstructorWithProps(nf.Arity, nf.Variadic, nf.Name, nf.Fn)
 		ctorProps := withProps.AsNativeFunctionWithProps()
-		ctorProps.Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(decoderProto))
+		ctorProps.Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(decoderProto))
 		decoderProto.SetOwnNonEnumerable("constructor", withProps)
 		return ctx.DefineGlobal("TextDecoder", withProps)
 	}

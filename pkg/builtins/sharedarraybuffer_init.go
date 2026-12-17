@@ -19,11 +19,19 @@ func (s *SharedArrayBufferInitializer) InitTypes(ctx *TypeContext) error {
 	// Create SharedArrayBuffer.prototype type
 	sharedArrayBufferProtoType := types.NewObjectType().
 		WithProperty("byteLength", types.Number).
+		WithProperty("maxByteLength", types.Number).
+		WithProperty("growable", types.Boolean).
+		WithProperty("grow", types.NewSimpleFunction([]types.Type{types.Number}, types.Undefined)).
 		WithProperty("slice", types.NewSimpleFunction([]types.Type{types.Number, types.Number}, types.Any)) // Returns new SharedArrayBuffer
 
-	// Create SharedArrayBuffer constructor type
+	// Create SharedArrayBuffer constructor type: new SharedArrayBuffer(length, options?)
+	ctorSig := &types.Signature{
+		ParameterTypes: []types.Type{types.Number, types.Any},
+		ReturnType:     sharedArrayBufferProtoType,
+		OptionalParams: []bool{false, true},
+	}
 	sharedArrayBufferCtorType := types.NewObjectType().
-		WithSimpleCallSignature([]types.Type{types.Number}, sharedArrayBufferProtoType). // SharedArrayBuffer(length) -> SharedArrayBuffer
+		WithCallSignature(ctorSig).
 		WithProperty("prototype", sharedArrayBufferProtoType)
 
 	return ctx.DefineGlobal("SharedArrayBuffer", sharedArrayBufferCtorType)
@@ -31,122 +39,137 @@ func (s *SharedArrayBufferInitializer) InitTypes(ctx *TypeContext) error {
 
 func (s *SharedArrayBufferInitializer) InitRuntime(ctx *RuntimeContext) error {
 	vmInstance := ctx.VM
+	proto := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
+	accEnum, accConf := false, true
 
-	// Get Object.prototype for inheritance
-	objectProto := vmInstance.ObjectPrototype
-
-	// Create SharedArrayBuffer.prototype inheriting from Object.prototype
-	sharedArrayBufferProto := vm.NewObject(objectProto).AsPlainObject()
-
-	// Add byteLength getter
-	// Per spec, byteLength is an accessor property
-	byteLengthGetter := vm.NewNativeFunction(0, false, "get byteLength", func(args []vm.Value) (vm.Value, error) {
-		thisBuffer := vmInstance.GetThis()
-		buffer := thisBuffer.AsSharedArrayBuffer()
-		if buffer == nil {
-			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer.prototype.byteLength called on incompatible receiver")
+	thisSAB := func(name string) (*vm.SharedArrayBufferObject, error) {
+		b := vmInstance.GetThis().AsSharedArrayBuffer()
+		if b == nil {
+			return nil, vmInstance.NewTypeError("SharedArrayBuffer.prototype." + name + " called on incompatible receiver")
 		}
-		return vm.Number(float64(buffer.ByteLength())), nil
+		return b, nil
+	}
+	getter := func(name string, fn func(b *vm.SharedArrayBufferObject) vm.Value) {
+		g := vm.NewNativeFunction(0, false, "get "+name, func(args []vm.Value) (vm.Value, error) {
+			b, err := thisSAB(name)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			return fn(b), nil
+		})
+		proto.DefineAccessorProperty(name, g, true, vm.Undefined, false, &accEnum, &accConf)
+	}
+	getter("byteLength", func(b *vm.SharedArrayBufferObject) vm.Value { return vm.NumberValue(float64(b.ByteLength())) })
+	getter("maxByteLength", func(b *vm.SharedArrayBufferObject) vm.Value {
+		if b.IsGrowable() {
+			return vm.NumberValue(float64(b.MaxByteLength()))
+		}
+		return vm.NumberValue(float64(b.ByteLength()))
 	})
-	e := false
-	c := false
-	sharedArrayBufferProto.DefineAccessorProperty("byteLength", byteLengthGetter, true, vm.Undefined, false, &e, &c)
+	getter("growable", func(b *vm.SharedArrayBufferObject) vm.Value { return vm.BooleanValue(b.IsGrowable()) })
 
-	// Add slice method
-	sharedArrayBufferProto.SetOwnNonEnumerable("slice", vm.NewNativeFunction(2, false, "slice", func(args []vm.Value) (vm.Value, error) {
-		thisBuffer := vmInstance.GetThis()
-		buffer := thisBuffer.AsSharedArrayBuffer()
-		if buffer == nil {
-			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer.prototype.slice called on incompatible receiver")
+	// SharedArrayBuffer.prototype.slice (25.2.5.6).
+	proto.SetOwnNonEnumerable("slice", vm.NewNativeFunction(2, false, "slice", func(args []vm.Value) (vm.Value, error) {
+		b, err := thisSAB("slice")
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		data := buffer.GetData()
-		length := len(data)
-
-		// Parse start argument
-		start := 0
-		if len(args) > 0 && !args[0].IsUndefined() {
-			start = int(args[0].ToFloat())
-			if start < 0 {
-				start = length + start
-			}
-			if start < 0 {
-				start = 0
-			}
-			if start > length {
-				start = length
-			}
+		thisVal := vmInstance.GetThis()
+		first, final, err := bufferSliceRange(vmInstance, args, b.ByteLength())
+		if err != nil {
+			return finishNative(vm.Undefined, err)
 		}
-
-		// Parse end argument
-		end := length
-		if len(args) > 1 && !args[1].IsUndefined() {
-			end = int(args[1].ToFloat())
-			if end < 0 {
-				end = length + end
-			}
-			if end < 0 {
-				end = 0
-			}
-			if end > length {
-				end = length
-			}
+		newLen := final - first
+		if newLen < 0 {
+			newLen = 0
 		}
-
-		// Ensure start <= end
-		if start > end {
-			start = end
+		ctor, isDefault, err := bufferSpeciesConstructor(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		// Create new SharedArrayBuffer with sliced data
-		sliceLength := end - start
-		newBuffer := vm.NewSharedArrayBuffer(sliceLength)
-		if newBufferObj := newBuffer.AsSharedArrayBuffer(); newBufferObj != nil {
-			copy(newBufferObj.GetData(), data[start:end])
+		var newVal vm.Value
+		if isDefault {
+			newVal = vm.NewSharedArrayBuffer(newLen)
+		} else if newVal, err = vmInstance.Construct(ctor, []vm.Value{vm.NumberValue(float64(newLen))}); err != nil {
+			return vm.Undefined, err
 		}
-
-		return newBuffer, nil
+		nb := newVal.AsSharedArrayBuffer()
+		if nb == nil {
+			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer species constructor did not return a SharedArrayBuffer")
+		}
+		if nb == b {
+			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer species constructor returned the same buffer")
+		}
+		if nb.ByteLength() < newLen {
+			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer species constructor returned a buffer that is too small")
+		}
+		if newLen > 0 {
+			copy(nb.GetData()[:newLen], b.GetData()[first:first+newLen])
+		}
+		return newVal, nil
 	}))
 
-	// Add @@toStringTag
-	sharedArrayBufferProto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolToStringTag), vm.NewString("SharedArrayBuffer"), nil, nil, nil)
+	// SharedArrayBuffer.prototype.grow (25.2.5.3).
+	proto.SetOwnNonEnumerable("grow", vm.NewNativeFunction(1, false, "grow", func(args []vm.Value) (vm.Value, error) {
+		b, err := thisSAB("grow")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if !b.IsGrowable() {
+			return vm.Undefined, vmInstance.NewTypeError("SharedArrayBuffer.prototype.grow called on a non-growable SharedArrayBuffer")
+		}
+		newLen, err := toIndexValue(vmInstance, argOrUndefined(args, 0), "array buffer length")
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		if err := b.Grow(newLen); err != nil {
+			return vm.Undefined, vmInstance.NewRangeError(err.Error())
+		}
+		return vm.Undefined, nil
+	}))
 
-	// Create SharedArrayBuffer constructor
-	// Per spec, SharedArrayBuffer constructor length is 1
+	fFalse, tTrue := false, true
+	proto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolToStringTag), vm.NewString("SharedArrayBuffer"), &fFalse, &fFalse, &tTrue)
+
+	// SharedArrayBuffer(length [, options]) (25.2.3.1).
 	ctorWithProps := vm.NewConstructorWithProps(1, true, "SharedArrayBuffer", func(args []vm.Value) (vm.Value, error) {
-		// SharedArrayBuffer cannot be called without new
-		// The NewConstructorWithProps handles this for us
-
-		// Per ECMAScript spec: OrdinaryCreateFromConstructor(NewTarget, "%SharedArrayBuffer.prototype%")
-		if newTarget := vmInstance.GetNewTarget(); !newTarget.IsUndefined() {
-			_, gpfcErr := vmInstance.GetPrototypeFromConstructor(newTarget, "%ObjectPrototype%")
-			if gpfcErr != nil {
-				return vm.Undefined, gpfcErr
+		newTarget := vmInstance.GetNewTarget()
+		if newTarget.IsUndefined() {
+			return vm.Undefined, vmInstance.NewTypeError("Constructor SharedArrayBuffer requires 'new'")
+		}
+		size, err := toIndexValue(vmInstance, argOrUndefined(args, 0), "shared array buffer length")
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		maxByteLength, err := arrayBufferMaxByteLengthOption(vmInstance, argOrUndefined(args, 1))
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		if maxByteLength >= 0 && size > maxByteLength {
+			return vm.Undefined, vmInstance.NewRangeError("Invalid array buffer length: maxByteLength must not be smaller than the initial byteLength")
+		}
+		p, err := vmInstance.GetPrototypeFromConstructor(newTarget, "%SharedArrayBuffer.prototype%")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if err := allocateByteLengthCheck(vmInstance, size); err != nil {
+			return vm.Undefined, err
+		}
+		var out vm.Value
+		if maxByteLength >= 0 {
+			if err := allocateByteLengthCheck(vmInstance, maxByteLength); err != nil {
+				return vm.Undefined, err
 			}
+			out = vm.NewGrowableSharedArrayBuffer(size, maxByteLength)
+		} else {
+			out = vm.NewSharedArrayBuffer(size)
 		}
-
-		if len(args) == 0 {
-			return vm.NewSharedArrayBuffer(0), nil
-		}
-
-		size := int(args[0].ToFloat())
-		if size < 0 {
-			return vm.Undefined, vmInstance.NewRangeError("Invalid shared array buffer length")
-		}
-
-		return vm.NewSharedArrayBuffer(size), nil
+		out.AsSharedArrayBuffer().SetPrototype(p)
+		return out, nil
 	})
-
-	// Add prototype property (non-writable, non-enumerable, non-configurable)
-	w := false
-	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineOwnProperty("prototype", vm.NewValueFromPlainObject(sharedArrayBufferProto), &w, &e, &c)
-
-	// Set constructor property on prototype
-	sharedArrayBufferProto.SetOwnNonEnumerable("constructor", ctorWithProps)
-
-	// Set SharedArrayBuffer prototype in VM for proper prototype chain lookups
-	vmInstance.SharedArrayBufferPrototype = vm.NewValueFromPlainObject(sharedArrayBufferProto)
-
-	// Register SharedArrayBuffer constructor as global
+	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(proto))
+	proto.SetOwnNonEnumerable("constructor", ctorWithProps)
+	vmInstance.SharedArrayBufferPrototype = vm.NewValueFromPlainObject(proto)
+	defineSpeciesAccessor(vmInstance, ctorWithProps.AsNativeFunctionWithProps().Properties)
 	return ctx.DefineGlobal("SharedArrayBuffer", ctorWithProps)
 }

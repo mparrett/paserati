@@ -1,8 +1,6 @@
 package builtins
 
 import (
-	"math/big"
-
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
 )
@@ -27,8 +25,8 @@ func (i *BigInt64ArrayInitializer) InitTypes(ctx *TypeContext) error {
 		WithSimpleCallSignature([]types.Type{types.Any}, bigInt64ArrayProtoType).                                   // BigInt64Array(buffer, byteOffset?, length?)
 		WithSimpleCallSignature([]types.Type{&types.ArrayType{ElementType: types.BigInt}}, bigInt64ArrayProtoType). // BigInt64Array(array)
 		WithProperty("BYTES_PER_ELEMENT", types.Number).
-		WithProperty("from", types.NewSimpleFunction([]types.Type{types.Any}, bigInt64ArrayProtoType)).
-		WithProperty("of", types.NewSimpleFunction([]types.Type{}, bigInt64ArrayProtoType)).
+		WithProperty("from", types.NewOptionalFunction([]types.Type{types.Any, types.Any, types.Any}, bigInt64ArrayProtoType, []bool{false, true, true})).
+		WithProperty("of", types.NewVariadicFunction([]types.Type{}, bigInt64ArrayProtoType, &types.ArrayType{ElementType: types.Any})).
 		WithProperty("prototype", bigInt64ArrayProtoType)
 
 	return ctx.DefineGlobal("BigInt64Array", bigInt64ArrayCtorType)
@@ -45,151 +43,11 @@ func (i *BigInt64ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Note: set, fill, subarray, slice, and Symbol.toStringTag are inherited from %TypedArray%.prototype
 
 	// constructor (length is 3 per ECMAScript spec)
-	ctorWithProps := vm.NewConstructorWithProps(3, true, "BigInt64Array", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, 0, 0, 0), nil
-		}
-		arg := args[0]
-		if arg.IsNumber() {
-			l, err := TypedArrayToIndex(vmInstance, arg)
-			if err != nil {
-				return vm.Undefined, err
-			}
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, l, 0, 0), nil
-		}
-		if buf := arg.AsArrayBuffer(); buf != nil {
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			off := 0
-			if len(args) > 1 {
-				var err error
-				off, err = ValidateTypedArrayByteOffset(vmInstance, args[1], 8)
-				if err != nil {
-					if err == ErrVMUnwinding {
-						return vm.Undefined, nil
-					}
-					return vm.Undefined, err
-				}
-			}
-			ln := -1
-			if len(args) > 2 && !args[2].IsUndefined() {
-				ln = int(args[2].ToFloat())
-			}
-			// If length is auto-calculated, validate buffer alignment
-			if ln == -1 {
-				if err := ValidateTypedArrayBufferAlignment(vmInstance, buf, off, 8); err != nil {
-					if err == ErrVMUnwinding {
-						return vm.Undefined, nil
-					}
-					return vm.Undefined, err
-				}
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, buf, off, ln), nil
-		}
-		if sab := arg.AsSharedArrayBuffer(); sab != nil {
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			off := 0
-			if len(args) > 1 {
-				var err error
-				off, err = ValidateTypedArrayByteOffsetShared(vmInstance, args[1], 8)
-				if err != nil {
-					if err == ErrVMUnwinding {
-						return vm.Undefined, nil
-					}
-					return vm.Undefined, err
-				}
-			}
-			ln := -1
-			if len(args) > 2 && !args[2].IsUndefined() {
-				ln = int(args[2].ToFloat())
-			}
-			if ln == -1 {
-				if err := ValidateTypedArrayBufferAlignmentShared(vmInstance, sab, off, 8); err != nil {
-					if err == ErrVMUnwinding {
-						return vm.Undefined, nil
-					}
-					return vm.Undefined, err
-				}
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, sab, off, ln), nil
-		}
-		if arr := arg.AsArray(); arr != nil {
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			vals := make([]vm.Value, arr.Length())
-			for i := 0; i < arr.Length(); i++ {
-				v := arr.Get(i)
-				// Convert to BigInt if not already
-				if !v.IsBigInt() {
-					v = vm.NewBigInt(big.NewInt(int64(v.ToFloat())))
-				}
-				vals[i] = v
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, vals, 0, 0), nil
-		}
-		if arg.IsObject() {
-			if err := TypedArrayGPFC(vmInstance); err != nil {
-				return vm.Undefined, err
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, 0, 0, 0), nil
-		}
-		// Non-number, non-object (e.g. string, Symbol, BigInt): ToIndex first, then GPFC
-		l, err := TypedArrayToIndex(vmInstance, arg)
-		if err != nil {
-			return vm.Undefined, err
-		}
-		if err := TypedArrayGPFC(vmInstance); err != nil {
-			return vm.Undefined, err
-		}
-		return vm.NewTypedArray(vm.TypedArrayBigInt64, l, 0, 0), nil
-	})
+	bigInt64EK := TypedArrayElementKind{Kind: vm.TypedArrayBigInt64, ElementSize: 8, IsBigInt: true}
+	ctorWithProps := vm.NewConstructorWithProps(3, true, "BigInt64Array", NumericTypedArrayCtorBody(vmInstance, bigInt64EK))
 
 	// Set up constructor properties with correct descriptors (BYTES_PER_ELEMENT, prototype)
 	SetupTypedArrayConstructorProperties(ctorWithProps, bigInt64ArrayProto, 8)
-
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("from", vm.NewNativeFunction(1, false, "from", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, 0, 0, 0), nil
-		}
-
-		source := args[0]
-		if sourceArray := source.AsArray(); sourceArray != nil {
-			values := make([]vm.Value, sourceArray.Length())
-			for i := 0; i < sourceArray.Length(); i++ {
-				v := sourceArray.Get(i)
-				// Convert to BigInt if not already
-				if !v.IsBigInt() {
-					v = vm.NewBigInt(big.NewInt(int64(v.ToFloat())))
-				}
-				values[i] = v
-			}
-			return vm.NewTypedArray(vm.TypedArrayBigInt64, values, 0, 0), nil
-		}
-
-		return vm.NewTypedArray(vm.TypedArrayBigInt64, 0, 0, 0), nil
-	}))
-
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("of", vm.NewNativeFunction(0, true, "of", func(args []vm.Value) (vm.Value, error) {
-		values := make([]vm.Value, len(args))
-		for i, v := range args {
-			// Convert to BigInt if not already
-			if !v.IsBigInt() {
-				v = vm.NewBigInt(big.NewInt(int64(v.ToFloat())))
-			}
-			values[i] = v
-		}
-		return vm.NewTypedArray(vm.TypedArrayBigInt64, values, 0, 0), nil
-	}))
 
 	// Set constructor property on prototype
 	bigInt64ArrayProto.SetOwnNonEnumerable("constructor", ctorWithProps)

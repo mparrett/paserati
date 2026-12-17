@@ -34,13 +34,15 @@ func (p *PromiseInitializer) InitTypes(ctx *TypeContext) error {
 	// Create Promise constructor type
 	promiseCtorType := types.NewObjectType().
 		WithProperty("prototype", promiseProtoType).
-		WithProperty("resolve", types.NewSimpleFunction(
+		WithProperty("resolve", types.NewOptionalFunction(
 			[]types.Type{types.Any},
 			types.Any,
+			[]bool{true}, // resolve(): Promise<void>
 		)).
-		WithProperty("reject", types.NewSimpleFunction(
+		WithProperty("reject", types.NewOptionalFunction(
 			[]types.Type{types.Any},
 			types.Any,
+			[]bool{true}, // reject(reason?: any)
 		)).
 		WithProperty("all", types.NewSimpleFunction(
 			[]types.Type{types.Any}, // iterable
@@ -58,83 +60,138 @@ func (p *PromiseInitializer) InitTypes(ctx *TypeContext) error {
 			[]types.Type{types.Any}, // iterable
 			types.Any,               // Promise<any>
 		)).
+		WithProperty("withResolvers", types.NewSimpleFunction(
+			[]types.Type{},
+			types.Any, // { promise, resolve, reject }
+		)).
 		WithProperty("try", types.NewVariadicFunction(
-			[]types.Type{types.Any}, // callbackfn
-			types.Any,               // Promise<any>
+			[]types.Type{types.Any},                  // callbackfn
+			types.Any,                                // Promise<any>
 			&types.ArrayType{ElementType: types.Any}, // ...args
 		))
 
 	// Add call signature for Promise constructor
-	executorType := types.NewSimpleFunction(
-		[]types.Type{types.Any, types.Any}, // resolve, reject
+	// new <T>(executor: (resolve: (value: T | PromiseLike<T>) => void,
+	//   reject: (reason?: any) => void) => void): Promise<T>
+	promiseT := &types.TypeParameterType{Parameter: types.PromiseGeneric.TypeParameters[0]}
+	resolveType := types.NewSimpleFunction(
+		[]types.Type{types.NewUnionType(promiseT, types.NewInstantiatedType(types.PromiseLikeGeneric, []types.Type{promiseT}))},
 		types.Void,
 	)
-	promiseCtorType = promiseCtorType.WithSimpleCallSignature([]types.Type{executorType}, promiseProtoType)
+	rejectType := types.NewOptionalFunction([]types.Type{types.Any}, types.Void, []bool{true})
+	executorType := types.NewFunctionType(&types.Signature{
+		ParameterNames: []string{"resolve", "reject"},
+		ParameterTypes: []types.Type{resolveType, rejectType},
+		ReturnType:     types.Void,
+	})
+	promiseCtorType = promiseCtorType.WithSimpleCallSignature([]types.Type{executorType}, types.PromiseGeneric)
 
+	// lib.es5's interface PromiseLike<T>.
+	if err := ctx.DefineTypeAlias("PromiseLike", types.PromiseLikeGeneric); err != nil {
+		return err
+	}
 	return ctx.DefineGlobal("Promise", promiseCtorType)
+}
+
+// newAggregateError builds a real `new AggregateError(errors, message)` instance
+// (so callers get a genuine `.errors` array and `instanceof Error`/`AggregateError`,
+// per spec) by invoking the actual global constructor rather than faking one up
+// as a plain string. Promise.any's "all promises rejected" rejection (both the
+// empty-iterable case and the "all N settled as rejected" case) is the spec's
+// only built-in producer of AggregateError, and used to reject with a bare
+// string message with no `.errors` at all - see paserati#293, found via real
+// npm `undici` code that does `err instanceof AggregateError && err.errors.some(...)`.
+// Falls back to a plain Error if the global was somehow removed/shadowed, so
+// this can never itself throw.
+func newAggregateError(vmInstance *vm.VM, errors vm.Value, message string) vm.Value {
+	if ctor, ok := vmInstance.GetGlobal("AggregateError"); ok && ctor.IsCallable() {
+		if inst, err := vmInstance.Construct(ctor, []vm.Value{errors, vm.NewString(message)}); err == nil {
+			return inst
+		}
+	}
+	return vm.NewString(message)
 }
 
 func (p *PromiseInitializer) InitRuntime(ctx *RuntimeContext) error {
 	vmInstance := ctx.VM
 
-	// Get Object.prototype for inheritance
-	objectProto := vmInstance.ObjectPrototype
+	arg := func(args []vm.Value, i int) vm.Value {
+		if i < len(args) {
+			return args[i]
+		}
+		return vm.Undefined
+	}
 
-	// Create Promise.prototype inheriting from Object.prototype
-	promiseProto := vm.NewObject(objectProto).AsPlainObject()
+	// Promise.prototype inherits from Object.prototype
+	promiseProto := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
 
-	// Promise.prototype.then(onFulfilled, onRejected)
+	// The intrinsic %Promise% constructor; the prototype methods below are
+	// installed before it exists and capture this variable.
+	var intrinsicPromise vm.Value
+
+	// Promise.prototype.then(onFulfilled, onRejected) - 27.2.5.4
 	promiseProto.SetOwnNonEnumerable("then", vm.NewNativeFunction(2, false, "then", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
-		onFulfilled := vm.Undefined
-		onRejected := vm.Undefined
-
-		if len(args) > 0 {
-			onFulfilled = args[0]
+		if thisVal.Type() != vm.TypePromise {
+			return vm.Undefined, vmInstance.NewTypeError("Promise.prototype.then called on incompatible receiver")
 		}
-		if len(args) > 1 {
-			onRejected = args[1]
+		c, err := promiseSpeciesConstructor(vmInstance, thisVal, intrinsicPromise)
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		return vmInstance.PromiseThen(thisVal, onFulfilled, onRejected)
+		pc, err := newPromiseCapability(vmInstance, c)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		vmInstance.PerformPromiseThen(thisVal.AsPromise(), arg(args, 0), arg(args, 1), pc.resolve, pc.reject)
+		return pc.promise, nil
 	}))
 
-	// Promise.prototype.catch(onRejected)
+	// Promise.prototype.catch(onRejected) - 27.2.5.1: Invoke(this, "then").
 	promiseProto.SetOwnNonEnumerable("catch", vm.NewNativeFunction(1, false, "catch", func(args []vm.Value) (vm.Value, error) {
-		thisVal := vmInstance.GetThis()
-		onRejected := vm.Undefined
-		if len(args) > 0 {
-			onRejected = args[0]
-		}
-
-		// catch(onRejected) is equivalent to then(undefined, onRejected)
-		return vmInstance.PromiseThen(thisVal, vm.Undefined, onRejected)
+		return invoke(vmInstance, vmInstance.GetThis(), "then", vm.Undefined, arg(args, 0))
 	}))
 
-	// Promise.prototype.finally(onFinally)
+	// Promise.prototype.finally(onFinally) - 27.2.5.3
 	promiseProto.SetOwnNonEnumerable("finally", vm.NewNativeFunction(1, false, "finally", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
-		onFinally := vm.Undefined
-		if len(args) > 0 {
-			onFinally = args[0]
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			return vm.Undefined, vmInstance.NewTypeError("Promise.prototype.finally called on a non-object")
 		}
-
-		// finally wraps both fulfill and reject handlers
-		wrapper := vm.NewNativeFunction(1, false, "finallyWrapper", func(wrapperArgs []vm.Value) (vm.Value, error) {
-			if onFinally.IsCallable() {
-				_, _ = vmInstance.Call(onFinally, vm.Undefined, []vm.Value{})
-			}
-			// Pass through the original value
-			if len(wrapperArgs) > 0 {
-				return wrapperArgs[0], nil
-			}
-			return vm.Undefined, nil
-		})
-
-		return vmInstance.PromiseThen(thisVal, wrapper, wrapper)
+		onFinally := arg(args, 0)
+		c, err := promiseSpeciesConstructor(vmInstance, thisVal, intrinsicPromise)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if !onFinally.IsCallable() {
+			return invoke(vmInstance, thisVal, "then", onFinally, onFinally)
+		}
+		// thenFinally / catchFinally: call onFinally, wait for
+		// PromiseResolve(C, its result), then replay the original outcome.
+		makeHandler := func(rethrow bool) vm.Value {
+			return vm.NewNativeFunction(1, false, "", func(handlerArgs []vm.Value) (vm.Value, error) {
+				outcome := arg(handlerArgs, 0)
+				result, err := vmInstance.Call(onFinally, vm.Undefined, nil)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				wrapped, err := promiseResolve(vmInstance, c, result)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				replay := vm.NewNativeFunction(0, false, "", func([]vm.Value) (vm.Value, error) {
+					if rethrow {
+						return vm.Undefined, vmInstance.NewExceptionError(outcome)
+					}
+					return outcome, nil
+				})
+				return invoke(vmInstance, wrapped, "then", replay)
+			})
+		}
+		return invoke(vmInstance, thisVal, "then", makeHandler(false), makeHandler(true))
 	}))
 
-	// Add Promise.prototype[@@toStringTag] = "Promise" (writable: false, enumerable: false, configurable: true)
+	// Promise.prototype[@@toStringTag] = "Promise"
 	if vmInstance.SymbolToStringTag.Type() == vm.TypeSymbol {
 		wFalse, eFalse, cTrue := false, false, true
 		promiseProto.DefineOwnPropertyByKey(
@@ -144,652 +201,158 @@ func (p *PromiseInitializer) InitRuntime(ctx *RuntimeContext) error {
 		)
 	}
 
-	// Store Promise.prototype on VM
 	vmInstance.PromisePrototype = vm.NewValueFromPlainObject(promiseProto)
 
-	// Create Promise constructor
+	// Promise(executor) - 27.2.3.1
 	promiseCtor := vm.NewConstructorWithProps(1, true, "Promise", func(args []vm.Value) (vm.Value, error) {
-		executor := vm.Undefined
-		if len(args) > 0 {
-			executor = args[0]
+		newTarget := vmInstance.GetNewTarget()
+		if newTarget.Type() == vm.TypeUndefined {
+			return vm.Undefined, vmInstance.NewTypeError("Promise constructor cannot be invoked without 'new'")
 		}
-
+		executor := arg(args, 0)
 		if !executor.IsCallable() {
 			return vm.Undefined, vmInstance.NewTypeError("Promise resolver " + executor.TypeName() + " is not a function")
 		}
-
-		// Per ECMAScript 25.6.3.1 step 3: OrdinaryCreateFromConstructor(NewTarget, "%Promise.prototype%")
-		if newTarget := vmInstance.GetNewTarget(); !newTarget.IsUndefined() {
-			_, gpfcErr := vmInstance.GetPrototypeFromConstructor(newTarget, "%PromisePrototype%")
-			if gpfcErr != nil {
-				return vm.Undefined, gpfcErr
+		// OrdinaryCreateFromConstructor(NewTarget, "%Promise.prototype%")
+		proto, err := vmInstance.GetPrototypeFromConstructor(newTarget, "%PromisePrototype%")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		promise, err := vmInstance.NewPromiseFromExecutor(executor)
+		if err == nil && proto.IsObject() && proto != vmInstance.PromisePrototype {
+			if p := promise.AsPromise(); p != nil {
+				p.SetPrototype(proto)
 			}
 		}
-
-		return vmInstance.NewPromiseFromExecutor(executor)
+		return promise, err
 	})
+	intrinsicPromise = promiseCtor
+	vmInstance.PromiseConstructor = promiseCtor
 
-	// Add static methods to Promise constructor
 	props := promiseCtor.AsNativeFunctionWithProps().Properties
+	props.DefineFixedProperty("prototype", vmInstance.PromisePrototype)
 
-	// Promise.prototype
-	props.SetOwnNonEnumerable("prototype", vmInstance.PromisePrototype)
+	requireObjectThis := func(method string) (vm.Value, error) {
+		thisVal := vmInstance.GetThis()
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			return vm.Undefined, vmInstance.NewTypeError("Promise." + method + " called on non-object")
+		}
+		return thisVal, nil
+	}
 
-	// Promise.resolve(value)
+	// Promise.resolve(x) - 27.2.4.7
 	props.SetOwnNonEnumerable("resolve", vm.NewNativeFunction(1, false, "resolve", func(args []vm.Value) (vm.Value, error) {
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.resolve called on non-object")
+		c, err := requireObjectThis("resolve")
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		value := vm.Undefined
-		if len(args) > 0 {
-			value = args[0]
-		}
-
-		// If value is already a promise, return it
-		if value.Type() == vm.TypePromise {
-			return value, nil
-		}
-
-		return vmInstance.NewResolvedPromise(value), nil
+		return promiseResolve(vmInstance, c, arg(args, 0))
 	}))
 
-	// Promise.reject(reason)
+	// Promise.reject(r) - 27.2.4.6
 	props.SetOwnNonEnumerable("reject", vm.NewNativeFunction(1, false, "reject", func(args []vm.Value) (vm.Value, error) {
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.reject called on non-object")
+		pc, err := newPromiseCapability(vmInstance, vmInstance.GetThis())
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		reason := vm.Undefined
-		if len(args) > 0 {
-			reason = args[0]
+		if _, err := vmInstance.Call(pc.reject, vm.Undefined, []vm.Value{arg(args, 0)}); err != nil {
+			return vm.Undefined, err
 		}
-
-		return vmInstance.NewRejectedPromise(reason), nil
+		return pc.promise, nil
 	}))
 
-	// Promise[Symbol.species] - should be a getter that returns 'this'
-	// For now, just set it to Promise itself (simpler, covers most cases)
-	props.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolSpecies), promiseCtor, nil, nil, nil)
-
-	// Helper: Get the species constructor from 'this' or fall back to Promise
-	getSpeciesConstructor := func(thisVal vm.Value) vm.Value {
-		// Try to get this[Symbol.species]
-		if thisVal.IsObject() || thisVal.Type() == vm.TypeNativeFunctionWithProps {
-			var speciesVal vm.Value
-
-			// Try to get Symbol.species property
-			if thisVal.Type() == vm.TypeNativeFunctionWithProps {
-				nfp := thisVal.AsNativeFunctionWithProps()
-				if species, exists := nfp.Properties.GetOwnByKey(vm.NewSymbolKey(SymbolSpecies)); exists {
-					speciesVal = species
-				}
-			}
-
-			// If species is defined and not null/undefined, use it
-			if speciesVal.Type() != vm.TypeUndefined && speciesVal.Type() != vm.TypeNull {
-				return speciesVal
-			}
-		}
-
-		// Fall back to 'this' value (the constructor itself)
-		return thisVal
-	}
-
-	// getPromiseResolve implements GetPromiseResolve(C) per ECMAScript spec.
-	// Returns C.resolve if it's callable, otherwise returns an error.
-	getPromiseResolve := func(constructor vm.Value) (vm.Value, error) {
-		resolve, err := vmInstance.GetProperty(constructor, "resolve")
+	// Promise.withResolvers() - 27.2.4.9
+	props.SetOwnNonEnumerable("withResolvers", vm.NewNativeFunction(0, false, "withResolvers", func(args []vm.Value) (vm.Value, error) {
+		pc, err := newPromiseCapability(vmInstance, vmInstance.GetThis())
 		if err != nil {
 			return vm.Undefined, err
 		}
-		if !resolve.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise resolve is not a function")
-		}
-		return resolve, nil
-	}
+		obj := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
+		obj.SetOwn("promise", pc.promise)
+		obj.SetOwn("resolve", pc.resolve)
+		obj.SetOwn("reject", pc.reject)
+		return vm.NewValueFromPlainObject(obj), nil
+	}))
 
-	// invokeThen calls .then(onFulfilled, onRejected) on any value.
-	// For native Promises, uses PromiseThen directly. For other objects, calls .then() method.
-	invokeThen := func(obj, onFulfilled, onRejected vm.Value) (vm.Value, error) {
-		if obj.Type() == vm.TypePromise {
-			return vmInstance.PromiseThen(obj, onFulfilled, onRejected)
-		}
-		thenMethod, err := vmInstance.GetProperty(obj, "then")
-		if err != nil {
-			return vm.Undefined, err
-		}
-		if thenMethod.IsCallable() {
-			return vmInstance.Call(thenMethod, obj, []vm.Value{onFulfilled, onRejected})
-		}
-		// If no .then() method, wrap in a resolved promise and chain
-		return vmInstance.PromiseThen(vmInstance.NewResolvedPromise(obj), onFulfilled, onRejected)
-	}
+	defineSpeciesAccessor(vmInstance, props)
 
-	// Promise.all(iterable)
+	// Promise.all / allSettled / any / race - 27.2.4.1-5
 	props.SetOwnNonEnumerable("all", vm.NewNativeFunction(1, false, "all", func(args []vm.Value) (vm.Value, error) {
-		iterable := vm.Undefined
-		if len(args) > 0 {
-			iterable = args[0]
-		}
-
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.all called on non-object")
-		}
-		constructor := getSpeciesConstructor(thisVal)
-
-		// Convert iterable to array (before promise creation per spec)
-		arr, err := vmInstance.IterableToArray(iterable)
-		if err != nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.all requires an iterable")
-		}
-
-		arrayObj := arr.AsArray()
-		if arrayObj == nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.all requires an iterable")
-		}
-
-		length := arrayObj.Length()
-
-		// Create the result promise via executor
-		// Per spec: NewPromiseCapability(C) first, then GetPromiseResolve(C),
-		// then IfAbruptRejectPromise if it fails
-		executor := vm.NewNativeFunction(2, false, "executor", func(execArgs []vm.Value) (vm.Value, error) {
-			resolve := execArgs[0]
-			reject := execArgs[1]
-
-			if length == 0 {
-				_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{arr})
-				return vm.Undefined, nil
-			}
-
-			// GetPromiseResolve(C) - per spec, if this fails, reject the promise (IfAbruptRejectPromise)
-			promiseResolve, resolveErr := getPromiseResolve(constructor)
-			if resolveErr != nil {
-				errVal := vm.NewString(resolveErr.Error())
-				if ee, ok := resolveErr.(vm.ExceptionError); ok {
-					errVal = ee.GetExceptionValue()
-				}
-				vmInstance.ClearUnwindingState()
-				_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-				return vm.Undefined, nil
-			}
-
-			// Track results and completion count
-			results := make([]vm.Value, length)
-			remaining := length
-
-			// Attach handlers to each promise
-			for i := 0; i < length; i++ {
-				idx := i // Capture index for closure
-				promiseOrValue := arrayObj.Get(i)
-
-				// Call C.resolve(promiseOrValue) per spec
-				nextPromise, callErr := vmInstance.Call(promiseResolve, constructor, []vm.Value{promiseOrValue})
-				if callErr != nil {
-					errVal := vm.NewString(callErr.Error())
-					if ee, ok := callErr.(vm.ExceptionError); ok {
-						errVal = ee.GetExceptionValue()
-					}
-					vmInstance.ClearUnwindingState()
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-					return vm.Undefined, nil
-				}
-
-				// Attach fulfillment handler (not a constructor per spec)
-				onFulfilled := vm.NewNativeFunction(1, false, "onFulfilled", func(valueArgs []vm.Value) (vm.Value, error) {
-					value := vm.Undefined
-					if len(valueArgs) > 0 {
-						value = valueArgs[0]
-					}
-
-					results[idx] = value
-					remaining--
-
-					if remaining == 0 {
-						// All promises resolved - create result array
-						resultArray := vmInstance.NewArrayFromSlice(results)
-						_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{resultArray})
-					}
-
-					return vm.Undefined, nil
-				})
-
-				// Attach rejection handler
-				onRejected := vm.NewNativeFunction(1, false, "onRejected", func(reasonArgs []vm.Value) (vm.Value, error) {
-					reason := vm.Undefined
-					if len(reasonArgs) > 0 {
-						reason = reasonArgs[0]
-					}
-
-					// Reject the entire Promise.all
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{reason})
-					return vm.Undefined, nil
-				})
-
-				// Attach handlers via .then()
-				_, _ = invokeThen(nextPromise, onFulfilled, onRejected)
-			}
-
-			return vm.Undefined, nil
-		})
-
-		// Use the species constructor to create the result promise
-		if constructor.IsCallable() {
-			return vmInstance.Call(constructor, vm.Undefined, []vm.Value{executor})
-		}
-		return vmInstance.NewPromiseFromExecutor(executor)
+		c := vmInstance.GetThis()
+		return promiseCombinator(vmInstance, c, arg(args, 0), performPromiseAll(vmInstance, c, false))
 	}))
-
-	// Promise.race(iterable)
-	props.SetOwnNonEnumerable("race", vm.NewNativeFunction(1, false, "race", func(args []vm.Value) (vm.Value, error) {
-		iterable := vm.Undefined
-		if len(args) > 0 {
-			iterable = args[0]
-		}
-
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.race called on non-object")
-		}
-		constructor := getSpeciesConstructor(thisVal)
-
-		// Convert iterable to array
-		arr, err := vmInstance.IterableToArray(iterable)
-		if err != nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.race requires an iterable")
-		}
-
-		arrayObj := arr.AsArray()
-		if arrayObj == nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.race requires an iterable")
-		}
-
-		length := arrayObj.Length()
-
-		// Create a new promise that settles when the first promise settles
-		executor := vm.NewNativeFunction(2, false, "executor", func(execArgs []vm.Value) (vm.Value, error) {
-			resolve := execArgs[0]
-			reject := execArgs[1]
-
-			if length == 0 {
-				// Empty array - promise never settles (per ECMAScript spec)
-				return vm.Undefined, nil
-			}
-
-			// GetPromiseResolve(C) - per spec, if this fails, reject the promise
-			promiseResolve, resolveErr := getPromiseResolve(constructor)
-			if resolveErr != nil {
-				errVal := vm.NewString(resolveErr.Error())
-				if ee, ok := resolveErr.(vm.ExceptionError); ok {
-					errVal = ee.GetExceptionValue()
-				}
-				vmInstance.ClearUnwindingState()
-				_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-				return vm.Undefined, nil
-			}
-
-			// Attach handlers to each promise
-			for i := 0; i < length; i++ {
-				promiseOrValue := arrayObj.Get(i)
-
-				// Call C.resolve(promiseOrValue) per spec
-				nextPromise, callErr := vmInstance.Call(promiseResolve, constructor, []vm.Value{promiseOrValue})
-				if callErr != nil {
-					errVal := vm.NewString(callErr.Error())
-					if ee, ok := callErr.(vm.ExceptionError); ok {
-						errVal = ee.GetExceptionValue()
-					}
-					vmInstance.ClearUnwindingState()
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-					return vm.Undefined, nil
-				}
-
-				// Attach fulfillment handler
-				onFulfilled := vm.NewNativeFunction(1, false, "onFulfilled", func(valueArgs []vm.Value) (vm.Value, error) {
-					value := vm.Undefined
-					if len(valueArgs) > 0 {
-						value = valueArgs[0]
-					}
-
-					// Resolve with the first settled value
-					_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{value})
-					return vm.Undefined, nil
-				})
-
-				// Attach rejection handler
-				onRejected := vm.NewNativeFunction(1, false, "onRejected", func(reasonArgs []vm.Value) (vm.Value, error) {
-					reason := vm.Undefined
-					if len(reasonArgs) > 0 {
-						reason = reasonArgs[0]
-					}
-
-					// Reject with the first rejection reason
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{reason})
-					return vm.Undefined, nil
-				})
-
-				// Attach handlers via .then()
-				_, _ = invokeThen(nextPromise, onFulfilled, onRejected)
-			}
-
-			return vm.Undefined, nil
-		})
-
-		// Use the species constructor to create the result promise
-		if constructor.IsCallable() {
-			return vmInstance.Call(constructor, vm.Undefined, []vm.Value{executor})
-		}
-		return vmInstance.NewPromiseFromExecutor(executor)
-	}))
-
-	// Promise.any(iterable)
-	props.SetOwnNonEnumerable("any", vm.NewNativeFunction(1, false, "any", func(args []vm.Value) (vm.Value, error) {
-		iterable := vm.Undefined
-		if len(args) > 0 {
-			iterable = args[0]
-		}
-
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.any called on non-object")
-		}
-		constructor := getSpeciesConstructor(thisVal)
-
-		// Convert iterable to array
-		arr, err := vmInstance.IterableToArray(iterable)
-		if err != nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.any requires an iterable")
-		}
-
-		arrayObj := arr.AsArray()
-		if arrayObj == nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.any requires an iterable")
-		}
-
-		length := arrayObj.Length()
-		if length == 0 {
-			// Empty array - reject immediately with AggregateError
-			// TODO: Implement proper AggregateError
-			errorMsg := vm.NewString("AggregateError: All promises were rejected")
-			return vmInstance.NewRejectedPromise(errorMsg), nil
-		}
-
-		// Create a new promise that resolves with the first fulfilled promise
-		executor := vm.NewNativeFunction(2, false, "executor", func(execArgs []vm.Value) (vm.Value, error) {
-			resolve := execArgs[0]
-			reject := execArgs[1]
-
-			// GetPromiseResolve(C) - per spec, if this fails, reject the promise
-			promiseResolve, resolveErr := getPromiseResolve(constructor)
-			if resolveErr != nil {
-				errVal := vm.NewString(resolveErr.Error())
-				if ee, ok := resolveErr.(vm.ExceptionError); ok {
-					errVal = ee.GetExceptionValue()
-				}
-				vmInstance.ClearUnwindingState()
-				_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-				return vm.Undefined, nil
-			}
-
-			// Track rejections and completion count
-			errors := make([]vm.Value, length)
-			remaining := length
-
-			// Attach handlers to each promise
-			for i := 0; i < length; i++ {
-				idx := i // Capture index for closure
-				promiseOrValue := arrayObj.Get(i)
-
-				// Call C.resolve(promiseOrValue) per spec
-				nextPromise, callErr := vmInstance.Call(promiseResolve, constructor, []vm.Value{promiseOrValue})
-				if callErr != nil {
-					errVal := vm.NewString(callErr.Error())
-					if ee, ok := callErr.(vm.ExceptionError); ok {
-						errVal = ee.GetExceptionValue()
-					}
-					vmInstance.ClearUnwindingState()
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-					return vm.Undefined, nil
-				}
-
-				// Attach fulfillment handler
-				onFulfilled := vm.NewNativeFunction(1, false, "onFulfilled", func(valueArgs []vm.Value) (vm.Value, error) {
-					value := vm.Undefined
-					if len(valueArgs) > 0 {
-						value = valueArgs[0]
-					}
-
-					// Resolve with the first fulfilled value
-					_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{value})
-					return vm.Undefined, nil
-				})
-
-				// Attach rejection handler
-				onRejected := vm.NewNativeFunction(1, false, "onRejected", func(reasonArgs []vm.Value) (vm.Value, error) {
-					reason := vm.Undefined
-					if len(reasonArgs) > 0 {
-						reason = reasonArgs[0]
-					}
-
-					// Store the error
-					errors[idx] = reason
-					remaining--
-
-					// If all promises rejected, reject with AggregateError
-					if remaining == 0 {
-						// TODO: Create proper AggregateError with errors array
-						// For now, just create a simple error message
-						errorMsg := vm.NewString("AggregateError: All promises were rejected")
-						_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errorMsg})
-					}
-
-					return vm.Undefined, nil
-				})
-
-				// Attach handlers via .then()
-				_, _ = invokeThen(nextPromise, onFulfilled, onRejected)
-			}
-
-			return vm.Undefined, nil
-		})
-
-		// Use the species constructor to create the result promise
-		if constructor.IsCallable() {
-			return vmInstance.Call(constructor, vm.Undefined, []vm.Value{executor})
-		}
-		return vmInstance.NewPromiseFromExecutor(executor)
-	}))
-
-	// Promise.allSettled(iterable)
 	props.SetOwnNonEnumerable("allSettled", vm.NewNativeFunction(1, false, "allSettled", func(args []vm.Value) (vm.Value, error) {
-		iterable := vm.Undefined
-		if len(args) > 0 {
-			iterable = args[0]
-		}
-
-		// Step 1-2: Let C be the this value. If Type(C) is not Object, throw TypeError.
-		thisVal := vmInstance.GetThis()
-		if !thisVal.IsObject() && !thisVal.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.allSettled called on non-object")
-		}
-		constructor := getSpeciesConstructor(thisVal)
-
-		// Convert iterable to array
-		arr, err := vmInstance.IterableToArray(iterable)
-		if err != nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.allSettled requires an iterable")
-		}
-
-		arrayObj := arr.AsArray()
-		if arrayObj == nil {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.allSettled requires an iterable")
-		}
-
-		length := arrayObj.Length()
-		if length == 0 {
-			// Empty array resolves immediately to empty array
-			return vmInstance.NewResolvedPromise(arr), nil
-		}
-
-		// Create a new promise that resolves when all promises settle
-		executor := vm.NewNativeFunction(2, false, "executor", func(execArgs []vm.Value) (vm.Value, error) {
-			resolve := execArgs[0]
-			reject := execArgs[1]
-
-			// GetPromiseResolve(C) - per spec, if this fails, reject the promise
-			promiseResolve, resolveErr := getPromiseResolve(constructor)
-			if resolveErr != nil {
-				errVal := vm.NewString(resolveErr.Error())
-				if ee, ok := resolveErr.(vm.ExceptionError); ok {
-					errVal = ee.GetExceptionValue()
-				}
-				vmInstance.ClearUnwindingState()
-				_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-				return vm.Undefined, nil
-			}
-
-			// Track results and completion count
-			results := make([]vm.Value, length)
-			remaining := length
-
-			// Attach handlers to each promise
-			for i := 0; i < length; i++ {
-				idx := i // Capture index for closure
-				promiseOrValue := arrayObj.Get(i)
-
-				// Call C.resolve(promiseOrValue) per spec
-				nextPromise, callErr := vmInstance.Call(promiseResolve, constructor, []vm.Value{promiseOrValue})
-				if callErr != nil {
-					errVal := vm.NewString(callErr.Error())
-					if ee, ok := callErr.(vm.ExceptionError); ok {
-						errVal = ee.GetExceptionValue()
-					}
-					vmInstance.ClearUnwindingState()
-					_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-					return vm.Undefined, nil
-				}
-
-				// Attach fulfillment handler
-				onFulfilled := vm.NewNativeFunction(1, false, "onFulfilled", func(valueArgs []vm.Value) (vm.Value, error) {
-					value := vm.Undefined
-					if len(valueArgs) > 0 {
-						value = valueArgs[0]
-					}
-
-					// Create { status: "fulfilled", value: ... } object
-					resultObj := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-					resultObj.SetOwnNonEnumerable("status", vm.NewString("fulfilled"))
-					resultObj.SetOwnNonEnumerable("value", value)
-
-					results[idx] = vm.NewValueFromPlainObject(resultObj)
-					remaining--
-
-					if remaining == 0 {
-						// All promises settled - create result array
-						resultArray := vmInstance.NewArrayFromSlice(results)
-						_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{resultArray})
-					}
-
-					return vm.Undefined, nil
-				})
-
-				// Attach rejection handler
-				onRejected := vm.NewNativeFunction(1, false, "onRejected", func(reasonArgs []vm.Value) (vm.Value, error) {
-					reason := vm.Undefined
-					if len(reasonArgs) > 0 {
-						reason = reasonArgs[0]
-					}
-
-					// Create { status: "rejected", reason: ... } object
-					resultObj := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-					resultObj.SetOwnNonEnumerable("status", vm.NewString("rejected"))
-					resultObj.SetOwnNonEnumerable("reason", reason)
-
-					results[idx] = vm.NewValueFromPlainObject(resultObj)
-					remaining--
-
-					if remaining == 0 {
-						// All promises settled - create result array
-						resultArray := vmInstance.NewArrayFromSlice(results)
-						_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{resultArray})
-					}
-
-					return vm.Undefined, nil
-				})
-
-				// Attach handlers via .then()
-				_, _ = invokeThen(nextPromise, onFulfilled, onRejected)
-			}
-
-			return vm.Undefined, nil
-		})
-
-		// Use the species constructor to create the result promise
-		if constructor.IsCallable() {
-			return vmInstance.Call(constructor, vm.Undefined, []vm.Value{executor})
-		}
-		return vmInstance.NewPromiseFromExecutor(executor)
+		c := vmInstance.GetThis()
+		return promiseCombinator(vmInstance, c, arg(args, 0), performPromiseAll(vmInstance, c, true))
+	}))
+	props.SetOwnNonEnumerable("any", vm.NewNativeFunction(1, false, "any", func(args []vm.Value) (vm.Value, error) {
+		c := vmInstance.GetThis()
+		return promiseCombinator(vmInstance, c, arg(args, 0), performPromiseAny(vmInstance, c))
+	}))
+	props.SetOwnNonEnumerable("race", vm.NewNativeFunction(1, false, "race", func(args []vm.Value) (vm.Value, error) {
+		c := vmInstance.GetThis()
+		return promiseCombinator(vmInstance, c, arg(args, 0), performPromiseRace(vmInstance, c))
 	}))
 
-	// Promise.try(callbackfn, ...args) - ES2025
+	// Promise.try(callbackfn, ...args) - 27.2.4.8
 	props.SetOwnNonEnumerable("try", vm.NewNativeFunction(1, true, "try", func(args []vm.Value) (vm.Value, error) {
-		if len(args) < 1 || !args[0].IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("Promise.try requires a callable argument")
+		c, err := requireObjectThis("try")
+		if err != nil {
+			return vm.Undefined, err
 		}
-		callbackfn := args[0]
-
-		// Get extra arguments to pass to the callback
+		pc, err := newPromiseCapability(vmInstance, c)
+		if err != nil {
+			return vm.Undefined, err
+		}
 		var callArgs []vm.Value
 		if len(args) > 1 {
 			callArgs = args[1:]
 		}
-
-		// Create a new promise via executor
-		executor := vm.NewNativeFunction(2, false, "executor", func(execArgs []vm.Value) (vm.Value, error) {
-			resolve := execArgs[0]
-			reject := execArgs[1]
-
-			// Call the callback synchronously
-			result, err := vmInstance.Call(callbackfn, vm.Undefined, callArgs)
-			if err != nil || vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-				// Callback threw - reject with the error
-				errVal := vm.Undefined
-				if ee, ok := err.(vm.ExceptionError); ok {
-					errVal = ee.GetExceptionValue()
-				} else if err != nil {
-					errVal = vm.NewString(err.Error())
-				}
-				vmInstance.ClearUnwindingState()
-				_, _ = vmInstance.Call(reject, vm.Undefined, []vm.Value{errVal})
-				return vm.Undefined, nil
-			}
-
-			// Callback succeeded - resolve with the result
-			_, _ = vmInstance.Call(resolve, vm.Undefined, []vm.Value{result})
-			return vm.Undefined, nil
-		})
-
-		// Use the species constructor to create the result promise
-		thisVal := vmInstance.GetThis()
-		constructor := getSpeciesConstructor(thisVal)
-		if constructor.IsCallable() {
-			return vmInstance.Call(constructor, vm.Undefined, []vm.Value{executor})
+		result, err := vmInstance.Call(arg(args, 0), vm.Undefined, callArgs)
+		if err != nil {
+			return pc.rejectWith(vmInstance, err)
 		}
-		return vmInstance.NewPromiseFromExecutor(executor)
+		if _, err := vmInstance.Call(pc.resolve, vm.Undefined, []vm.Value{result}); err != nil {
+			return vm.Undefined, err
+		}
+		return pc.promise, nil
 	}))
 
-	// Set constructor property on prototype
 	promiseProto.SetOwnNonEnumerable("constructor", promiseCtor)
 
-	// Register Promise constructor as global
 	return ctx.DefineGlobal("Promise", promiseCtor)
+}
+
+// promiseSpeciesConstructor implements SpeciesConstructor(O, %Promise%) for
+// Promise.prototype.then/catch/finally (ES 27.2.5.4 step 3 via 7.3.23).
+//
+//  1. C = O.constructor; if undefined, use the default.
+//  2. If C is not an Object, throw a TypeError.
+//  3. S = C[Symbol.species]; if undefined or null, use the default.
+//  4. If S is a constructor, return it; otherwise throw a TypeError.
+//
+// Returns the default (the intrinsic %Promise%) for every case the spec routes
+// there, so callers can compare against it to take the fast path.
+func promiseSpeciesConstructor(vmInstance *vm.VM, promise vm.Value, defaultCtor vm.Value) (vm.Value, error) {
+	ctor, err := vmInstance.GetProperty(promise, "constructor")
+	if err != nil {
+		return vm.Undefined, err
+	}
+	if ctor.Type() == vm.TypeUndefined {
+		return defaultCtor, nil
+	}
+	if !ctor.IsObject() && !ctor.IsCallable() {
+		return vm.Undefined, vmInstance.NewTypeError("Promise.prototype.then: constructor property is not an object")
+	}
+	species, found, err := vmInstance.GetSymbolPropertyWithGetter(ctor, vmInstance.SymbolSpecies)
+	if err != nil {
+		return vm.Undefined, err
+	}
+	if !found || species.Type() == vm.TypeUndefined || species.Type() == vm.TypeNull {
+		return defaultCtor, nil
+	}
+	if !vmInstance.IsConstructor(species) {
+		return vm.Undefined, vmInstance.NewTypeError("Promise.prototype.then: @@species is not a constructor")
+	}
+	return species, nil
 }

@@ -19,223 +19,319 @@ func (a *ArrayBufferInitializer) InitTypes(ctx *TypeContext) error {
 	// Create ArrayBuffer.prototype type
 	arrayBufferProtoType := types.NewObjectType().
 		WithProperty("byteLength", types.Number).
+		WithProperty("maxByteLength", types.Number).
+		WithProperty("resizable", types.Boolean).
+		WithProperty("resize", types.NewSimpleFunction([]types.Type{types.Number}, types.Undefined)).
+		WithProperty("transfer", types.NewOptionalFunction([]types.Type{types.Number}, types.Any, []bool{true})).
+		WithProperty("transferToFixedLength", types.NewOptionalFunction([]types.Type{types.Number}, types.Any, []bool{true})).
 		WithProperty("slice", types.NewSimpleFunction([]types.Type{types.Number, types.Number}, types.Any)) // Returns new ArrayBuffer
 
-	// Create ArrayBuffer constructor type
+	// Create ArrayBuffer constructor type: new ArrayBuffer(length, options?)
+	ctorSig := &types.Signature{
+		ParameterTypes: []types.Type{types.Number, types.Any},
+		ReturnType:     arrayBufferProtoType,
+		OptionalParams: []bool{false, true},
+	}
 	arrayBufferCtorType := types.NewObjectType().
-		WithSimpleCallSignature([]types.Type{types.Number}, arrayBufferProtoType). // ArrayBuffer(length) -> ArrayBuffer
+		WithCallSignature(ctorSig).
 		WithProperty("isView", types.NewSimpleFunction([]types.Type{types.Any}, types.Boolean)).
 		WithProperty("prototype", arrayBufferProtoType)
 
 	return ctx.DefineGlobal("ArrayBuffer", arrayBufferCtorType)
 }
 
+// maxArrayBufferByteLength is an implementation-defined cap on a resizable/
+// growable buffer's maxByteLength (and on ArrayBuffer.prototype.transfer's
+// requested length). Resizable/growable buffers preallocate capacity up to
+// maxByteLength immediately (see NewResizableArrayBuffer/
+// NewGrowableSharedArrayBuffer), so without a cap well below ToIndex's
+// 2^53-1 ceiling, a script-supplied value would make() an enormous slice and
+// crash the process instead of raising the RangeError the spec allows
+// ("if it is not possible to create a Data Block of size byteLength, throw a
+// RangeError"). 1<<32 (4 GiB) is generous for any real use and still cheap
+// to reject.
+const maxArrayBufferByteLength = 1 << 32
+
+// arrayBufferMaxByteLengthOption is GetArrayBufferMaxByteLengthOption
+// (25.1.3.7): (-1, nil) when options is not an object or its maxByteLength
+// is undefined, else ToIndex(maxByteLength).
+func arrayBufferMaxByteLengthOption(vmInstance *vm.VM, optionsArg vm.Value) (int, error) {
+	if !isObjectValue(optionsArg) {
+		return -1, nil
+	}
+	maxVal, err := vmInstance.GetProperty(optionsArg, "maxByteLength")
+	if err != nil {
+		return -1, err
+	}
+	if maxVal.IsUndefined() {
+		return -1, nil
+	}
+	return toIndexValue(vmInstance, maxVal, "maxByteLength option")
+}
+
+// allocateByteLengthCheck rejects a length the implementation cannot
+// allocate (CreateByteDataBlock's RangeError).
+func allocateByteLengthCheck(vmi *vm.VM, n int) error {
+	if n > maxArrayBufferByteLength {
+		return vmi.NewRangeError("Array buffer allocation failed")
+	}
+	return nil
+}
+
 func (a *ArrayBufferInitializer) InitRuntime(ctx *RuntimeContext) error {
 	vmInstance := ctx.VM
+	arrayBufferProto := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
+	accEnum, accConf := false, true
 
-	// Get Object.prototype for inheritance
-	objectProto := vmInstance.ObjectPrototype
-
-	// Create ArrayBuffer.prototype inheriting from Object.prototype
-	arrayBufferProto := vm.NewObject(objectProto).AsPlainObject()
-
-	// Add ArrayBuffer prototype properties and methods
-	arrayBufferProto.SetOwnNonEnumerable("byteLength", vm.NewNativeFunction(0, false, "get byteLength", func(args []vm.Value) (vm.Value, error) {
-		thisBuffer := vmInstance.GetThis()
-		buffer := thisBuffer.AsArrayBuffer()
+	// thisArrayBuffer is RequireInternalSlot(O, [[ArrayBufferData]]) plus
+	// the IsSharedArrayBuffer(O) TypeError every ArrayBuffer.prototype
+	// method/getter starts with.
+	thisArrayBuffer := func(name string) (*vm.ArrayBufferObject, error) {
+		buffer := vmInstance.GetThis().AsArrayBuffer()
 		if buffer == nil {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.byteLength called on incompatible receiver")
+			return nil, vmInstance.NewTypeError("ArrayBuffer.prototype." + name + " called on incompatible receiver")
 		}
-		// Return 0 for detached buffers per spec
-		if buffer.IsDetached() {
-			return vm.Number(0), nil
+		return buffer, nil
+	}
+	getter := func(name string, fn func(b *vm.ArrayBufferObject) vm.Value) {
+		g := vm.NewNativeFunction(0, false, "get "+name, func(args []vm.Value) (vm.Value, error) {
+			b, err := thisArrayBuffer(name)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			return fn(b), nil
+		})
+		arrayBufferProto.DefineAccessorProperty(name, g, true, vm.Undefined, false, &accEnum, &accConf)
+	}
+	getter("byteLength", func(b *vm.ArrayBufferObject) vm.Value {
+		if b.IsDetached() {
+			return vm.NumberValue(0)
 		}
-		return vm.Number(float64(len(buffer.GetData()))), nil
-	}))
+		return vm.NumberValue(float64(len(b.GetData())))
+	})
+	getter("maxByteLength", func(b *vm.ArrayBufferObject) vm.Value {
+		if b.IsDetached() {
+			return vm.NumberValue(0)
+		}
+		if b.IsResizable() {
+			return vm.NumberValue(float64(b.MaxByteLength()))
+		}
+		return vm.NumberValue(float64(len(b.GetData())))
+	})
+	getter("resizable", func(b *vm.ArrayBufferObject) vm.Value { return vm.BooleanValue(b.IsResizable()) })
+	getter("detached", func(b *vm.ArrayBufferObject) vm.Value { return vm.BooleanValue(b.IsDetached()) })
 
 	arrayBufferProto.SetOwnNonEnumerable("slice", vm.NewNativeFunction(2, false, "slice", func(args []vm.Value) (vm.Value, error) {
-		thisBuffer := vmInstance.GetThis()
-		buffer := thisBuffer.AsArrayBuffer()
-		if buffer == nil {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice called on incompatible receiver")
-		}
-
-		// Throw TypeError if buffer is detached
-		if buffer.IsDetached() {
-			return vm.Undefined, vmInstance.NewTypeError("Cannot perform slice on a detached ArrayBuffer")
-		}
-
-		data := buffer.GetData()
-		length := len(data)
-
-		// Parse start argument
-		start := 0
-		if len(args) > 0 && !args[0].IsUndefined() {
-			start = int(args[0].ToFloat())
-			if start < 0 {
-				start = length + start
-			}
-			if start < 0 {
-				start = 0
-			}
-			if start > length {
-				start = length
-			}
-		}
-
-		// Parse end argument
-		end := length
-		if len(args) > 1 && !args[1].IsUndefined() {
-			end = int(args[1].ToFloat())
-			if end < 0 {
-				end = length + end
-			}
-			if end < 0 {
-				end = 0
-			}
-			if end > length {
-				end = length
-			}
-		}
-
-		// Ensure start <= end
-		if start > end {
-			start = end
-		}
-
-		sliceLength := end - start
-
-		// SpeciesConstructor algorithm (ECMAScript 7.3.20)
-		// Step 1-2: Get constructor property
-		var ctor vm.Value
-		if buffer.HasOwnProperty("constructor") {
-			ctor, _ = buffer.GetOwnProperty("constructor")
-		} else {
-			// Check prototype chain for constructor
-			ctor, _ = vmInstance.GetProperty(thisBuffer, "constructor")
-		}
-
-		// Step 4: If C is undefined, use default constructor
-		if ctor.IsUndefined() {
-			// Use default ArrayBuffer constructor
-			newBuffer := vm.NewArrayBuffer(sliceLength)
-			if newBufferObj := newBuffer.AsArrayBuffer(); newBufferObj != nil {
-				copy(newBufferObj.GetData(), data[start:end])
-			}
-			return newBuffer, nil
-		}
-
-		// Step 5: If Type(C) is not Object, throw TypeError
-		if !ctor.IsObject() && !ctor.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice: constructor property is not an object")
-		}
-
-		// Step 6: Get [Symbol.species] from constructor
-		var species vm.Value
-		if ctor.IsObject() {
-			if po := ctor.AsPlainObject(); po != nil {
-				species, _ = po.GetOwnByKey(vm.NewSymbolKey(vmInstance.SymbolSpecies))
-			}
-		}
-		if species.Type() == 0 || species.IsUndefined() {
-			// Try to get Symbol.species via GetProperty which handles symbol lookup
-			species, _ = vmInstance.GetProperty(ctor, string(vmInstance.SymbolSpecies.AsSymbol()))
-		}
-
-		// Step 7: If species is null or undefined, use default constructor
-		if species.Type() == 0 || species.IsUndefined() || species.Type() == vm.TypeNull {
-			newBuffer := vm.NewArrayBuffer(sliceLength)
-			if newBufferObj := newBuffer.AsArrayBuffer(); newBufferObj != nil {
-				copy(newBufferObj.GetData(), data[start:end])
-			}
-			return newBuffer, nil
-		}
-
-		// Step 8: If species is not a constructor, throw TypeError
-		if !vmInstance.IsConstructor(species) {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice: @@species is not a constructor")
-		}
-
-		// Step 9: Call the species constructor with sliceLength
-		newBuffer, err := vmInstance.Construct(species, []vm.Value{vm.Number(float64(sliceLength))})
+		buffer, err := thisArrayBuffer("slice")
 		if err != nil {
 			return vm.Undefined, err
 		}
-
-		// Validate that the result is an ArrayBuffer
-		newBufferObj := newBuffer.AsArrayBuffer()
-		if newBufferObj == nil {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice: species constructor did not return an ArrayBuffer")
-		}
-
-		// Check that we didn't get the same buffer back
-		if newBufferObj == buffer {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice: species constructor returned same buffer")
-		}
-
-		// Check that the new buffer is big enough
-		if len(newBufferObj.GetData()) < sliceLength {
-			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.slice: species constructor returned a buffer that is too small")
-		}
-
-		// Copy the data
-		copy(newBufferObj.GetData(), data[start:end])
-
-		return newBuffer, nil
+		return finishNative(arrayBufferSlice(vmInstance, vmInstance.GetThis(), buffer, args))
 	}))
 
-	// Create ArrayBuffer constructor
+	arrayBufferProto.SetOwnNonEnumerable("resize", vm.NewNativeFunction(1, false, "resize", func(args []vm.Value) (vm.Value, error) {
+		buffer, err := thisArrayBuffer("resize")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if !buffer.IsResizable() {
+			return vm.Undefined, vmInstance.NewTypeError("ArrayBuffer.prototype.resize called on a non-resizable ArrayBuffer")
+		}
+		newLen, err := toIndexValue(vmInstance, argOrUndefined(args, 0), "array buffer length")
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		if buffer.IsDetached() {
+			return vm.Undefined, vmInstance.NewTypeError("Cannot resize a detached ArrayBuffer")
+		}
+		if newLen > buffer.MaxByteLength() {
+			return vm.Undefined, vmInstance.NewRangeError("ArrayBuffer.prototype.resize: new length exceeds maxByteLength")
+		}
+		if err := buffer.Resize(newLen); err != nil {
+			return vm.Undefined, vmInstance.NewRangeError(err.Error())
+		}
+		return vm.Undefined, nil
+	}))
+
+	// ArrayBufferCopyAndDetach (25.1.3.3).
+	transferImpl := func(name string, preserveResizability bool) func(args []vm.Value) (vm.Value, error) {
+		return func(args []vm.Value) (vm.Value, error) {
+			buffer, err := thisArrayBuffer(name)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			newLen := len(buffer.GetData())
+			if a0 := argOrUndefined(args, 0); !a0.IsUndefined() {
+				if newLen, err = toIndexValue(vmInstance, a0, "array buffer length"); err != nil {
+					return finishNative(vm.Undefined, err)
+				}
+			}
+			if buffer.IsDetached() {
+				return vm.Undefined, vmInstance.NewTypeError("Cannot transfer a detached ArrayBuffer")
+			}
+			if preserveResizability && buffer.IsResizable() && newLen > buffer.MaxByteLength() {
+				return vm.Undefined, vmInstance.NewRangeError("ArrayBuffer.prototype.transfer: new length exceeds maxByteLength")
+			}
+			if err := allocateByteLengthCheck(vmInstance, newLen); err != nil {
+				return vm.Undefined, err
+			}
+			newBuffer, err := buffer.Transfer(newLen, preserveResizability)
+			if err != nil {
+				return vm.Undefined, vmInstance.NewRangeError(err.Error())
+			}
+			return vm.NewArrayBufferFromObject(newBuffer), nil
+		}
+	}
+	arrayBufferProto.SetOwnNonEnumerable("transfer", vm.NewNativeFunction(0, false, "transfer", transferImpl("transfer", true)))
+	arrayBufferProto.SetOwnNonEnumerable("transferToFixedLength", vm.NewNativeFunction(0, false, "transferToFixedLength", transferImpl("transferToFixedLength", false)))
+
+	// ArrayBuffer(length [, options]) (25.1.4.1).
 	ctorWithProps := vm.NewConstructorWithProps(1, true, "ArrayBuffer", func(args []vm.Value) (vm.Value, error) {
-		// Per ECMAScript spec: OrdinaryCreateFromConstructor(NewTarget, "%ArrayBuffer.prototype%")
-		if newTarget := vmInstance.GetNewTarget(); !newTarget.IsUndefined() {
-			_, gpfcErr := vmInstance.GetPrototypeFromConstructor(newTarget, "%ObjectPrototype%")
-			if gpfcErr != nil {
-				return vm.Undefined, gpfcErr
+		newTarget := vmInstance.GetNewTarget()
+		if newTarget.IsUndefined() {
+			return vm.Undefined, vmInstance.NewTypeError("Constructor ArrayBuffer requires 'new'")
+		}
+		size, err := toIndexValue(vmInstance, argOrUndefined(args, 0), "array buffer length")
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		maxByteLength, err := arrayBufferMaxByteLengthOption(vmInstance, argOrUndefined(args, 1))
+		if err != nil {
+			return finishNative(vm.Undefined, err)
+		}
+		// AllocateArrayBuffer: the length/max comparison precedes
+		// OrdinaryCreateFromConstructor; the allocation follows it.
+		if maxByteLength >= 0 && size > maxByteLength {
+			return vm.Undefined, vmInstance.NewRangeError("Invalid array buffer length: maxByteLength must not be smaller than the initial byteLength")
+		}
+		proto, err := vmInstance.GetPrototypeFromConstructor(newTarget, "%ArrayBuffer.prototype%")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if err := allocateByteLengthCheck(vmInstance, size); err != nil {
+			return vm.Undefined, err
+		}
+		if maxByteLength >= 0 {
+			if err := allocateByteLengthCheck(vmInstance, maxByteLength); err != nil {
+				return vm.Undefined, err
 			}
 		}
-
-		if len(args) == 0 {
-			return vm.NewArrayBuffer(0), nil
+		var out vm.Value
+		if maxByteLength >= 0 {
+			out = vm.NewResizableArrayBuffer(size, maxByteLength)
+		} else {
+			out = vm.NewArrayBuffer(size)
 		}
-
-		size := int(args[0].ToFloat())
-		if size < 0 {
-			return vm.Undefined, vmInstance.NewRangeError("Invalid array buffer length")
-		}
-
-		return vm.NewArrayBuffer(size), nil
+		out.AsArrayBuffer().SetPrototype(proto)
+		return out, nil
 	})
+	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(arrayBufferProto))
 
-	// Add prototype property
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(arrayBufferProto))
-
-	// Add static methods
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("isView", vm.NewNativeFunction(1, false, "isView", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			return vm.BooleanValue(false), nil
-		}
-
-		// Check if argument is a TypedArray or DataView
-		arg := args[0]
-		return vm.BooleanValue(arg.Type() == vm.TypeTypedArray), nil
+		t := argOrUndefined(args, 0).Type()
+		return vm.BooleanValue(t == vm.TypeTypedArray || t == vm.TypeDataView), nil
 	}))
 
-	// Set constructor property on prototype
 	arrayBufferProto.SetOwnNonEnumerable("constructor", ctorWithProps)
-
-	// Add ArrayBuffer.prototype[@@toStringTag] = "ArrayBuffer" (writable: false, enumerable: false, configurable: true)
 	if vmInstance.SymbolToStringTag.Type() == vm.TypeSymbol {
 		wFalse, eFalse, cTrue := false, false, true
-		arrayBufferProto.DefineOwnPropertyByKey(
-			vm.NewSymbolKey(vmInstance.SymbolToStringTag),
-			vm.NewString("ArrayBuffer"),
-			&wFalse, &eFalse, &cTrue,
-		)
+		arrayBufferProto.DefineOwnPropertyByKey(vm.NewSymbolKey(vmInstance.SymbolToStringTag), vm.NewString("ArrayBuffer"), &wFalse, &eFalse, &cTrue)
 	}
-
-	// Set ArrayBuffer prototype in VM for proper prototype chain lookups
 	vmInstance.ArrayBufferPrototype = vm.NewValueFromPlainObject(arrayBufferProto)
-
-	// Register ArrayBuffer constructor as global
+	defineSpeciesAccessor(vmInstance, ctorWithProps.AsNativeFunctionWithProps().Properties)
 	return ctx.DefineGlobal("ArrayBuffer", ctorWithProps)
+}
+
+// bufferSliceRange computes slice's [first, final) from start/end (both
+// observable ToIntegerOrInfinity) against length.
+func bufferSliceRange(vmi *vm.VM, args []vm.Value, length int) (int, int, error) {
+	relStart, err := toIntegerOrInfinityFloat(vmi, argOrUndefined(args, 0))
+	if err != nil {
+		return 0, 0, err
+	}
+	first := clampRelativeIndexF(relStart, length)
+	final := length
+	if e := argOrUndefined(args, 1); !e.IsUndefined() {
+		relEnd, err := toIntegerOrInfinityFloat(vmi, e)
+		if err != nil {
+			return 0, 0, err
+		}
+		final = clampRelativeIndexF(relEnd, length)
+	}
+	return first, final, nil
+}
+
+// bufferSpeciesConstructor is SpeciesConstructor(O, default); isDefault
+// means use the intrinsic constructor.
+func bufferSpeciesConstructor(vmi *vm.VM, o vm.Value) (vm.Value, bool, error) {
+	c, err := vmi.GetProperty(o, "constructor")
+	if err != nil {
+		return vm.Undefined, false, err
+	}
+	if c.IsUndefined() {
+		return vm.Undefined, true, nil
+	}
+	if !isObjectValue(c) {
+		return vm.Undefined, false, vmi.NewTypeError("object.constructor is not an object")
+	}
+	sp, _, err := vmi.GetSymbolPropertyWithGetter(c, vmi.SymbolSpecies)
+	if err != nil {
+		return vm.Undefined, false, err
+	}
+	if sp.Type() == 0 || sp.IsUndefined() || sp.Type() == vm.TypeNull {
+		return vm.Undefined, true, nil
+	}
+	if !vmi.IsConstructor(sp) {
+		return vm.Undefined, false, vmi.NewTypeError("object.constructor[Symbol.species] is not a constructor")
+	}
+	return sp, false, nil
+}
+
+// arrayBufferSlice is ArrayBuffer.prototype.slice (25.1.6.7).
+func arrayBufferSlice(vmi *vm.VM, thisVal vm.Value, buffer *vm.ArrayBufferObject, args []vm.Value) (vm.Value, error) {
+	if buffer.IsDetached() {
+		return vm.Undefined, vmi.NewTypeError("Cannot slice a detached ArrayBuffer")
+	}
+	first, final, err := bufferSliceRange(vmi, args, len(buffer.GetData()))
+	if err != nil {
+		return vm.Undefined, err
+	}
+	newLen := final - first
+	if newLen < 0 {
+		newLen = 0
+	}
+	ctor, isDefault, err := bufferSpeciesConstructor(vmi, thisVal)
+	if err != nil {
+		return vm.Undefined, err
+	}
+	var newVal vm.Value
+	if isDefault {
+		newVal = vm.NewArrayBuffer(newLen)
+	} else if newVal, err = vmi.Construct(ctor, []vm.Value{vm.NumberValue(float64(newLen))}); err != nil {
+		return vm.Undefined, err
+	}
+	nb := newVal.AsArrayBuffer()
+	if nb == nil {
+		return vm.Undefined, vmi.NewTypeError("ArrayBuffer species constructor did not return an ArrayBuffer")
+	}
+	if nb.IsDetached() {
+		return vm.Undefined, vmi.NewTypeError("ArrayBuffer species constructor returned a detached ArrayBuffer")
+	}
+	if nb == buffer {
+		return vm.Undefined, vmi.NewTypeError("ArrayBuffer species constructor returned the same buffer")
+	}
+	if len(nb.GetData()) < newLen {
+		return vm.Undefined, vmi.NewTypeError("ArrayBuffer species constructor returned a buffer that is too small")
+	}
+	if buffer.IsDetached() {
+		return vm.Undefined, vmi.NewTypeError("Cannot slice a detached ArrayBuffer")
+	}
+	if cur := len(buffer.GetData()); first < cur {
+		count := newLen
+		if c := cur - first; count > c {
+			count = c
+		}
+		copy(nb.GetData()[:count], buffer.GetData()[first:first+count])
+	}
+	return newVal, nil
 }

@@ -9,6 +9,7 @@ import (
 
 // compileForOfStatementLabeled compiles for-of loops using iterator protocol uniformly
 func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, label string, hint Register) (Register, errors.PaseratiError) {
+	defer c.pushLexicalScope(lexicalDeclNames([]parser.Statement{node.Variable}))()
 	// Track temporary registers for cleanup
 	var tempRegs []Register
 	defer func() {
@@ -96,45 +97,46 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 		return BadRegister, err
 	}
 
-	// 2. Get Symbol.iterator or Symbol.asyncIterator from global Symbol
-	symbolObjReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, symbolObjReg)
-	symIdx := c.GetOrAssignGlobalIndex("Symbol")
-	c.emitGetGlobal(symbolObjReg, symIdx, node.Token.Line)
-
-	// 3. Get Symbol.iterator or Symbol.asyncIterator property
-	propNameReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, propNameReg)
-	if node.IsAsync {
-		c.emitLoadNewConstant(propNameReg, vm.String("asyncIterator"), node.Token.Line)
-	} else {
-		c.emitLoadNewConstant(propNameReg, vm.String("iterator"), node.Token.Line)
-	}
-
-	iteratorKeyReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, iteratorKeyReg)
-	c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-	c.emitByte(byte(iteratorKeyReg))
-	c.emitByte(byte(symbolObjReg))
-	c.emitByte(byte(propNameReg))
-
-	// 4. Get iterable[Symbol.iterator]
-	iteratorMethodReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, iteratorMethodReg)
-	c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-	c.emitByte(byte(iteratorMethodReg))
-	c.emitByte(byte(iterableReg))
-	c.emitByte(byte(iteratorKeyReg))
-
-	// 5. Call the iterator method to get iterator object
 	iteratorObjReg := c.regAlloc.Alloc()
 	tempRegs = append(tempRegs, iteratorObjReg)
-	c.emitCallMethod(iteratorObjReg, iteratorMethodReg, iterableReg, 0, node.Token.Line)
+	if node.IsAsync {
+		// GetIterator(iterable, async), with the async-from-sync fallback
+		c.emitGetAsyncIterator(iterableReg, iteratorObjReg, node.Token.Line)
+	} else {
+		// 2. Get Symbol.iterator from global Symbol
+		symbolObjReg := c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, symbolObjReg)
+		symIdx := c.GetOrAssignGlobalIndex("Symbol")
+		c.emitGetGlobal(symbolObjReg, symIdx, node.Token.Line)
 
-	// 5a. Validate that the iterator object is actually an object (not null/undefined/primitive)
-	// ECMAScript spec requires iterator to be an object
-	c.emitOpCode(vm.OpTypeGuardIteratorReturn, node.Token.Line)
-	c.emitByte(byte(iteratorObjReg))
+		// 3. Get Symbol.iterator property
+		propNameReg := c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, propNameReg)
+		c.emitLoadNewConstant(propNameReg, vm.String("iterator"), node.Token.Line)
+
+		iteratorKeyReg := c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, iteratorKeyReg)
+		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
+		c.emitByte(byte(iteratorKeyReg))
+		c.emitByte(byte(symbolObjReg))
+		c.emitByte(byte(propNameReg))
+
+		// 4. Get iterable[Symbol.iterator]
+		iteratorMethodReg := c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, iteratorMethodReg)
+		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
+		c.emitByte(byte(iteratorMethodReg))
+		c.emitByte(byte(iterableReg))
+		c.emitByte(byte(iteratorKeyReg))
+
+		// 5. Call the iterator method to get iterator object
+		c.emitCallMethod(iteratorObjReg, iteratorMethodReg, iterableReg, 0, node.Token.Line)
+
+		// 5a. Validate that the iterator object is actually an object (not null/undefined/primitive)
+		// ECMAScript spec requires iterator to be an object
+		c.emitOpCode(vm.OpTypeGuardIteratorReturn, node.Token.Line)
+		c.emitByte(byte(iteratorObjReg))
+	}
 
 	// 6. Get iterator.next method (once, outside loop)
 	nextMethodReg := c.regAlloc.Alloc()
@@ -171,10 +173,12 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 		IteratorCleanup: &IteratorCleanupInfo{
 			IteratorReg:          iteratorObjReg,
 			UsesIteratorProtocol: true,
+			IsAsync:              node.IsAsync,
 		},
 		CompletionReg: hint, // For break/continue to update via UpdateEmpty
 	}
 	c.loopContextStack = append(c.loopContextStack, loopContext)
+	loopContext.WithDepth, loopContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 
 	// 8. Produce {value, done} for this iteration. The fast path steps the
 	// array iterator in place (no call, no result object); the generic path
@@ -254,6 +258,7 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 	iteratorCleanupTryStart := len(c.chunk.Code)
 
 	var perIterationRegs []Register
+	var perIterationSpills []uint16
 	if letStmt, ok := node.Variable.(*parser.LetStatement); ok {
 		symbol := c.currentSymbolTable.Define(letStmt.Name.Value, c.regAlloc.Alloc())
 		c.regAlloc.Pin(symbol.Register)
@@ -266,23 +271,35 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 		perIterationRegs = append(perIterationRegs, symbol.Register)
 		c.emitMove(symbol.Register, valueReg, node.Token.Line)
 	} else if varStmt, ok := node.Variable.(*parser.VarStatement); ok {
-		symbol := c.currentSymbolTable.Define(varStmt.Name.Value, c.regAlloc.Alloc())
-		c.regAlloc.Pin(symbol.Register)
-		// Note: var is function-scoped, so no per-iteration binding needed
-		c.emitMove(symbol.Register, valueReg, node.Token.Line)
+		// var is function-scoped: one binding, reassigned each iteration, so it
+		// gets no per-iteration register. Write through to the binding
+		// collectVarDeclarations hoisted - defining a fresh one here shadowed it,
+		// so a read after the loop saw the still-undefined hoisted register.
+		if !c.storeToHoistedVar(varStmt.Name.Value, valueReg, node.Token.Line) {
+			symbol := c.currentSymbolTable.Define(varStmt.Name.Value, c.regAlloc.Alloc())
+			c.regAlloc.Pin(symbol.Register)
+			c.emitMove(symbol.Register, valueReg, node.Token.Line)
+		}
 	} else if arrayDestr, ok := node.Variable.(*parser.ArrayDestructuringDeclaration); ok {
 		// Array destructuring: for(const [x, y] of arr)
 		// Check for null/undefined before destructuring (ECMAScript requirement)
 		c.emitDestructuringNullCheck(valueReg, node.Token.Line)
 		// Use iterator protocol to destructure the value
 		isConst := arrayDestr.IsConst
-		err := c.compileForOfArrayDestructuring(arrayDestr, valueReg, isConst, node.Token.Line)
+		err := c.compileForOfArrayDestructuring(arrayDestr, valueReg, isConst, isVarDeclToken(arrayDestr.Token), node.Token.Line)
 		if err != nil {
 			return BadRegister, err
+		}
+		// let/const get a fresh binding per iteration; var is one binding.
+		if !isVarDeclToken(arrayDestr.Token) {
+			regs, spills := c.headPerIterationBindings(arrayDestr)
+			perIterationRegs = append(perIterationRegs, regs...)
+			perIterationSpills = append(perIterationSpills, spills...)
 		}
 	} else if objDestr, ok := node.Variable.(*parser.ObjectDestructuringDeclaration); ok {
 		// Object destructuring: for(const {x, y} of arr)
 		// Check for null/undefined before destructuring (ECMAScript requirement)
+		headIsVar := isVarDeclToken(objDestr.Token)
 		c.emitDestructuringNullCheck(valueReg, node.Token.Line)
 		for _, prop := range objDestr.Properties {
 			if prop.Target == nil {
@@ -294,10 +311,16 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 			if keyIdent, ok := prop.Key.(*parser.Identifier); ok {
 				propConstIdx := c.chunk.AddConstant(vm.String(keyIdent.Value))
 				c.emitGetProp(extractedReg, valueReg, propConstIdx, node.Token.Line)
-			} else if computed, ok := prop.Key.(*parser.ComputedPropertyName); ok {
+			} else if prop.Key != nil {
+				// Computed keys, and literal keys like {0: k, "a-b": v}: evaluate
+				// the key and read it with OpGetIndex, which applies ToPropertyKey.
+				keyExpr := prop.Key
+				if computed, ok := prop.Key.(*parser.ComputedPropertyName); ok {
+					keyExpr = computed.Expr
+				}
 				keyReg := c.regAlloc.Alloc()
 				tempRegs = append(tempRegs, keyReg)
-				_, err := c.compileNode(computed.Expr, keyReg)
+				_, err := c.compileNode(keyExpr, keyReg)
 				if err != nil {
 					return BadRegister, err
 				}
@@ -309,38 +332,24 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 
 			// Handle assignment with potential default value
 			if ident, ok := prop.Target.(*parser.Identifier); ok {
-				// Simple identifier target
-				symbol := c.currentSymbolTable.Define(ident.Value, c.regAlloc.Alloc())
-				c.regAlloc.Pin(symbol.Register)
-
-				if prop.Default != nil {
-					// Use conditional assignment: target = extractedReg !== undefined ? extractedReg : default
-					targetIdent := &parser.Identifier{Token: ident.Token, Value: ident.Value}
-					err := c.compileConditionalAssignment(targetIdent, extractedReg, prop.Default, node.Token.Line)
-					if err != nil {
-						return BadRegister, err
-					}
-				} else {
-					c.emitMove(symbol.Register, extractedReg, node.Token.Line)
+				if err := c.bindForOfHeadTarget(ident, extractedReg, prop.Default, headIsVar, node.Token.Line); err != nil {
+					return BadRegister, err
 				}
 			} else {
-				// Nested pattern target (ArrayLiteral or ObjectLiteral)
-				isConst := true // default for const
-				if _, ok := node.Variable.(*parser.VarStatement); ok {
-					isConst = false
-				} else if _, ok := node.Variable.(*parser.LetStatement); ok {
-					isConst = false
-				}
-
+				// Nested pattern target (ArrayLiteral or ObjectLiteral).
+				// isConst/isVar come from the destructuring declaration's own
+				// keyword token - node.Variable IS that declaration for a pattern
+				// head, never a Let/Var/ConstStatement, so the old type switch
+				// here always fell through and left isConst true.
 				if prop.Default != nil {
 					// Handle conditional assignment for nested patterns
-					err := c.compileConditionalAssignmentForDeclaration(prop.Target, extractedReg, prop.Default, isConst, node.Token.Line)
+					err := c.compileConditionalAssignmentForDeclaration(prop.Target, extractedReg, prop.Default, objDestr.IsConst, headIsVar, node.Token.Line)
 					if err != nil {
 						return BadRegister, err
 					}
 				} else {
 					// Direct nested pattern assignment
-					err := c.compileNestedPatternDeclaration(prop.Target, extractedReg, isConst, node.Token.Line)
+					err := c.compileNestedPatternDeclaration(prop.Target, extractedReg, objDestr.IsConst, headIsVar, node.Token.Line)
 					if err != nil {
 						return BadRegister, err
 					}
@@ -352,21 +361,40 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 		if objDestr.RestProperty != nil {
 			if ident, ok := objDestr.RestProperty.Target.(*parser.Identifier); ok {
 				// Create rest object with remaining properties
-				err := c.compileObjectRestDeclaration(valueReg, objDestr.Properties, ident.Value, true, node.Token.Line)
+				err := c.compileObjectRestDeclaration(valueReg, objDestr.Properties, ident.Value, objDestr.IsConst, headIsVar, node.Token.Line)
 				if err != nil {
 					return BadRegister, err
 				}
 			}
+		}
+		// let/const get a fresh binding per iteration; var is one binding.
+		if !headIsVar {
+			regs, spills := c.headPerIterationBindings(objDestr)
+			perIterationRegs = append(perIterationRegs, regs...)
+			perIterationSpills = append(perIterationSpills, spills...)
 		}
 	} else if exprStmt, ok := node.Variable.(*parser.ExpressionStatement); ok {
 		// This is an existing variable/pattern being assigned to
 		switch target := exprStmt.Expression.(type) {
 		case *parser.Identifier:
 			symbolRef, definingTable, found := c.currentSymbolTable.Resolve(target.Value)
-			if !found {
+			_, _, isCaller := c.unresolvedCallerBinding(target.Value, found)
+			if isCaller || (found && symbolRef.IsCallerLocal && c.callerScopeDesc != nil) {
+				// Direct eval code assigning its caller's binding.
+				if err := c.compileIdentifierAssignment(target, valueReg, node.Token.Line); err != nil {
+					return BadRegister, err
+				}
+			} else if !found && c.isImportBinding(target.Value) {
+				// Import bindings are immutable.
+				c.emitConstAssignmentError(target.Value, node.Token.Line)
+			} else if !found {
 				// Variable not found in any scope
-				// In strict mode, this is a ReferenceError per ECMAScript spec
-				if c.chunk.IsStrict {
+				// A name that already has a global slot - including this module's own
+				// not-yet-compiled top-level declaration, see unresolvedGlobalKey - is
+				// resolvable and is assigned in place rather than shadowed (#192).
+				if key := c.unresolvedGlobalKey(target.Value); c.GlobalExists(key) {
+					c.emitSetGlobal(c.GetOrAssignGlobalIndex(key), valueReg, node.Token.Line)
+				} else if c.chunk.IsStrict {
 					c.emitStrictUnresolvableReferenceError(target.Value, node.Token.Line)
 				} else {
 					// In non-strict mode, define a function/global-scoped binding (var semantics)
@@ -383,8 +411,17 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 			} else {
 				if symbolRef.IsGlobal {
 					c.emitSetGlobal(symbolRef.GlobalIndex, valueReg, node.Token.Line)
+				} else if !symbolRef.IsSpilled && definingTable != c.currentSymbolTable &&
+					c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
+					// `for (capturedVar of items)` where capturedVar belongs to
+					// an enclosing function (#276): symbolRef.Register is a
+					// register index in THAT function's frame, not this one -
+					// see the identical comment in compileIdentifierAssignment.
+					upvalueIndex := c.addFreeSymbol(target, &symbolRef)
+					c.emitSetUpvalue(upvalueIndex, valueReg, node.Token.Line)
+				} else if symbolRef.IsSpilled {
+					c.emitStoreSpill(symbolRef.SpillIndex, valueReg, node.Token.Line)
 				} else {
-					_ = definingTable
 					c.emitMove(symbolRef.Register, valueReg, node.Token.Line)
 				}
 			}
@@ -432,6 +469,7 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 	for _, continuePos := range loopContext.ContinuePlaceholderPosList {
 		c.patchJump(continuePos)
 	}
+	c.emitWithTruncate(loopContext.WithDepth, loopContext.WithCount, node.Token.Line)
 
 	// 15a. Per-iteration bindings: close upvalues for let/const loop variables
 	// ECMAScript spec: each iteration gets fresh bindings. This ensures closures
@@ -439,12 +477,15 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 	for _, reg := range perIterationRegs {
 		c.emitCloseUpvalue(reg, node.Token.Line)
 	}
+	for _, spillIdx := range perIterationSpills {
+		c.emitCloseUpvalueSpill(spillIdx, node.Token.Line)
+	}
+	// #132: same treatment for let/const/class declared directly in the loop's
+	// own body (as opposed to the header binding above).
+	c.closeLoopBodyPerIterationBindings(loopContext, node.Token.Line)
 
 	// 16. Jump back to loop start
-	jumpBackPos := len(c.chunk.Code) + 1 + 2
-	backOffset := loopStartPos - jumpBackPos
-	c.emitOpCode(vm.OpJump, node.Token.Line)
-	c.emitUint16(uint16(int16(backOffset)))
+	c.emitBackwardJump(loopStartPos, node.Token.Line)
 
 	// 17. Patch exit jumps - this is where the loop exits normally when
 	// done=true (the fast path has its own exit jump to the same target)
@@ -461,7 +502,27 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 
 	// Exception handler code: call iterator.return() with error suppression, then re-throw
 	iteratorCleanupHandlerPC := len(c.chunk.Code)
-	c.emitIteratorCleanupAbrupt(iteratorObjReg, node.Token.Line)
+	if node.IsAsync {
+		// AsyncIteratorClose: await return()'s result before the pending
+		// completion goes on (so an async generator's finally runs before
+		// the enclosing catch), then check it is an object.
+		resultReg := c.regAlloc.Alloc()
+		flagReg := c.regAlloc.Alloc()
+		c.emitOpCode(vm.OpAsyncIteratorCleanupAbrupt, node.Token.Line)
+		c.emitByte(byte(iteratorObjReg))
+		c.emitByte(byte(resultReg))
+		c.emitByte(byte(flagReg))
+		skipAwait := c.emitPlaceholderJump(vm.OpJumpIfFalse, flagReg, node.Token.Line)
+		c.emitOpCode(vm.OpAwait, node.Token.Line)
+		c.emitByte(byte(resultReg))
+		c.emitByte(byte(resultReg))
+		c.emitTypeGuardIteratorReturn(resultReg, node.Token.Line)
+		c.patchJump(skipAwait)
+		c.regAlloc.Free(flagReg)
+		c.regAlloc.Free(resultReg)
+	} else {
+		c.emitIteratorCleanupAbrupt(iteratorObjReg, node.Token.Line)
+	}
 	c.emitHandlePendingAction(node.Token.Line)
 
 	// Patch the skip jump to land after the handler
@@ -475,8 +536,8 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 		HandlerPC:         iteratorCleanupHandlerPC,
 		CatchReg:          -1,
 		IsCatch:           false,
-		IsFinally:         false,             // NOT a regular finally - shouldn't intercept returns
-		IsIteratorCleanup: true,              // Special handler for iterator cleanup on exception
+		IsFinally:         false, // NOT a regular finally - shouldn't intercept returns
+		IsIteratorCleanup: true,  // Special handler for iterator cleanup on exception
 		FinallyReg:        -1,
 	}
 	c.chunk.ExceptionTable = append(c.chunk.ExceptionTable, iteratorCleanupHandler)
@@ -488,6 +549,7 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 	for _, breakPos := range poppedContext.BreakPlaceholderPosList {
 		c.patchJump(breakPos)
 	}
+	c.emitWithTruncate(poppedContext.WithDepth, poppedContext.WithCount, node.Token.Line)
 
 	// Return completion value
 	return hint, nil
@@ -497,40 +559,19 @@ func (c *Compiler) compileForOfStatementLabeled(node *parser.ForOfStatement, lab
 // This handles: for ([x, y] of items) where x, y are already declared
 // Per ECMAScript spec 13.7.5.13, array assignment patterns MUST use iterator protocol
 func (c *Compiler) compileForOfArrayAssignmentWithIterator(arrayLit *parser.ArrayLiteral, valueReg Register, line int) errors.PaseratiError {
-	// Get Symbol.iterator from the value
-	symbolObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(symbolObjReg)
-	symIdx := c.GetOrAssignGlobalIndex("Symbol")
-	c.emitGetGlobal(symbolObjReg, symIdx, line)
-
-	propNameReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(propNameReg)
-	c.emitLoadNewConstant(propNameReg, vm.String("iterator"), line)
-
-	iteratorKeyReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorKeyReg)
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorKeyReg))
-	c.emitByte(byte(symbolObjReg))
-	c.emitByte(byte(propNameReg))
-
-	// Get iterable[Symbol.iterator]
-	iteratorMethodReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorMethodReg)
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorMethodReg))
-	c.emitByte(byte(valueReg))
-	c.emitByte(byte(iteratorKeyReg))
-
-	// Call the iterator method
-	iteratorObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorObjReg)
-	c.emitCallMethod(iteratorObjReg, iteratorMethodReg, valueReg, 0, line)
-
-	// Track done state
-	doneReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(doneReg)
-	c.emitLoadFalse(doneReg, line)
+	// Fast path is eligible only without a rest (spread) element; rest still
+	// exhausts the iterator via the generic protocol.
+	enableFast := true
+	for _, element := range arrayLit.Elements {
+		if _, ok := element.(*parser.SpreadElement); ok {
+			enableFast = false
+			break
+		}
+	}
+	st := c.beginArrayDestruct(valueReg, enableFast, line)
+	defer c.endArrayDestruct(st)
+	iteratorObjReg := st.iterObjReg
+	doneReg := st.doneReg
 
 	// Mark the start of the "try" region for exception-triggered iterator cleanup
 	// This covers the element iteration where default expressions may throw or yield
@@ -540,7 +581,7 @@ func (c *Compiler) compileForOfArrayAssignmentWithIterator(arrayLit *parser.Arra
 	for i, element := range arrayLit.Elements {
 		if element == nil {
 			// Elision - consume but don't assign
-			c.compileIteratorNext(iteratorObjReg, BadRegister, doneReg, line, true)
+			c.compileDestructNext(st, valueReg, i, BadRegister, true, line)
 			continue
 		}
 
@@ -600,9 +641,9 @@ func (c *Compiler) compileForOfArrayAssignmentWithIterator(arrayLit *parser.Arra
 			return err
 		}
 
-		// Step 2: NOW call iterator.next() to get the value
+		// Step 2: NOW get the value (fast index read or iterator.next())
 		extractedReg := c.regAlloc.Alloc()
-		c.compileIteratorNext(iteratorObjReg, extractedReg, doneReg, line, false)
+		c.compileDestructNext(st, valueReg, i, extractedReg, false, line)
 
 		// Step 3: Complete assignment using the pre-evaluated reference
 		if defaultExpr != nil {
@@ -656,8 +697,8 @@ func (c *Compiler) compileForOfArrayAssignmentWithIterator(arrayLit *parser.Arra
 		HandlerPC:         iteratorCleanupHandlerPC,
 		CatchReg:          -1,
 		IsCatch:           false,
-		IsFinally:         false,             // NOT a regular finally - shouldn't intercept normal returns
-		IsIteratorCleanup: true,              // Special handler for iterator cleanup on exception
+		IsFinally:         false, // NOT a regular finally - shouldn't intercept normal returns
+		IsIteratorCleanup: true,  // Special handler for iterator cleanup on exception
 		FinallyReg:        -1,
 	}
 	c.chunk.ExceptionTable = append(c.chunk.ExceptionTable, iteratorCleanupHandler)
@@ -666,56 +707,48 @@ func (c *Compiler) compileForOfArrayAssignmentWithIterator(arrayLit *parser.Arra
 }
 
 // compileForOfArrayDestructuring uses iterator protocol to destructure array patterns in for-of loops
-func (c *Compiler) compileForOfArrayDestructuring(arrayDestr *parser.ArrayDestructuringDeclaration, valueReg Register, isConst bool, line int) errors.PaseratiError {
-	// Get Symbol.iterator from the value using the same pattern as compileArrayDestructuringIteratorPath
+// bindForOfHeadTarget binds one identifier target of a for-of head's
+// destructuring pattern.
+//
+// `var` is function-scoped: one binding, reassigned each iteration, so it writes
+// through to the binding collectVarDeclarations hoisted (see storeToHoistedVar).
+// Defining a fresh register in the loop's own scope instead left the name
+// unresolvable once the loop scope was popped, so `for (var {w} of xs)` followed
+// by a read of w threw ReferenceError. let/const keep their per-iteration
+// register.
+func (c *Compiler) bindForOfHeadTarget(ident *parser.Identifier, valueReg Register, defaultExpr parser.Expression, isVar bool, line int) errors.PaseratiError {
+	if isVar {
+		return c.defineIdentWithOptionalDefault(ident.Value, false, true, valueReg, defaultExpr, line)
+	}
+	symbol := c.currentSymbolTable.Define(ident.Value, c.regAlloc.Alloc())
+	c.regAlloc.Pin(symbol.Register)
+	if defaultExpr != nil {
+		targetIdent := &parser.Identifier{Token: ident.Token, Value: ident.Value}
+		return c.compileConditionalAssignment(targetIdent, valueReg, defaultExpr, line)
+	}
+	c.emitMove(symbol.Register, valueReg, line)
+	return nil
+}
 
-	// Get Symbol.iterator via computed index
-	iteratorMethodReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorMethodReg)
-
-	// Load global Symbol
-	symbolObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(symbolObjReg)
-	symIdx := c.GetOrAssignGlobalIndex("Symbol")
-	c.emitGetGlobal(symbolObjReg, symIdx, line)
-
-	// Get Symbol.iterator
-	propNameReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(propNameReg)
-	c.emitLoadNewConstant(propNameReg, vm.String("iterator"), line)
-
-	iteratorKeyReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorKeyReg)
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorKeyReg))
-	c.emitByte(byte(symbolObjReg))
-	c.emitByte(byte(propNameReg))
-
-	// Get value[Symbol.iterator]
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorMethodReg))
-	c.emitByte(byte(valueReg))
-	c.emitByte(byte(iteratorKeyReg))
-
-	// Call the iterator method to get iterator object
-	iteratorObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorObjReg)
-	c.emitCallMethod(iteratorObjReg, iteratorMethodReg, valueReg, 0, line)
-
-	// Allocate register to track iterator.done state
-	doneReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(doneReg)
-	c.emitLoadFalse(doneReg, line)
+func (c *Compiler) compileForOfArrayDestructuring(arrayDestr *parser.ArrayDestructuringDeclaration, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
+	// Set up the destructuring source. Without a rest element and over a pristine
+	// array at runtime, elements are read by index and the iterator protocol is
+	// skipped (see beginArrayDestruct).
+	enableFast := arrayDeclPatternFastEligible(arrayDestr.Elements)
+	st := c.beginArrayDestruct(valueReg, enableFast, line)
+	defer c.endArrayDestruct(st)
+	iteratorObjReg := st.iterObjReg
+	doneReg := st.doneReg
 
 	// Mark the start of the "try" region for exception-triggered iterator cleanup
 	// This covers the element iteration where default expressions may throw or yield
 	iteratorCleanupTryStart := len(c.chunk.Code)
 
-	// For each element, call iterator.next()
-	for _, element := range arrayDestr.Elements {
+	// For each element, produce the next value (fast index read or iterator.next())
+	for idx, element := range arrayDestr.Elements {
 		if element.Target == nil {
 			// Elision: consume iterator value but don't bind
-			c.compileIteratorNext(iteratorObjReg, BadRegister, doneReg, line, true)
+			c.compileDestructNext(st, valueReg, idx, BadRegister, true, line)
 			continue
 		}
 
@@ -732,13 +765,14 @@ func (c *Compiler) compileForOfArrayDestructuring(arrayDestr *parser.ArrayDestru
 
 			// Bind rest array to target
 			if ident, ok := element.Target.(*parser.Identifier); ok {
-				symbol := c.currentSymbolTable.Define(ident.Value, c.regAlloc.Alloc())
-				c.regAlloc.Pin(symbol.Register)
-				c.emitMove(symbol.Register, restArrayReg, line)
+				err := c.bindForOfHeadTarget(ident, restArrayReg, nil, isVar, line)
 				c.regAlloc.Free(restArrayReg)
+				if err != nil {
+					return err
+				}
 			} else {
 				// Nested pattern: [...[x, y]]
-				err := c.compileNestedPatternDeclaration(element.Target, restArrayReg, isConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, restArrayReg, isConst, isVar, line)
 				c.regAlloc.Free(restArrayReg)
 				if err != nil {
 					return err
@@ -749,39 +783,27 @@ func (c *Compiler) compileForOfArrayDestructuring(arrayDestr *parser.ArrayDestru
 			break
 		}
 
-		// Regular element: get next value from iterator
+		// Regular element: get next value (fast index read or iterator.next())
 		extractedReg := c.regAlloc.Alloc()
-		c.compileIteratorNext(iteratorObjReg, extractedReg, doneReg, line, false)
+		c.compileDestructNext(st, valueReg, idx, extractedReg, false, line)
 
 		// Handle assignment based on target type
 		if ident, ok := element.Target.(*parser.Identifier); ok {
-			// Simple identifier target
-			symbol := c.currentSymbolTable.Define(ident.Value, c.regAlloc.Alloc())
-			c.regAlloc.Pin(symbol.Register)
-
-			if element.Default != nil {
-				// Conditional assignment with default
-				targetIdent := &parser.Identifier{Token: ident.Token, Value: ident.Value}
-				err := c.compileConditionalAssignment(targetIdent, extractedReg, element.Default, line)
-				c.regAlloc.Free(extractedReg)
-				if err != nil {
-					return err
-				}
-			} else {
-				// Simple move
-				c.emitMove(symbol.Register, extractedReg, line)
-				c.regAlloc.Free(extractedReg)
+			err := c.bindForOfHeadTarget(ident, extractedReg, element.Default, isVar, line)
+			c.regAlloc.Free(extractedReg)
+			if err != nil {
+				return err
 			}
 		} else {
 			// Nested pattern
 			if element.Default != nil {
-				err := c.compileConditionalAssignmentForDeclaration(element.Target, extractedReg, element.Default, isConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(element.Target, extractedReg, element.Default, isConst, isVar, line)
 				c.regAlloc.Free(extractedReg)
 				if err != nil {
 					return err
 				}
 			} else {
-				err := c.compileNestedPatternDeclaration(element.Target, extractedReg, isConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, extractedReg, isConst, isVar, line)
 				c.regAlloc.Free(extractedReg)
 				if err != nil {
 					return err
@@ -821,8 +843,8 @@ func (c *Compiler) compileForOfArrayDestructuring(arrayDestr *parser.ArrayDestru
 		HandlerPC:         iteratorCleanupHandlerPC,
 		CatchReg:          -1,
 		IsCatch:           false,
-		IsFinally:         false,             // NOT a regular finally - shouldn't intercept normal returns
-		IsIteratorCleanup: true,              // Special handler for iterator cleanup on exception
+		IsFinally:         false, // NOT a regular finally - shouldn't intercept normal returns
+		IsIteratorCleanup: true,  // Special handler for iterator cleanup on exception
 		FinallyReg:        -1,
 	}
 	c.chunk.ExceptionTable = append(c.chunk.ExceptionTable, iteratorCleanupHandler)

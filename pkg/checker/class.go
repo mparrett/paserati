@@ -2,9 +2,13 @@ package checker
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
+	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
+	"github.com/nooga/paserati/pkg/vm"
 )
 
 // deferredMethodBodyCheck stores the information needed to check class method bodies
@@ -15,6 +19,15 @@ type deferredMethodBodyCheck struct {
 	body         *parser.ClassBody
 	instanceType *types.ObjectType
 	env          *Environment // The environment that was active during class processing
+	// classContext is the access context around the class, so a class
+	// nested in another's body still sees the outer class's private names.
+	classContext *types.AccessContext
+	// strict is set for classes whose enclosing scopes are all hoisted by the
+	// time the deferred check runs, so unresolved names are real errors.
+	strict bool
+	// run, when set, replaces the class method body check: it is deferred
+	// namespace body work (see checkNamespaceDeclaration).
+	run func()
 }
 
 // getMethodKeyString returns a normalized string key for a statically known class member name.
@@ -27,15 +40,15 @@ func getMethodKeyString(key parser.Expression) (string, bool) {
 	case *parser.StringLiteral:
 		return k.Value, true
 	case *parser.NumberLiteral:
-		return fmt.Sprintf("%v", k.Value), true
+		return jsNumberKey(k.Value), true
 	case *parser.ComputedPropertyName:
 		switch e := k.Expr.(type) {
 		case *parser.StringLiteral:
 			return e.Value, true
 		case *parser.NumberLiteral:
-			return fmt.Sprintf("%v", e.Value), true
+			return jsNumberKey(e.Value), true
 		}
-		return "", false
+		return wellKnownSymbolKey(k.Expr)
 	}
 	return "", false
 }
@@ -72,7 +85,7 @@ func (c *Checker) validateOverloadImplementations(body *parser.ClassBody) {
 	if len(body.ConstructorSigs) > 0 {
 		if !hasConstructorImpl {
 			for _, sig := range body.ConstructorSigs {
-				c.addError(sig, "Constructor implementation is missing.")
+				c.addErrorWithCode(sig, errors.TS2390, "Constructor implementation is missing.")
 			}
 		} else if constructorImpl != nil && constructorImpl.Value != nil {
 			// TS2394: check overload sig compatibility with implementation
@@ -84,7 +97,7 @@ func (c *Checker) validateOverloadImplementations(body *parser.ClassBody) {
 				}
 				sigCount := len(sig.Parameters)
 				if !implHasRest && sigCount < implRequired {
-					c.addError(sig, "This overload signature is not compatible with its implementation signature.")
+					c.addErrorWithCode(sig, errors.TS2394, "This overload signature is not compatible with its implementation signature.")
 				}
 			}
 		}
@@ -102,14 +115,15 @@ func (c *Checker) validateOverloadImplementations(body *parser.ClassBody) {
 			if !isKnownName {
 				continue
 			}
-			implNames[name] = true
 			staticPrefix := "i:"
 			if method.IsStatic {
 				staticPrefix = "s:"
 			}
+			implNames[name] = true
+			implNames[staticPrefix+name] = true
 			kindKey := staticPrefix + method.Kind + ":" + name
 			if seenNames[kindKey] && !method.IsAbstract {
-				c.addError(method.Key, "Duplicate function implementation.")
+				c.redeclarationReportedByBinder()
 			}
 			seenNames[kindKey] = true
 		}
@@ -123,10 +137,155 @@ func (c *Checker) validateOverloadImplementations(body *parser.ClassBody) {
 		if !isKnownName {
 			continue
 		}
-		if !implNames[name] {
-			c.addError(sig.Key, "Function implementation is missing or not immediately following the declaration.")
+		hasImpl := implNames[name]
+		if c.tscCompat {
+			// Static and instance members are different symbols.
+			staticPrefix := "i:"
+			if sig.IsStatic {
+				staticPrefix = "s:"
+			}
+			hasImpl = implNames[staticPrefix+name]
+		}
+		if !hasImpl {
+			// Only the last signature of a run of overloads is reported.
+			if next, ok := nextClassMemberAfter(body, sig).(*parser.MethodSignature); ok && next.IsStatic == sig.IsStatic {
+				if nextName, ok := getMethodKeyString(next.Key); ok && nextName == name {
+					continue
+				}
+			}
+			if c.tscCompat {
+				// reportImplementationExpectedError: the next member is the
+				// same method on the other side (static/instance).
+				var nextKey parser.Expression
+				nextStatic := false
+				switch next := nextClassMemberAfter(body, sig).(type) {
+				case *parser.MethodSignature:
+					nextKey, nextStatic = next.Key, next.IsStatic
+				case *parser.MethodDefinition:
+					if next.Kind == "method" {
+						nextKey, nextStatic = next.Key, next.IsStatic
+					}
+				}
+				if nextKey != nil && nextStatic != sig.IsStatic {
+					if nextName, ok := getMethodKeyString(nextKey); ok && nextName == name {
+						if sig.IsStatic {
+							c.addErrorWithCode(nextKey, "TS2387", "Function overload must be static.")
+						} else {
+							c.addErrorWithCode(nextKey, "TS2388", "Function overload must not be static.")
+						}
+						continue
+					}
+				}
+			}
+			if next := nextClassMethodAfter(body, sig); next != nil && next.Kind == "method" && next.Value != nil && next.Value.Body != nil {
+				if nextName, ok := getMethodKeyString(next.Key); ok && nextName != name {
+					c.addErrorWithCode(next.Key, errors.TS2389, fmt.Sprintf("Function implementation name must be '%s'.", name))
+					continue
+				}
+			}
+			c.addErrorWithCode(sig.Key, errors.TS2391, "Function implementation is missing or not immediately following the declaration.")
 		}
 	}
+}
+
+// isNonBindableDynamicName reports whether a member name is computed from an
+// expression that is neither a literal nor a well-known symbol (Symbol.x,
+// whose unique symbol type makes the name late-bindable).
+func (c *Checker) isNonBindableDynamicName(key parser.Node) bool {
+	cpn, ok := key.(*parser.ComputedPropertyName)
+	if !ok {
+		return false
+	}
+	switch e := cpn.Expr.(type) {
+	case *parser.StringLiteral, *parser.NumberLiteral, *parser.TemplateLiteral:
+		return false
+	case *parser.PrefixExpression:
+		if _, isNum := e.Right.(*parser.NumberLiteral); isNum && (e.Operator == "-" || e.Operator == "+") {
+			return false
+		}
+	case *parser.MemberExpression:
+		if obj, ok := e.Object.(*parser.Identifier); ok && obj.Value == "Symbol" {
+			return false
+		}
+	}
+	if cpn.Expr.GetComputedType() == nil {
+		c.visit(cpn.Expr)
+	}
+	t := cpn.Expr.GetComputedType()
+	// A name typed by a string or number literal binds the member.
+	if lit, isLit := t.(*types.LiteralType); isLit && (lit.Value.IsNumber() || lit.Value.Type() == vm.TypeString) {
+		return false
+	}
+	if _, constant := c.tryExtractConstantComputedPropertyName(cpn.Expr); constant {
+		return false
+	}
+	if id, ok := cpn.Expr.(*parser.Identifier); ok {
+		// A unique symbol (`const k = Symbol()`) binds it; a plain
+		// `symbol` does not. Class members are typed before top-level
+		// consts are, so look for the declaration itself.
+		return c.program == nil || !constDeclaredAsSymbol(c.program.Statements, id.Value)
+	}
+	// A symbol-typed key (`const k = Symbol()`) is a unique symbol in tsc.
+	if t != nil && strings.Contains(t.String(), "symbol") {
+		return false
+	}
+	return true
+}
+
+// constDeclaredAsSymbol reports whether stmts declare `const name = Symbol(...)`.
+func constDeclaredAsSymbol(stmts []parser.Statement, name string) bool {
+	for _, st := range stmts {
+		cs, ok := st.(*parser.ConstStatement)
+		if !ok {
+			continue
+		}
+		for _, d := range cs.Declarations {
+			if d == nil || d.Name == nil || d.Name.Value != name {
+				continue
+			}
+			// A `symbol` annotation widens it to a plain symbol.
+			if d.TypeAnnotation != nil && d.TypeAnnotation.String() != "unique symbol" {
+				return false
+			}
+			if call, ok := d.Value.(*parser.CallExpression); ok {
+				if fn, ok := call.Function.(*parser.Identifier); ok && fn.Value == "Symbol" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// nextClassMethodAfter returns the method that immediately follows sig in the
+// class body, or nil when the next member is something else.
+func nextClassMethodAfter(body *parser.ClassBody, sig *parser.MethodSignature) *parser.MethodDefinition {
+	m, _ := nextClassMemberAfter(body, sig).(*parser.MethodDefinition)
+	return m
+}
+
+// nextClassMemberAfter is the class member that follows sig in source order.
+func nextClassMemberAfter(body *parser.ClassBody, sig *parser.MethodSignature) parser.Node {
+	at := parser.GetTokenFromNode(sig).StartPos
+	best, bestPos := parser.Node(nil), -1
+	consider := func(n parser.Node) {
+		if isNilNode(n) {
+			return
+		}
+		if p := parser.GetTokenFromNode(n).StartPos; p > at && (bestPos < 0 || p < bestPos) {
+			best, bestPos = n, p
+		}
+	}
+	for _, m := range body.Methods {
+		consider(m)
+	}
+	for _, p := range body.Properties {
+		consider(p)
+	}
+	for _, s := range body.MethodSigs {
+		consider(s)
+	}
+	return best
 }
 
 // extractPropertyName extracts the property name from a class member key
@@ -147,10 +306,14 @@ func (c *Checker) extractPropertyName(key parser.Expression) string {
 		} else if literal, ok := k.Expr.(*parser.StringLiteral); ok {
 			return literal.Value
 		} else if literal, ok := k.Expr.(*parser.NumberLiteral); ok {
-			return fmt.Sprintf("%v", literal.Value)
+			return jsNumberKey(literal.Value)
 		} else {
 			return fmt.Sprintf("__computed_%p", k.Expr)
 		}
+	case *parser.StringLiteral:
+		return k.Value
+	case *parser.NumberLiteral:
+		return jsNumberKey(k.Value)
 	default:
 		return fmt.Sprintf("__unknown_%p", key)
 	}
@@ -158,26 +321,100 @@ func (c *Checker) extractPropertyName(key parser.Expression) string {
 
 // tryExtractConstantComputedPropertyName attempts to extract a constant property name
 // from a computed property expression, returning the name and whether it's constant
+// signedNumberKey is the property name of a signed numeric literal key
+// (`[-32700]`), as JavaScript's ToPropertyKey spells it.
+func signedNumberKey(expr parser.Expression) (string, bool) {
+	pre, ok := expr.(*parser.PrefixExpression)
+	if !ok || (pre.Operator != "-" && pre.Operator != "+") {
+		return "", false
+	}
+	num, ok := pre.Right.(*parser.NumberLiteral)
+	if !ok {
+		return "", false
+	}
+	if pre.Operator == "-" {
+		return jsNumberKey(-num.Value), true
+	}
+	return jsNumberKey(num.Value), true
+}
+
 func (c *Checker) tryExtractConstantComputedPropertyName(expr parser.Expression) (string, bool) {
 	switch e := expr.(type) {
 	case *parser.StringLiteral:
 		return e.Value, true
 	case *parser.NumberLiteral:
-		return fmt.Sprintf("%v", e.Value), true
+		return jsNumberKey(e.Value), true
+	case *parser.PrefixExpression:
+		return signedNumberKey(e)
 	case *parser.MemberExpression:
-		// Check for Symbol.iterator
-		if obj, ok := e.Object.(*parser.Identifier); ok && obj.Value == "Symbol" {
-			if prop, ok := e.Property.(*parser.Identifier); ok && prop.Value == "iterator" {
-				debugPrintf("// [Checker Class] Detected Symbol.iterator constant computed property\n")
-				return "__COMPUTED_PROPERTY__", true
+		// A well-known symbol (Symbol.iterator, Symbol.hasInstance, ...).
+		if key, ok := wellKnownSymbolKey(e); ok {
+			return key, true
+		}
+		return "", false
+	case *parser.Identifier:
+		// A constant whose type is a string or number literal names the
+		// member statically.
+		if t, _, ok := c.env.Resolve(e.Value); ok {
+			if lit, isLit := t.(*types.LiteralType); isLit {
+				switch lit.Value.Type() {
+				case vm.TypeString:
+					return lit.Value.ToString(), true
+				case vm.TypeFloatNumber, vm.TypeIntegerNumber:
+					return parser.CanonicalNumericName(lit.Value.ToString()), true
+				}
+			}
+			return "", false
+		}
+		// Not bound yet: a top-level `const NAME = <literal>` written later
+		// in pass order still names the member.
+		if c.program != nil {
+			for _, stmt := range c.program.Statements {
+				cs, ok := stmt.(*parser.ConstStatement)
+				if !ok {
+					continue
+				}
+				for _, d := range cs.Declarations {
+					if d == nil || d.Name == nil || d.Name.Value != e.Value || d.TypeAnnotation != nil {
+						continue
+					}
+					switch v := d.Value.(type) {
+					case *parser.StringLiteral:
+						return v.Value, true
+					case *parser.NumberLiteral:
+						return parser.CanonicalNumericName(v.Token.Literal), true
+					}
+				}
 			}
 		}
-		debugPrintf("// [Checker Class] MemberExpression not Symbol.iterator: %T.%T\n", e.Object, e.Property)
 		return "", false
 	default:
 		debugPrintf("// [Checker Class] Non-constant computed property expression: %T\n", expr)
 		return "", false
 	}
+}
+
+// wellKnownSymbolKey is the property key of a well-known symbol member,
+// `Symbol.name`: the legacy __COMPUTED_PROPERTY__ for Symbol.iterator (the
+// builtin iterables use it), "@@symbol:name" for the others, as object
+// literals name them.
+func wellKnownSymbolKey(expr parser.Expression) (string, bool) {
+	m, ok := expr.(*parser.MemberExpression)
+	if !ok {
+		return "", false
+	}
+	obj, ok := m.Object.(*parser.Identifier)
+	if !ok || obj.Value != "Symbol" {
+		return "", false
+	}
+	prop, ok := m.Property.(*parser.Identifier)
+	if !ok {
+		return "", false
+	}
+	if prop.Value == "iterator" {
+		return "__COMPUTED_PROPERTY__", true
+	}
+	return "@@symbol:" + prop.Value, true
 }
 
 // validateParamListBasic checks TS1015 (optional+default) and TS1016 (required after optional)
@@ -188,14 +425,15 @@ func (c *Checker) validateParamListBasic(params []*parser.Parameter) {
 		if param.IsThis {
 			continue
 		}
-		isOptional := param.Optional || param.DefaultValue != nil
 		if param.Optional && param.DefaultValue != nil {
-			c.addError(param.Name, "Parameter cannot have question mark and initializer.")
+			c.addErrorWithCode(param.Name, errors.TS1015, "Parameter cannot have question mark and initializer.")
 		}
-		if seenOptional && !isOptional {
-			c.addError(param.Name, "A required parameter cannot follow an optional parameter.")
+		// Only `?` makes a parameter optional here: one with an initializer
+		// may precede a required parameter (it just takes undefined).
+		if seenOptional && !param.Optional && param.DefaultValue == nil {
+			c.addErrorWithCode(param.Name, errors.TS1016, "A required parameter cannot follow an optional parameter.")
 		}
-		if isOptional {
+		if param.Optional {
 			seenOptional = true
 		}
 	}
@@ -206,33 +444,58 @@ func (c *Checker) validateClassMemberConstraints(body *parser.ClassBody) {
 	if body == nil {
 		return
 	}
+	if c.target() < 2015 {
+		isPrivateName := func(key parser.Expression) bool {
+			id, ok := key.(*parser.Identifier)
+			return ok && strings.HasPrefix(id.Value, "#")
+		}
+		for _, prop := range body.Properties {
+			if prop == nil || prop.Key == nil {
+				continue
+			}
+			if isPrivateName(prop.Key) {
+				c.addErrorWithCode(prop.Key, errors.TS18028, "Private identifiers are only available when targeting ECMAScript 2015 and higher.")
+			} else if prop.IsAccessor && !prop.IsDeclare {
+				c.addErrorWithCode(prop.Key, errors.TS18045, "Properties with the 'accessor' modifier are only available when targeting ECMAScript 2015 and higher.")
+			}
+		}
+		for _, m := range body.Methods {
+			if m != nil && isPrivateName(m.Key) {
+				c.addErrorWithCode(m.Key, errors.TS18028, "Private identifiers are only available when targeting ECMAScript 2015 and higher.")
+			}
+		}
+	}
 	for _, method := range body.Methods {
 		if method.Value != nil {
 			c.validateParamListBasic(method.Value.Parameters)
 		}
 		if method.Kind == "constructor" {
 			if method.IsStatic {
-				c.addError(method.Key, "'static' modifier cannot appear on a constructor declaration.")
+				c.addErrorWithCode(method.Key, "TS1089", "'static' modifier cannot appear on a constructor declaration.")
 			}
 			if method.Value != nil {
 				if method.Value.TypeParameters != nil {
 					if len(method.Value.TypeParameters) > 0 {
-						c.addError(method.Value.TypeParameters[0], "Type parameters cannot appear on a constructor declaration.")
+						c.addErrorWithCode(method.Value.TypeParameters[0], errors.TS1092, "Type parameters cannot appear on a constructor declaration.")
 					} else {
-						c.addError(method.Key, "Type parameters cannot appear on a constructor declaration.")
+						c.addErrorWithCode(method.Key, errors.TS1092, "Type parameters cannot appear on a constructor declaration.")
 					}
 				}
 				if method.Value.ReturnTypeAnnotation != nil {
-					c.addError(method.Value.ReturnTypeAnnotation, "Type annotation cannot appear on a constructor declaration.")
+					c.addErrorWithCode(method.Value.ReturnTypeAnnotation, errors.TS1093, "Type annotation cannot appear on a constructor declaration.")
+					// Reported; a constructor has no return type to check the body against.
+					method.Value.ReturnTypeAnnotation = nil
 				}
 			}
 		} else if method.Kind == "setter" && method.Value != nil {
+			// A setter's value parameter takes its type from the getter.
+			c.markParametersContextual(method.Value.Parameters, nil)
 			for _, param := range method.Value.Parameters {
 				if param.Optional {
-					c.addError(param.Name, "A 'set' accessor cannot have an optional parameter.")
+					c.addErrorWithCode(param.Name, errors.TS1051, "A 'set' accessor cannot have an optional parameter.")
 				}
 				if param.DefaultValue != nil {
-					c.addError(param.Name, "A 'set' accessor parameter cannot have an initializer.")
+					c.addErrorWithCode(param.Name, errors.TS1052, "A 'set' accessor parameter cannot have an initializer.")
 				}
 			}
 		}
@@ -241,10 +504,10 @@ func (c *Checker) validateClassMemberConstraints(body *parser.ClassBody) {
 	for _, sig := range body.ConstructorSigs {
 		for _, param := range sig.Parameters {
 			if param.IsPublic || param.IsPrivate || param.IsProtected || param.IsReadonly {
-				c.addError(param.Name, "A parameter property is only allowed in a constructor implementation.")
+				c.addErrorWithCode(param.Name, errors.TS2369, "A parameter property is only allowed in a constructor implementation.")
 			}
 			if param.DefaultValue != nil {
-				c.addError(param.Name, "A parameter initializer is only allowed in a function or constructor implementation.")
+				c.addErrorWithCode(param.Name, errors.TS2371, "A parameter initializer is only allowed in a function or constructor implementation.")
 			}
 		}
 		c.validateParamListBasic(sig.Parameters)
@@ -253,7 +516,7 @@ func (c *Checker) validateClassMemberConstraints(body *parser.ClassBody) {
 	for _, sig := range body.MethodSigs {
 		for _, param := range sig.Parameters {
 			if param.DefaultValue != nil {
-				c.addError(param.Name, "A parameter initializer is only allowed in a function or constructor implementation.")
+				c.addErrorWithCode(param.Name, errors.TS2371, "A parameter initializer is only allowed in a function or constructor implementation.")
 			}
 		}
 		c.validateParamListBasic(sig.Parameters)
@@ -261,21 +524,43 @@ func (c *Checker) validateClassMemberConstraints(body *parser.ClassBody) {
 
 	// Validate that overload signatures have matching implementations
 	c.validateOverloadImplementations(body)
+	c.checkClassOverloadAgreement(body)
 }
 
 // checkClassDeclaration handles type checking for class declarations
 func (c *Checker) checkClassDeclaration(node *parser.ClassDeclaration) {
+	if node.Name != nil {
+		c.env.MarkBindingKind(node.Name.Value, BindingClass)
+	}
 	debugPrintf("// [Checker Class] Checking class declaration '%s'\n", node.Name.Value)
+	inheritSetterAnnotations(node.Body)
 
 	// Validate class member constraints before type-building.
 	// Skip for declare classes: ambient bodies have signatures without implementations
 	// and no bodies — that's their intended form.
-	if !node.Declare {
+	ambient := node.Declare || c.inAmbientNamespace || c.inDeclarationFile()
+	savedAmbientClass := c.currentClassAmbient
+	c.currentClassAmbient = ambient
+	defer func() { c.currentClassAmbient = savedAmbientClass }()
+	if !ambient && node.Name != nil && node.Name.Value == "Object" && c.legacyModuleFormat != "" {
+		c.addErrorAtStart(node.Name, errors.TS2725, fmt.Sprintf(
+			"Class name cannot be 'Object' when targeting ES5 and above with module %s.", c.legacyModuleFormat))
+	}
+	if !ambient && !c.skipValidation() {
 		c.validateClassMemberConstraints(node.Body)
+		c.checkSuperBeforeThis(node.SuperClass, node.Body)
+		c.checkDerivedConstructorSuperCall(node.SuperClass, node.Body)
+		c.checkThisInDecoratedStaticInitializers(node)
+	}
+	if ambient {
+		outerAmbient := c.ambientClassBody
+		c.ambientClassBody = node.Body
+		defer func() { c.ambientClassBody = outerAmbient }()
 	}
 
 	// Handle generic classes
 	if len(node.TypeParameters) > 0 {
+		c.checkStaticTypeParameterRefs(node.TypeParameters, node.Body)
 		c.checkGenericClassDeclaration(node)
 		return
 	}
@@ -294,11 +579,13 @@ func (c *Checker) checkClassDeclaration(node *parser.ClassDeclaration) {
 	c.setClassContext(node.Name.Value, types.AccessContextExternal)
 	defer func() { c.currentClassContext = prevContext }()
 
+	c.declareBlockScoped(c.env, node.Name.Value, node.Name.Token, bsClass)
+
 	// 1. Check if class name is already defined IN THE CURRENT SCOPE ONLY.
 	// Using Resolve() would walk up the scope chain and incorrectly flag a class
 	// inside a namespace as conflicting with an outer class of the same name.
-	if c.env.HasLocalSymbol(node.Name.Value) {
-		c.addError(node.Name, fmt.Sprintf("identifier '%s' already declared", node.Name.Value))
+	if c.env.HasLocalSymbol(node.Name.Value) && !(c.isModule && c.env.shadowBuiltin(node.Name.Value)) {
+		c.redeclarationReportedByBinder()
 		return
 	}
 
@@ -315,21 +602,58 @@ func (c *Checker) checkClassDeclaration(node *parser.ClassDeclaration) {
 	// This allows self-referencing return types like `setName(): Person` to resolve
 	// Create empty ObjectType first, then populate it during createInstanceType
 	placeholderType := types.NewClassInstanceType(node.Name.Value)
-	if !c.env.DefineTypeAlias(node.Name.Value, placeholderType) {
-		c.addError(node.Name, fmt.Sprintf("failed to pre-define class type '%s'", node.Name.Value))
-		return
+	if existing, ok := c.env.ResolveTypeLocal(node.Name.Value); ok {
+		if pending, isObj := existing.(*types.ObjectType); isObj && pending.Pending {
+			// Fill the Pass 0 placeholder in place: types computed before
+			// this declaration (hoisted aliases) hold this very object.
+			placeholderType = pending.AsClassInstance(node.Name.Value)
+		}
+	}
+	if c.declaredInterface(node.Name.Value) || !c.env.DefineTypeAlias(node.Name.Value, placeholderType) {
+		// An interface of the same name declared first merges with the class:
+		// the class members are added to the interface's own type.
+		existing, ok := c.env.ResolveTypeLocal(node.Name.Value)
+		iface, isObj := existing.(*types.ObjectType)
+		if !ok || !isObj || iface.ClassMeta != nil {
+			if isPredefinedTypeName(node.Name.Value) {
+				c.addErrorWithCode(node.Name, "TS2414", fmt.Sprintf("Class name cannot be '%s'.", node.Name.Value))
+			}
+			return
+		}
+		iface.ClassMeta = placeholderType.ClassMeta
+		for memberName := range iface.Props() {
+			iface.ClassMeta.AddMember(memberName, types.AccessPublic, false, false)
+		}
+		placeholderType = iface
 	}
 	debugPrintf("// [Checker Class] Pre-registered class type alias '%s' for self-reference support\n", node.Name.Value)
 
 	// 3. Handle inheritance relationships and create instance type from methods and properties
 	// Note: createInstanceType will populate the same ObjectType reference
-	instanceType := c.createInstanceTypeInPlace(node.Name.Value, node.Body, node.SuperClass, node.Implements, placeholderType)
+	c.classNameNode = node.Name
+	instanceType := c.withComputedKeyOwnTypeParams(nil, func() *types.ObjectType {
+		return c.createInstanceTypeInPlace(node.Name.Value, node.Body, heritageRef(node.SuperClass, node.SuperTypeArgs), node.Implements, placeholderType)
+	})
+	placeholderType.Pending = false
+	c.deferRelationCheck(func() { c.checkClassHeritageAccessibility(node, instanceType) })
+	c.deferRelationCheck(func() { c.checkClassStaticHeritageAccessibility(node, instanceType) })
 
-	debugPrintf("// [Checker Class] Finalized class type alias '%s': %s\n",
-		node.Name.Value, instanceType.String())
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Finalized class type alias '%s': %s\n",
+			node.Name.Value, instanceType.String())
+	}
 
 	// 4. Create constructor signatures from constructor overloads or implementation
 	constructorSigs := c.createConstructorSignatures(node.Body, instanceType, node.SuperClass != nil)
+	// Signatures inherited from the base are shared: each class gets its own
+	// copies saying whether it is abstract.
+	for i, sig := range constructorSigs {
+		if sig.IsAbstract != node.IsAbstract {
+			cp := *sig
+			cp.IsAbstract = node.IsAbstract
+			constructorSigs[i] = &cp
+		}
+	}
 
 	// 5. Create constructor function type (ObjectType with construct signature)
 	// This represents the class constructor function, not a separate "class type"
@@ -337,19 +661,42 @@ func (c *Checker) checkClassDeclaration(node *parser.ClassDeclaration) {
 	for _, sig := range constructorSigs[1:] {
 		constructorType.WithConstructSignature(sig)
 	}
+	// Class metadata records the static members' access levels.
+	constructorType.AsClassConstructor(node.Name.Value)
+	constructorType.ClassMeta.ConstructorAccess = c.declaredConstructorAccess(node.Body, instanceType)
+	c.recordClassDeclRange(constructorType.ClassMeta, node.Body)
+	if instanceType != nil && instanceType.ClassMeta != nil && node.Body != nil && node.Body.Token != nil {
+		instanceType.ClassMeta.DeclPosFile = c.currentFilePath()
+		instanceType.ClassMeta.DeclPos = node.Body.Token.StartPos + 1
+	}
 
 	// 6. Add static members to the constructor type (can now resolve class name in type annotations)
 	constructorType = c.addStaticMembers(node.Body, constructorType, instanceType)
+	c.deferRelationCheck(func() { c.checkClassIndexConstraints(node.Body, instanceType, constructorType) })
+	c.checkClassInitializationOrder(node.Name.Value, node.Body, instanceType)
+	c.attachClassMemberDocs(node.Body, instanceType, constructorType)
+	instanceType.Doc, constructorType.Doc = node.Doc, node.Doc
+	instanceType.DisplayName, constructorType.DisplayName = classDisplayName(node.Name.Value), "typeof "+classDisplayName(node.Name.Value)
+	c.inheritStaticMembers(constructorType, instanceType)
+
+	// A class extending a type parameter T is a `typeof C & T`: its value is
+	// also the constructor it was mixed into (tsc's mixin classes).
+	var classValue types.Type = constructorType
+	if mixin, ok := c.mixinBases[instanceType]; ok {
+		classValue = types.NewIntersectionType(constructorType, mixin)
+	}
 
 	// 6. Update the constructor function in the environment (replacing forward reference)
 	// When we reference "Animal", we get the constructor function, not a separate class type
-	if !c.env.Update(node.Name.Value, constructorType) {
+	if !c.env.Update(node.Name.Value, classValue) {
 		c.addError(node.Name, fmt.Sprintf("failed to update class '%s'", node.Name.Value))
 		return
 	}
 
-	debugPrintf("// [Checker Class] Successfully defined class '%s' as constructor type: %s\n",
-		node.Name.Value, constructorType.String())
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Successfully defined class '%s' as constructor type: %s\n",
+			node.Name.Value, constructorType.String())
+	}
 
 	// TS2515: Non-abstract class must implement all abstract members from superclass.
 	if !node.IsAbstract && node.SuperClass != nil {
@@ -390,27 +737,64 @@ func (c *Checker) checkAbstractMembersImplemented(node *parser.ClassDeclaration,
 		}
 	}
 
+	var missing []string
 	for memberName := range abstractMembers {
 		if !implemented[memberName] {
-			c.addError(node.Name, fmt.Sprintf("Non-abstract class '%s' does not implement inherited abstract member '%s' from class '%s'.",
-				node.Name.Value, memberName, superName))
+			missing = append(missing, memberName)
 		}
+	}
+	sort.Strings(missing)
+	switch {
+	case len(missing) == 0:
+	case len(missing) == 1:
+		c.addErrorWithCode(node.Name, errors.TS2515, fmt.Sprintf("Non-abstract class '%s' does not implement inherited abstract member %s from class '%s'.",
+			node.Name.Value, missing[0], superName))
+	case len(missing) > 5:
+		quoted := make([]string, 4)
+		for i := 0; i < 4; i++ {
+			quoted[i] = "'" + missing[i] + "'"
+		}
+		c.addErrorWithCode(node.Name, errors.TS2655, fmt.Sprintf("Non-abstract class '%s' is missing implementations for the following members of '%s': %s and %d more.",
+			node.Name.Value, superName, strings.Join(quoted, ", "), len(missing)-4))
+	default:
+		quoted := make([]string, len(missing))
+		for i, name := range missing {
+			quoted[i] = "'" + name + "'"
+		}
+		c.addErrorWithCode(node.Name, errors.TS2654, fmt.Sprintf("Non-abstract class '%s' is missing implementations for the following members of '%s': %s.",
+			node.Name.Value, superName, strings.Join(quoted, ", ")))
 	}
 }
 
 // checkGenericClassDeclaration handles generic class declarations
 func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
-	debugPrintf("// [Checker Class] Processing generic class '%s' with %d type parameters\n",
-		node.Name.Value, len(node.TypeParameters))
+	defer c.markGenericComplete(node.Name.Value)
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Processing generic class '%s' with %d type parameters\n",
+			node.Name.Value, len(node.TypeParameters))
+	}
+
+	// A class merging into an interface declared before it (React's
+	// `interface Component<P = {}, S = {}> extends ComponentLifecycle<P, S>`
+	// then `class Component<P, S>`) shares the interface's type parameters,
+	// with their defaults, and fills its body: both name one type.
+	mergeInto := c.mergeableInterface(node)
+	if mergeInto != nil {
+		defer c.refillInstances(mergeInto)
+	}
 
 	// 1. Create and register type parameters before resolving constraints.
 	// TypeScript permits later parameters in earlier constraints, e.g. <T extends U, U>.
 	typeParams := make([]*types.TypeParameter, len(node.TypeParameters))
 	for i, param := range node.TypeParameters {
-		typeParams[i] = &types.TypeParameter{
-			Name:       param.Name.Value,
-			Constraint: types.Any,
-			Index:      i,
+		if mergeInto != nil {
+			typeParams[i] = mergeInto.TypeParameters[i]
+		} else {
+			typeParams[i] = &types.TypeParameter{
+				Name:       param.Name.Value,
+				Constraint: types.Any,
+				Index:      i,
+			}
 		}
 		param.SetComputedType(&types.TypeParameterType{Parameter: typeParams[i]})
 	}
@@ -419,7 +803,7 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 	genericEnv := NewEnclosedEnvironment(c.env)
 	for _, typeParam := range typeParams {
 		if !genericEnv.DefineTypeParameter(typeParam.Name, typeParam) {
-			c.addError(node.TypeParameters[0].Name, fmt.Sprintf("duplicate type parameter name: %s", typeParam.Name))
+			c.redeclarationReportedByBinder()
 		}
 
 		paramType := &types.TypeParameterType{
@@ -434,7 +818,11 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 		typeParam := typeParams[i]
 
 		if param.Constraint != nil {
+			// The class itself is in scope in its type parameters'
+			// constraints (`class C<T extends C<T>>`).
+			c.typeRefSelfName = node.Name.Value
 			c.checkTypeRefDefined(param.Constraint)
+			c.typeRefSelfName = ""
 			if constraintType := c.resolveTypeAnnotation(param.Constraint); constraintType != nil {
 				typeParam.Constraint = constraintType
 			}
@@ -444,7 +832,7 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 			if defaultType := c.resolveTypeAnnotation(param.DefaultType); defaultType != nil {
 				typeParam.Default = defaultType
 
-				if typeParam.Constraint != nil && !types.IsAssignable(defaultType, typeParam.Constraint) {
+				if typeParam.Constraint != nil && !c.satisfiesTypeArgConstraint(defaultType, typeParam.Constraint)() {
 					c.addError(param.DefaultType, fmt.Sprintf("default type '%s' does not satisfy constraint '%s'", defaultType.String(), typeParam.Constraint.String()))
 				}
 			}
@@ -500,17 +888,74 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 	}
 
 	// 5. Create the instance type body with TypeParameterType references
-	instanceType := c.createInstanceType(node.Name.Value, node.Body, node.SuperClass, node.Implements)
+	c.classNameNode = node.Name
+	var instanceType *types.ObjectType
+	if mergeInto != nil {
+		body := mergeInto.Body.(*types.ObjectType).AsClassInstance(node.Name.Value)
+		// The interface's members (its own and those it inherits) are public
+		// members of the class, as in the non-generic merge.
+		for memberName := range body.Props() {
+			body.ClassMeta.AddMember(memberName, types.AccessPublic, false, false)
+		}
+		instanceType = c.withComputedKeyOwnTypeParams(typeParams, func() *types.ObjectType {
+			return c.createInstanceTypeInPlace(node.Name.Value, node.Body, heritageRef(node.SuperClass, node.SuperTypeArgs), node.Implements, body)
+		})
+	} else {
+		instanceType = c.withComputedKeyOwnTypeParams(typeParams, func() *types.ObjectType {
+			return c.createInstanceType(node.Name.Value, node.Body, heritageRef(node.SuperClass, node.SuperTypeArgs), node.Implements)
+		})
+	}
 
 	// 6. Create constructor signatures from constructor overloads or implementation
 	constructorSigs := c.createConstructorSignatures(node.Body, instanceType, node.SuperClass != nil)
+	// Signatures inherited from the base are shared: each class gets its own
+	// copies saying whether it is abstract.
+	for i, sig := range constructorSigs {
+		if sig.IsAbstract != node.IsAbstract {
+			cp := *sig
+			cp.IsAbstract = node.IsAbstract
+			constructorSigs[i] = &cp
+		}
+	}
 
 	// 7. Create constructor type
 	constructorType := types.NewConstructorType(constructorSigs[0])
 	for _, sig := range constructorSigs[1:] {
 		constructorType.WithConstructSignature(sig)
 	}
-	constructorType = c.addStaticMembers(node.Body, constructorType)
+	// Class metadata records the static members' access levels.
+	constructorType.AsClassConstructor(node.Name.Value)
+	constructorType.ClassMeta.ConstructorAccess = c.declaredConstructorAccess(node.Body, instanceType)
+	c.recordClassDeclRange(constructorType.ClassMeta, node.Body)
+	if instanceType != nil && instanceType.ClassMeta != nil && node.Body != nil && node.Body.Token != nil {
+		instanceType.ClassMeta.DeclPosFile = c.currentFilePath()
+		instanceType.ClassMeta.DeclPos = node.Body.Token.StartPos + 1
+	}
+	constructorType = c.addStaticMembers(node.Body, constructorType, instanceType)
+	c.deferRelationCheck(func() { c.checkClassIndexConstraints(node.Body, instanceType, constructorType) })
+	c.checkClassInitializationOrder(node.Name.Value, node.Body, instanceType)
+	c.attachClassMemberDocs(node.Body, instanceType, constructorType)
+	instanceType.Doc, constructorType.Doc = node.Doc, node.Doc
+	instanceType.GenericName = node.Name.Value
+	if mergeInto == nil {
+		for _, tp := range typeParams {
+			instanceType.GenericArgs = append(instanceType.GenericArgs, &types.TypeParameterType{Parameter: tp})
+		}
+	}
+	if len(typeParams) > 0 {
+		names := make([]string, len(typeParams))
+		for i, tp := range typeParams {
+			names[i] = tp.Name
+		}
+		text := classDisplayName(node.Name.Value) + "<" + strings.Join(names, ", ") + ">"
+		for _, meta := range []*types.ClassMetadata{instanceType.ClassMeta, constructorType.ClassMeta} {
+			if meta != nil {
+				meta.DisplayText = text
+			}
+		}
+	}
+	constructorType.DisplayName = "typeof " + classDisplayName(node.Name.Value)
+	c.inheritStaticMembers(constructorType, instanceType)
 
 	// 8. Create the GenericType for the class
 	genericClassType := &types.GenericType{
@@ -518,12 +963,16 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 		TypeParameters: typeParams,
 		Body:           instanceType,
 	}
+	if mergeInto != nil {
+		genericClassType = mergeInto
+	}
 
 	// 9. Create the final GenericType for the constructor
 	genericConstructorType := &types.GenericType{
 		Name:           node.Name.Value + "Constructor", // Internal name
 		TypeParameters: typeParams,
 		Body:           constructorType,
+		InstanceType:   genericClassType,
 	}
 
 	// 10. UPDATE AGAIN: Replace the placeholder with the real constructor type
@@ -553,8 +1002,55 @@ func (c *Checker) checkGenericClassDeclaration(node *parser.ClassDeclaration) {
 		debugPrintf("// [Checker Class] WARNING: DefineTypeAlias failed for generic class '%s'.\n", node.Name.Value)
 	}
 
-	debugPrintf("// [Checker Class] Successfully defined generic class '%s' with %d type parameters\n",
-		node.Name.Value, len(typeParams))
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Successfully defined generic class '%s' with %d type parameters\n",
+			node.Name.Value, len(typeParams))
+	}
+}
+
+// heritageRef is the superclass of `extends a.B<T>` as the generic reference
+// it names, or superClass itself when it has no type arguments.
+func heritageRef(superClass parser.Expression, typeArgs []parser.Expression) parser.Expression {
+	member, ok := superClass.(*parser.MemberExpression)
+	if !ok || len(typeArgs) == 0 {
+		return superClass
+	}
+	name, ok := member.Property.(*parser.Identifier)
+	if !ok {
+		return superClass
+	}
+	return &parser.GenericTypeRef{Token: name.Token, Name: name, TypeArguments: typeArgs, Qualifier: member.Object}
+}
+
+// mergeableInterface is the generic interface declared before a generic
+// class of the same name in the same scope, with the same type parameter
+// names, which the class merges into; nil if there is none.
+func (c *Checker) mergeableInterface(node *parser.ClassDeclaration) *types.GenericType {
+	existing, ok := c.env.ResolveTypeLocal(node.Name.Value)
+	if !ok {
+		return nil
+	}
+	// A declaration may leave out trailing type parameters that have defaults
+	// (React's class Component<P, S> merges with interface Component<P, S, SS = any>).
+	g, ok := existing.(*types.GenericType)
+	if !ok || g.InstanceType != nil || len(g.TypeParameters) < len(node.TypeParameters) {
+		return nil
+	}
+	for _, extra := range g.TypeParameters[len(node.TypeParameters):] {
+		if extra.Default == nil {
+			return nil
+		}
+	}
+	body, ok := g.Body.(*types.ObjectType)
+	if !ok || body.ClassMeta != nil {
+		return nil
+	}
+	for i, param := range node.TypeParameters {
+		if g.TypeParameters[i].Name != param.Name.Value {
+			return nil
+		}
+	}
+	return g
 }
 
 // createInstanceType builds an object type representing instances of the class
@@ -574,10 +1070,15 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 
 	// Handle inheritance relationships
 	if superClass != nil {
+		if instanceType.ClassMeta != nil {
+			instanceType.ClassMeta.HasExtendsClause = true
+			_, instanceType.ClassMeta.ExtendsNull = superClass.(*parser.NullLiteral)
+		}
 		c.handleClassInheritance(instanceType, superClass)
 	}
 
 	// Handle interface implementations (registration only, validation deferred)
+	classNameNode := c.classNameNode
 	var interfaceNames []string
 	for _, iface := range implements {
 		interfaceNames = append(interfaceNames, iface.Value)
@@ -588,16 +1089,57 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 	getters := make(map[string]*parser.MethodDefinition)
 	setters := make(map[string]*parser.MethodDefinition)
 
+	// A member key's `this` is the member's own class (see
+	// deferredComputedKeyCheck); the entries added here are tagged with it
+	// once the class is built.
+	firstKeyCheck := len(c.deferredComputedKeyChecks)
+	defer func() {
+		for i := firstKeyCheck; i < len(c.deferredComputedKeyChecks); i++ {
+			if c.deferredComputedKeyChecks[i].className == "" {
+				c.deferredComputedKeyChecks[i].className = className
+				c.deferredComputedKeyChecks[i].instanceThis = instanceType
+			}
+		}
+	}()
+
+	// Static members' computed keys are checked like instance ones.
+	deferStaticKey := func(key parser.Expression) {
+		if computedKey, isComputed := key.(*parser.ComputedPropertyName); isComputed {
+			c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className), static: true})
+		}
+	}
+	for _, method := range body.Methods {
+		if method.IsStatic {
+			deferStaticKey(method.Key)
+			// TS2378, as for instance getters below.
+			if method.Kind == "getter" && method.Value != nil && method.Value.Body != nil && !bodyContainsReturn(method.Value.Body) && c.endReachable(method.Value.Body) {
+				c.addErrorWithCode(method.Key, errors.TS2378, "A 'get' accessor must return a value.")
+			}
+		}
+	}
+	for _, sig := range body.MethodSigs {
+		if sig.IsStatic {
+			deferStaticKey(sig.Key)
+		}
+	}
+	for _, prop := range body.Properties {
+		if prop.IsStatic {
+			if computedKey, isComputed := prop.Key.(*parser.ComputedPropertyName); isComputed {
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className), propertyKey: computedKey, static: true, typeOnlyOK: prop.IsDeclare || prop.IsAbstract || c.currentClassAmbient})
+			}
+		}
+	}
+
 	// First pass: collect getters and setters (also visit computed keys)
 	for _, method := range body.Methods {
 		if method.Kind == "getter" && !method.IsStatic {
 			if computedKey, isComputed := method.Key.(*parser.ComputedPropertyName); isComputed {
-				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: computedKey.Expr, env: c.env})
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className)})
 			}
 			getters[c.extractPropertyName(method.Key)] = method
 		} else if method.Kind == "setter" && !method.IsStatic {
 			if computedKey, isComputed := method.Key.(*parser.ComputedPropertyName); isComputed {
-				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: computedKey.Expr, env: c.env})
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className)})
 			}
 			setters[c.extractPropertyName(method.Key)] = method
 		}
@@ -626,69 +1168,75 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 			c.validateOverrideMethod(getter, superClass, className)
 
 			// TS2378: A 'get' accessor must return a value.
-			if getter.Value != nil && getter.Value.Body != nil && !bodyContainsReturn(getter.Value.Body) {
-				c.addError(getter.Key, "A 'get' accessor must return a value.")
+			if getter.Value != nil && getter.Value.Body != nil && !bodyContainsReturn(getter.Value.Body) && c.endReachable(getter.Value.Body) {
+				c.addErrorWithCode(getter.Key, errors.TS2378, "A 'get' accessor must return a value.")
 			}
 
 			methodType := c.inferMethodType(getter)
-			if objType, ok := methodType.(*types.ObjectType); ok && len(objType.CallSignatures) > 0 {
-				propType = objType.CallSignatures[0].ReturnType
+			if objType, ok := methodType.(*types.ObjectType); ok && len(objType.CallSigs()) > 0 {
+				propType = objType.CallSigs()[0].ReturnType
 			}
 			accessLevel = c.getAccessLevel(getter.IsPublic, getter.IsPrivate, getter.IsProtected)
-			debugPrintf("// [Checker Class] Found getter for property '%s': %s (%s)\n",
-				propName, propType.String(), accessLevel.String())
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Found getter for property '%s': %s (%s)\n",
+					propName, propType.String(), accessLevel.String())
+			}
 		}
 
+		accessorSetterLevel := accessLevel
 		if setter != nil {
 			c.setClassContext(className, types.AccessContextInstanceMethod)
 
 			c.validateOverrideMethod(setter, superClass, className)
 
 			methodType := c.inferMethodType(setter)
-			if objType, ok := methodType.(*types.ObjectType); ok && len(objType.CallSignatures) > 0 {
-				sig := objType.CallSignatures[0]
+			if objType, ok := methodType.(*types.ObjectType); ok && len(objType.CallSigs()) > 0 {
+				sig := objType.CallSigs()[0]
 				if len(sig.ParameterTypes) > 0 {
 					setterType := sig.ParameterTypes[0]
 					if propType == nil {
 						propType = setterType
 					}
-					// Use the more restrictive access level
 					setterAccessLevel := c.getAccessLevel(setter.IsPublic, setter.IsPrivate, setter.IsProtected)
-					if accessLevel == types.AccessPublic {
+					if getter == nil {
 						accessLevel = setterAccessLevel
 					}
-					debugPrintf("// [Checker Class] Found setter for property '%s': %s (%s)\n",
-						propName, setterType.String(), setterAccessLevel.String())
+					accessorSetterLevel = setterAccessLevel
+					if checkerDebug {
+						debugPrintf("// [Checker Class] Found setter for property '%s': %s (%s)\n",
+							propName, setterType.String(), setterAccessLevel.String())
+					}
 				}
 			}
 		}
 
 		if propType != nil {
 			// Add the property to the type
-			instanceType.Properties[propName] = propType
+			instanceType.SetProperty(propName, propType)
 
 			// Add specific getter/setter metadata
 			if instanceType.ClassMeta != nil {
 				if getter != nil && setter != nil {
-					// Both getter and setter - for now, mark as getter (could be enhanced later)
+					// Reads go through the getter's accessibility, writes
+					// through the setter's.
 					instanceType.ClassMeta.AddGetterMember(propName, accessLevel, false)
+					instanceType.ClassMeta.AddSetterMember(propName, accessorSetterLevel, false)
 				} else if getter != nil {
-					// Only getter
+					// Only getter: a read-only property.
 					instanceType.ClassMeta.AddGetterMember(propName, accessLevel, false)
+					setReadonlyProperty(instanceType, propName, true)
 				} else if setter != nil {
 					// Only setter
 					instanceType.ClassMeta.AddSetterMember(propName, accessLevel, false)
 				}
 			}
 
-			debugPrintf("// [Checker Class] Added getter/setter property '%s' to instance type: %s (%s)\n",
-				propName, propType.String(), accessLevel.String())
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Added getter/setter property '%s' to instance type: %s (%s)\n",
+					propName, propType.String(), accessLevel.String())
+			}
 		}
 	}
-
-	// Track computed properties for index signatures
-	var hasComputedProperties bool
-	var computedValueTypes []types.Type
 
 	// Add regular methods to instance type (excluding constructor, static methods, getters, and setters)
 	for _, method := range body.Methods {
@@ -698,33 +1246,33 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 
 			c.validateOverrideMethod(method, superClass, className)
 
-			methodType := c.inferMethodType(method)
+			methodType := c.methodTypeWithOverloads(body, method, c.inferMethodType(method))
 
 			// Determine access level
 			accessLevel := c.getAccessLevel(method.IsPublic, method.IsPrivate, method.IsProtected)
 
 			// Check if this is a computed property
 			if computedKey, isComputed := method.Key.(*parser.ComputedPropertyName); isComputed {
-				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: computedKey.Expr, env: c.env})
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className)})
 				// Try to extract constant property name
 				if constantName, isConstant := c.tryExtractConstantComputedPropertyName(computedKey.Expr); isConstant {
 					// This is a constant computed property like [Symbol.iterator] - add as specific method
-					instanceType.WithClassMember(constantName, methodType, accessLevel, false, false)
-					debugPrintf("// [Checker Class] Added constant computed method '%s' to instance type: %s (%s)\n",
-						constantName, methodType.String(), accessLevel.String())
-				} else {
-					// This is a dynamic computed property - add to index signature
-					hasComputedProperties = true
-					computedValueTypes = append(computedValueTypes, methodType)
-					debugPrintf("// [Checker Class] Found dynamic computed method, adding to index signature: %s\n", methodType.String())
+					instanceType.WithClassMethod(constantName, methodType, accessLevel, false, false)
+					if checkerDebug {
+						debugPrintf("// [Checker Class] Added constant computed method '%s' to instance type: %s (%s)\n",
+							constantName, methodType.String(), accessLevel.String())
+					}
 				}
+				// A dynamic computed name adds no member and no index signature.
 			} else {
 				// Add method with access control metadata
 				methodName := c.extractPropertyName(method.Key)
-				instanceType.WithClassMember(methodName, methodType, accessLevel, false, false)
+				instanceType.WithClassMethod(methodName, methodType, accessLevel, false, false)
 
-				debugPrintf("// [Checker Class] Added method '%s' to instance type: %s (%s)\n",
-					methodName, methodType.String(), accessLevel.String())
+				if checkerDebug {
+					debugPrintf("// [Checker Class] Added method '%s' to instance type: %s (%s)\n",
+						methodName, methodType.String(), accessLevel.String())
+				}
 			}
 		}
 	}
@@ -733,7 +1281,7 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 	for _, methodSig := range body.MethodSigs {
 		if !methodSig.IsStatic {
 			if computedKey, isComputed := methodSig.Key.(*parser.ComputedPropertyName); isComputed {
-				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: computedKey.Expr, env: c.env})
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className), typeOnlyOK: methodSig.IsAbstract || c.currentClassAmbient})
 			}
 			methodName := c.extractPropertyName(methodSig.Key)
 			c.setClassContext(className, types.AccessContextInstanceMethod)
@@ -752,8 +1300,10 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 				}
 				accessLevel := c.getAccessLevel(methodSig.IsPublic, methodSig.IsPrivate, methodSig.IsProtected)
 
-				instanceType.WithClassMember(methodName, methodType, accessLevel, false, false)
-				debugPrintf("// [Checker Class] Added method signature '%s' to instance type: %s\n", methodName, methodType.String())
+				instanceType.WithClassMethod(methodName, methodType, accessLevel, false, false)
+				if checkerDebug {
+					debugPrintf("// [Checker Class] Added method signature '%s' to instance type: %s\n", methodName, methodType.String())
+				}
 
 				// Track abstract method for subclass implementation checking
 				if methodSig.IsAbstract && c.abstractMethods[className] == nil {
@@ -767,6 +1317,8 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 			debugPrintf("// [Checker Class] Processed method signature '%s'\n", methodName)
 		}
 	}
+
+	c.addAmbientMethodSignatures(body, false, instanceType)
 
 	// ADDED: Synthesize parameter properties from constructor before processing regular properties
 	c.synthesizeParameterProperties(body)
@@ -782,57 +1334,40 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 
 			// Check if this is a computed property
 			if computedKey, isComputed := prop.Key.(*parser.ComputedPropertyName); isComputed {
-				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: computedKey.Expr, env: c.env})
+				c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{ownTypeParams: c.computedKeyOwnTypeParams, expr: computedKey.Expr, env: c.env, classCtx: c.computedKeyClassContext(className), propertyKey: computedKey, typeOnlyOK: prop.IsDeclare || prop.IsAbstract || c.currentClassAmbient})
 				// Try to extract constant property name
 				if constantName, isConstant := c.tryExtractConstantComputedPropertyName(computedKey.Expr); isConstant {
 					// This is a constant computed property like [Symbol.iterator] - add as specific property
 					instanceType.WithClassMember(constantName, propType, accessLevel, false, false)
-					debugPrintf("// [Checker Class] Added constant computed property '%s' to instance type: %s (%s)\n",
-						constantName, propType.String(), accessLevel.String())
-				} else {
-					// This is a dynamic computed property - add to index signature
-					hasComputedProperties = true
-					computedValueTypes = append(computedValueTypes, propType)
-					debugPrintf("// [Checker Class] Found dynamic computed property, adding to index signature: %s\n", propType.String())
+					if checkerDebug {
+						debugPrintf("// [Checker Class] Added constant computed property '%s' to instance type: %s (%s)\n",
+							constantName, propType.String(), accessLevel.String())
+					}
 				}
+				// A dynamic computed name adds no member and no index signature.
 			} else {
 				// Add property with access control metadata
 				propName := c.extractPropertyName(prop.Key)
 				instanceType.WithClassMember(propName, propType, accessLevel, false, prop.Readonly)
+				if info := instanceType.GetMemberAccessInfo(propName); info != nil && !prop.IsAccessor && !c.parameterProperties[prop] {
+					info.IsField = true
+				}
 
 				// Handle optional properties for class instance type
 				if prop.Optional {
-					instanceType.OptionalProperties[propName] = true
+					instanceType.OptionalProps()[propName] = true
 				}
 
-				debugPrintf("// [Checker Class] Added property '%s' to instance type: %s (%s, readonly: %v, optional: %v)\n",
-					propName, propType.String(), accessLevel.String(), prop.Readonly, prop.Optional)
+				if checkerDebug {
+					debugPrintf("// [Checker Class] Added property '%s' to instance type: %s (%s, readonly: %v, optional: %v)\n",
+						propName, propType.String(), accessLevel.String(), prop.Readonly, prop.Optional)
+				}
 			}
 		}
 	}
 
-	// If class has computed properties, create index signatures
-	if hasComputedProperties {
-		// Create a union type of all computed property value types
-		var indexValueType types.Type
-		if len(computedValueTypes) == 1 {
-			indexValueType = computedValueTypes[0]
-		} else if len(computedValueTypes) > 1 {
-			indexValueType = &types.UnionType{Types: computedValueTypes}
-		} else {
-			indexValueType = types.Any
-		}
-
-		// Add index signature: [key: string]: ComputedValueType
-		instanceType.IndexSignatures = []*types.IndexSignature{
-			{
-				KeyType:   types.String,
-				ValueType: indexValueType,
-			},
-		}
-
-		debugPrintf("// [Checker Class] Added index signature for computed properties: [key: string]: %s\n", indexValueType.String())
-	}
+	c.orderInstanceMembersBySource(instanceType, body)
+	c.addClassIndexSignatures(body, instanceType, false)
 
 	// FINAL PASS: Check method bodies now that all properties and methods are in the instance type
 	// Note: This may report errors for forward references to variables declared after the class.
@@ -842,10 +1377,12 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 		// This ensures hoisted functions (including type predicate functions) are available
 		// Save the current environment so type parameters and class context are preserved
 		c.deferredMethodBodies = append(c.deferredMethodBodies, deferredMethodBodyCheck{
+			classContext: c.currentClassContext,
 			className:    className,
 			body:         body,
 			instanceType: instanceType,
 			env:          c.env,
+			strict:       c.blockDepth == 0 && c.functionNestingDepth == 0,
 		})
 		debugPrintf("// [Checker Class] Deferred method body checking for class '%s'\n", className)
 	} else {
@@ -854,8 +1391,16 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 
 	// VALIDATE INTERFACES: Now that all properties and methods are added, validate interface implementations
 	for _, interfaceName := range interfaceNames {
-		c.validateInterfaceImplementationDeferred(instanceType, interfaceName)
+		c.validateInterfaceImplementationDeferred(instanceType, interfaceName, classNameNode)
 	}
+
+	// Members must be assignable to the same members of the base class (TS2416).
+	c.recordClassMemberKinds(body, instanceType)
+	c.deferRelationCheck(func() {
+		c.checkClassMembersAgainstBase(className, body, instanceType)
+		c.checkClassIndexAgainstBase(classNameNode, body, instanceType)
+		c.checkPropertyAccessorOverrides(className, body, instanceType)
+	})
 
 	return instanceType
 }
@@ -863,6 +1408,8 @@ func (c *Checker) createInstanceTypeInPlace(className string, body *parser.Class
 // checkMethodBodiesInInstance performs a final pass to check all method bodies
 // after the complete instance type (with all properties) has been built
 func (c *Checker) checkMethodBodiesInInstance(className string, body *parser.ClassBody, instanceType *types.ObjectType) {
+	c.resolveTypeofInMembers(instanceType)
+
 	// Set up context for method body checking
 	prevInstanceType := c.currentClassInstanceType
 	c.currentClassInstanceType = instanceType
@@ -882,25 +1429,188 @@ func (c *Checker) checkMethodBodiesInInstance(className string, body *parser.Cla
 	// Check all method bodies (including constructors, but excluding static and generic methods)
 	for _, method := range body.Methods {
 		if !method.IsStatic && method.Value != nil {
-			// Skip generic methods - they should be checked when instantiated
-			if len(method.Value.TypeParameters) > 0 {
+			// Generic methods were already checked when their signature was
+			// built, unless that check was deferred to here.
+			if len(method.Value.TypeParameters) > 0 && !c.speculatedGenericMethods[method.Value] {
 				continue
 			}
+			delete(c.speculatedGenericMethods, method.Value)
 
 			methodName := c.extractPropertyName(method.Key)
 			debugPrintf("// [Checker Class] Checking method body for '%s'\n", methodName)
 
 			// Set appropriate context based on method kind
+			savedCtorDepth := c.ctorFunctionDepth
 			if method.Kind == "constructor" {
 				c.setClassContext(className, types.AccessContextConstructor)
+				// The constructor's own body is one function deeper.
+				c.ctorFunctionDepth = c.functionNestingDepth + 1
 			} else {
 				c.setClassContext(className, types.AccessContextInstanceMethod)
 			}
 
 			// Check the method body - but preserve the context established here
 			c.checkMethodBodyWithContext(method.Value)
+			c.ctorFunctionDepth = savedCtorDepth
+			c.refineMethodReturnType(instanceType, body, method)
 		}
 	}
+
+	// Instance property initializers were checked with `this` as any while
+	// the instance type was being assembled. Those that read `this` are
+	// checked again against the instance; diagnostics already reported are
+	// not repeated. A class inside another class's instance initializer
+	// may extend a class whose instance type is still incomplete, so it is
+	// left alone.
+	if c.deferredContextDepth > 0 || c.classBodiesInInstanceInit[body] {
+		return
+	}
+	c.setClassContext(className, types.AccessContextInstanceMethod)
+	for _, prop := range body.Properties {
+		if prop == nil || prop.IsStatic || prop.Value == nil || !initializerReadsThis(prop.Value) {
+			continue
+		}
+		c.deferredContextDepth++
+		if prop.TypeAnnotation != nil {
+			if name, ok := getMethodKeyString(prop.Key); ok {
+				if declared := instanceType.Props()[name]; declared != nil {
+					c.visitWithContext(prop.Value, &ContextualType{ExpectedType: declared, IsContextual: true})
+				}
+			}
+		} else {
+			c.visit(prop.Value)
+		}
+		c.deferredContextDepth--
+	}
+}
+
+// initializerReadsThis reports whether an expression reads `this` outside
+// any nested function or class (an arrow function shares it).
+func initializerReadsThis(e parser.Expression) bool {
+	found := false
+	var walk func(n parser.Node)
+	walk = func(n parser.Node) {
+		if found || isNilNode(n) {
+			return
+		}
+		switch n.(type) {
+		case *parser.ThisExpression:
+			found = true
+			return
+		case *parser.FunctionLiteral, *parser.ShorthandMethod, *parser.MethodDefinition,
+			*parser.ClassExpression, *parser.ClassDeclaration:
+			return
+		}
+		forEachChildInScope(n, walk)
+	}
+	walk(e)
+	return found
+}
+
+// refineMethodReturnType gives a method without a return type annotation the
+// return type its body was found to have. The method's signature is built
+// before bodies are checked, with an any return; this is tsc's inferred
+// return type for callers checked afterwards.
+func (c *Checker) refineMethodReturnType(owner *types.ObjectType, body *parser.ClassBody, method *parser.MethodDefinition) {
+	if owner != nil && method != nil && method.Value != nil && method.Kind == "getter" && method.Value.ReturnTypeAnnotation == nil {
+		// An accessor property typed any before its getter body was checked
+		// takes the getter's inferred return type.
+		name, known := getMethodKeyString(method.Key)
+		if ck, isComputed := method.Key.(*parser.ComputedPropertyName); !known && isComputed {
+			name, known = c.tryExtractConstantComputedPropertyName(ck.Expr)
+		}
+		if !known {
+			return
+		}
+		// An annotated setter's parameter type is the write type; the
+		// property keeps it.
+		if owner.Props()[name] != types.Any || hasAnnotatedSetter(body, name, method.IsStatic) {
+			return
+		}
+		if fnType, ok := method.Value.GetComputedType().(*types.ObjectType); ok && len(fnType.CallSigs()) == 1 {
+			if inferred := fnType.CallSigs()[0].ReturnType; inferred != nil && inferred != types.Any {
+				owner.Props()[name] = inferred
+			}
+		}
+		return
+	}
+	if owner == nil || method == nil || method.Value == nil || method.Kind != "method" ||
+		method.Value.ReturnTypeAnnotation != nil || len(method.Value.TypeParameters) > 0 {
+		return
+	}
+	name, known := getMethodKeyString(method.Key)
+	if ck, isComputed := method.Key.(*parser.ComputedPropertyName); !known && isComputed {
+		name, known = c.tryExtractConstantComputedPropertyName(ck.Expr)
+	}
+	if !known {
+		return
+	}
+	for _, m := range body.Methods {
+		if m != method && m.IsStatic == method.IsStatic && m.Kind == "method" {
+			if other, ok := getMethodKeyString(m.Key); ok && other == name {
+				return // overloads or duplicates: leave the declared signatures alone
+			}
+		}
+	}
+	fnType, ok := method.Value.GetComputedType().(*types.ObjectType)
+	if !ok || len(fnType.CallSigs()) != 1 {
+		return
+	}
+	inferred := fnType.CallSigs()[0].ReturnType
+	if inferred == nil || inferred == types.Any {
+		return
+	}
+	// `return this` has the polymorphic this type in tsc: a method whose
+	// every return is a bare `this` gets it, as `m(): this` would. Other
+	// returns of an instance type of this class or a base would be wrong in
+	// subclasses, so such methods keep the any return.
+	propType, ok := owner.Props()[name].(*types.ObjectType)
+	if !ok || len(propType.CallSigs()) != 1 || propType == fnType {
+		return
+	}
+	if method.Value.Body != nil && !method.Value.IsGenerator && !method.Value.IsAsync && returnsOnlyThis(method.Value.Body) {
+		if sig := propType.CallSigs()[0]; sig.ReturnType == types.Any {
+			sig.ReturnType = &types.TypeParameterType{Parameter: types.PolymorphicThis}
+		}
+		return
+	}
+	members := []types.Type{inferred}
+	if u, ok := inferred.(*types.UnionType); ok {
+		members = u.Types
+	}
+	for _, m := range members {
+		if mo, ok := m.(*types.ObjectType); ok && mo.IsClassInstance() && (mo == owner || c.rel.IsAssignable(owner, mo)) {
+			return
+		}
+	}
+	if sig := propType.CallSigs()[0]; sig.ReturnType == types.Any {
+		sig.ReturnType = inferred
+	}
+}
+
+// returnsOnlyThis reports whether a function body returns, and only ever
+// returns, a bare `this` (nested functions and classes are not entered).
+func returnsOnlyThis(body *parser.BlockStatement) bool {
+	sawReturn, onlyThis := false, true
+	var walk func(n parser.Node)
+	walk = func(n parser.Node) {
+		if !onlyThis {
+			return
+		}
+		switch x := n.(type) {
+		case *parser.FunctionLiteral, *parser.ArrowFunctionLiteral, *parser.ClassExpression, *parser.ClassDeclaration:
+			return
+		case *parser.ReturnStatement:
+			if _, isThis := x.ReturnValue.(*parser.ThisExpression); !isThis {
+				onlyThis = false
+			}
+			sawReturn = true
+			return
+		}
+		forEachChildInScope(n, walk)
+	}
+	walk(body)
+	return sawReturn && onlyThis
 }
 
 // checkMethodBodyWithContext checks a method body while preserving class context
@@ -914,7 +1624,12 @@ func (c *Checker) checkMethodBodyWithContext(fn *parser.FunctionLiteral) {
 
 	// Enable lenient mode for forward references in method bodies
 	// This allows methods to reference variables declared after the class
-	c.allowForwardReferences = true
+	// (except for top-level classes checked after Pass 2, where every top-level
+	// binding is already hoisted and a missing name is a genuine TS2304).
+	strictTop := c.strictDeferredMethodBodies
+	c.strictDeferredMethodBodies = false
+	defer func() { c.strictDeferredMethodBodies = strictTop }()
+	c.allowForwardReferences = !strictTop
 
 	// Create a new environment scope for the method body
 	c.env = NewEnclosedEnvironment(c.env)
@@ -928,7 +1643,7 @@ func (c *Checker) checkMethodBodyWithContext(fn *parser.FunctionLiteral) {
 	if savedInstanceType != nil && savedInstanceType.ClassMeta != nil && savedInstanceType.ClassMeta.SuperClassName != "" {
 		// For constructor context, super should be the parent constructor
 		// For method context, super should be the parent instance
-		if savedClassContext != nil && savedClassContext.ContextType == types.AccessContextConstructor {
+		if savedClassContext != nil && (savedClassContext.ContextType == types.AccessContextConstructor || savedClassContext.ContextType == types.AccessContextStaticMethod) {
 			// Get the parent constructor
 			if superConstructor, _, exists := c.env.Resolve(savedInstanceType.ClassMeta.SuperClassName); exists {
 				c.env.Define("super", superConstructor, true)
@@ -951,6 +1666,9 @@ func (c *Checker) checkMethodBodyWithContext(fn *parser.FunctionLiteral) {
 	}()
 
 	// Check the function literal
+	c.markVoidOnly(fn)
+	c.pushMemberFrame(savedClassContext, savedThisType, savedInstanceType)
+	defer c.popMemberFrame()
 	c.checkFunctionLiteral(fn)
 }
 
@@ -982,6 +1700,35 @@ func (c *Checker) inferMethodTypeFromSignature(methodSig *parser.MethodSignature
 	return types.NewFunctionType(signature)
 }
 
+// methodTypeWithOverloads returns the type callers see for a method. When the
+// method has overload signatures, those are its call signatures and the
+// implementation signature is not callable from outside; otherwise implType.
+func (c *Checker) methodTypeWithOverloads(body *parser.ClassBody, method *parser.MethodDefinition, implType types.Type) types.Type {
+	name, known := getMethodKeyString(method.Key)
+	if !known {
+		return implType
+	}
+	var sigs []*types.Signature
+	for _, sig := range body.MethodSigs {
+		if sig.IsAbstract || sig.Optional || sig.IsStatic != method.IsStatic || sig.Key == nil {
+			continue
+		}
+		if sigName, ok := getMethodKeyString(sig.Key); !ok || sigName != name {
+			continue
+		}
+		if obj, ok := c.inferMethodTypeFromSignature(sig).(*types.ObjectType); ok {
+			sigs = append(sigs, obj.CallSigs()...)
+		}
+	}
+	if len(sigs) == 0 {
+		return implType
+	}
+	result := types.NewObjectType()
+	result.Materialize()
+	result.CallSignatures = sigs
+	return result
+}
+
 // validateOverrideMethodSignature validates the usage of the override keyword for method signatures
 func (c *Checker) validateOverrideMethodSignature(methodSig *parser.MethodSignature, superClass parser.Expression, className string) {
 	methodName := c.extractPropertyName(methodSig.Key)
@@ -994,18 +1741,24 @@ func (c *Checker) validateOverrideProperty(prop *parser.PropertyDefinition, clas
 		return
 	}
 	propName := c.extractPropertyName(prop.Key)
+	c.overrideParamProperty = c.parameterProperties[prop]
 	c.validateClassMemberOverride(prop.Key, propName, prop.IsStatic, prop.IsOverride, false, className, instanceType)
+	c.overrideParamProperty = false
 	debugPrintf("// [Checker Class] Override validation for property '%s' in class '%s'\n", propName, className)
 }
 
 func (c *Checker) validateClassMemberOverride(node parser.Node, memberName string, isStatic, hasOverride, currentIsAbstract bool, className string, instanceType *types.ObjectType) {
+	if hasOverride && c.isNonBindableDynamicName(node) {
+		c.addErrorWithCode(node, errors.TS4127, "This member cannot have an 'override' modifier because its name is dynamic.")
+		return
+	}
 	if memberName == "" || instanceType == nil || instanceType.ClassMeta == nil {
 		return
 	}
 
 	if instanceType.ClassMeta.SuperClassName == "" {
 		if hasOverride {
-			c.addError(node, fmt.Sprintf("This member cannot have an 'override' modifier because class '%s' does not extend another class.", className))
+			c.addErrorWithCode(node, errors.TS4112, fmt.Sprintf("This member cannot have an 'override' modifier because its containing class '%s' does not extend another class.", className))
 		}
 		return
 	}
@@ -1013,16 +1766,30 @@ func (c *Checker) validateClassMemberOverride(node parser.Node, memberName strin
 	baseName, inherited := c.hasInheritedClassMember(instanceType, memberName, isStatic)
 	if hasOverride {
 		if !inherited {
-			c.addError(node, fmt.Sprintf("This member cannot have an 'override' modifier because it is not declared in the base class '%s'.", baseName))
+			if suggestion := getSpellingSuggestion(memberName, c.inheritedClassMemberNames(instanceType, isStatic)); suggestion != "" {
+				c.addErrorWithCode(node, errors.TS4117, fmt.Sprintf("This member cannot have an 'override' modifier because it is not declared in the base class '%s'. Did you mean '%s'?", baseName, suggestion))
+			} else {
+				c.addErrorWithCode(node, errors.TS4113, fmt.Sprintf("This member cannot have an 'override' modifier because it is not declared in the base class '%s'.", baseName))
+			}
 		}
 		return
 	}
 
-	if c.noImplicitOverride && inherited {
-		if !currentIsAbstract && c.inheritedAbstractClassMember(instanceType, memberName, isStatic) {
+	// tsc's checkMemberForOverrideModifier: not in an ambient class; a
+	// member implementing an abstract one needs no modifier unless it is
+	// abstract itself (TS4116).
+	if c.noImplicitOverride && inherited && !c.currentClassAmbient {
+		if c.inheritedAbstractClassMember(instanceType, memberName, isStatic) {
+			if currentIsAbstract {
+				c.addErrorWithCode(node, "TS4116", fmt.Sprintf("This member must have an 'override' modifier because it overrides an abstract method that is declared in the base class '%s'.", baseName))
+			}
 			return
 		}
-		c.addError(node, fmt.Sprintf("This member must have an 'override' modifier because it overrides a member in the base class '%s'.", baseName))
+		if c.overrideParamProperty {
+			c.addErrorWithCode(node, "TS4115", fmt.Sprintf("This parameter property must have an 'override' modifier because it overrides a member in base class '%s'.", baseName))
+			return
+		}
+		c.addErrorWithCode(node, errors.TS4114, fmt.Sprintf("This member must have an 'override' modifier because it overrides a member in the base class '%s'.", baseName))
 	}
 }
 
@@ -1044,7 +1811,7 @@ func (c *Checker) inheritedAbstractClassMember(instanceType *types.ObjectType, m
 				return true
 			}
 		}
-		for _, baseType := range obj.BaseTypes {
+		for _, baseType := range obj.Bases() {
 			if baseObj, ok := baseType.(*types.ObjectType); ok && visit(baseObj) {
 				return true
 			}
@@ -1052,7 +1819,7 @@ func (c *Checker) inheritedAbstractClassMember(instanceType *types.ObjectType, m
 		return false
 	}
 
-	for _, baseType := range instanceType.BaseTypes {
+	for _, baseType := range instanceType.Bases() {
 		if baseObj, ok := baseType.(*types.ObjectType); ok && visit(baseObj) {
 			return true
 		}
@@ -1074,7 +1841,7 @@ func (c *Checker) hasInheritedClassMember(instanceType *types.ObjectType, member
 		return baseName, false
 	}
 
-	for _, baseType := range instanceType.BaseTypes {
+	for _, baseType := range instanceType.Bases() {
 		if baseObj, ok := baseType.(*types.ObjectType); ok {
 			if c.objectTypeHasClassMember(baseObj, memberName, false, visited) {
 				return baseName, true
@@ -1090,7 +1857,7 @@ func (c *Checker) objectTypeHasClassMember(obj *types.ObjectType, memberName str
 	}
 	visited[obj] = true
 
-	if _, ok := obj.Properties[memberName]; ok {
+	if _, ok := obj.Props()[memberName]; ok {
 		return true
 	}
 	if obj.ClassMeta != nil {
@@ -1107,10 +1874,16 @@ func (c *Checker) objectTypeHasClassMember(obj *types.ObjectType, memberName str
 				}
 			}
 		}
+		// A constructor's bases are its base class constructors.
+		for _, baseType := range obj.Bases() {
+			if baseCtor, ok := baseType.(*types.ObjectType); ok && c.objectTypeHasClassMember(baseCtor, memberName, true, visited) {
+				return true
+			}
+		}
 		return false
 	}
 
-	for _, baseType := range obj.BaseTypes {
+	for _, baseType := range obj.Bases() {
 		if baseObj, ok := baseType.(*types.ObjectType); ok {
 			if c.objectTypeHasClassMember(baseObj, memberName, false, visited) {
 				return true
@@ -1128,7 +1901,7 @@ func (c *Checker) createConstructorSignatures(body *parser.ClassBody, instanceTy
 		signatures := make([]*types.Signature, 0, len(body.ConstructorSigs))
 		for _, sig := range body.ConstructorSigs {
 			signatures = append(signatures, &types.Signature{
-				ParameterNames:    parameterNameStrings(sig.Parameters),
+				ParameterNames:    parameterNameStrings(sig.Parameters, sig.RestParameter),
 				ParameterTypes:    c.extractParameterTypesFromSignature(sig),
 				ReturnType:        instanceType,
 				OptionalParams:    c.extractOptionalParamsFromSignature(sig),
@@ -1159,6 +1932,7 @@ func (c *Checker) createConstructorSignatures(body *parser.ClassBody, instanceTy
 			constructor.Value.RestParameter != nil, isVariadic, restParamType)
 
 		return []*types.Signature{{
+			ParameterNames:    parameterNameStrings(constructor.Value.Parameters, constructor.Value.RestParameter),
 			ParameterTypes:    paramTypes,
 			ReturnType:        instanceType,
 			OptionalParams:    optionalParams,
@@ -1171,8 +1945,28 @@ func (c *Checker) createConstructorSignatures(body *parser.ClassBody, instanceTy
 	// Base class: constructor() {}
 	// Derived class: constructor(...args) { super(...args); }
 	if isDerived {
-		// Derived class default constructor accepts any arguments
+		// The implicit constructor passes its arguments to the base's, so it
+		// takes the base's construct signatures.
+		if instanceType.ClassMeta != nil {
+			if base, ok := c.resolveStructural(instanceType.ClassMeta.SuperConstructorType).(*types.ObjectType); ok && len(base.ConstructSigs()) > 0 {
+				var sigs []*types.Signature
+				for _, sig := range base.ConstructSigs() {
+					if len(sig.TypeParameters) > 0 {
+						sigs = nil
+						break
+					}
+					inherited := *sig
+					inherited.ReturnType = instanceType
+					sigs = append(sigs, &inherited)
+				}
+				if len(sigs) > 0 {
+					return sigs
+				}
+			}
+		}
+		// Otherwise the default constructor accepts any arguments
 		return []*types.Signature{{
+			ParameterNames:    []string{"args"},
 			ParameterTypes:    []types.Type{},
 			ReturnType:        instanceType,
 			OptionalParams:    []bool{},
@@ -1210,8 +2004,20 @@ func (c *Checker) inferMethodType(method *parser.MethodDefinition) types.Type {
 
 	// For generic methods, we need to check them properly to make type parameters available
 	if len(method.Value.TypeParameters) > 0 {
+		c.markVoidOnly(method.Value)
 		// Check the method's function literal which will handle type parameters
-		c.checkFunctionLiteral(method.Value)
+		if c.deferMethodBodies {
+			// Outer declarations are not hoisted yet, so this pass only
+			// supplies the signature; the body is checked for real with the
+			// other method bodies (checkMethodBodiesInInstance).
+			c.speculate(func() { c.checkFunctionLiteral(method.Value) })
+			if c.speculatedGenericMethods == nil {
+				c.speculatedGenericMethods = make(map[*parser.FunctionLiteral]bool)
+			}
+			c.speculatedGenericMethods[method.Value] = true
+		} else {
+			c.checkFunctionLiteral(method.Value)
+		}
 
 		// Get the computed type from the function literal
 		if computedType := method.Value.GetComputedType(); computedType != nil {
@@ -1236,7 +2042,7 @@ func (c *Checker) inferMethodType(method *parser.MethodDefinition) types.Type {
 	restParameterType := c.extractRestParameterType(method.Value)
 
 	signature := &types.Signature{
-		ParameterNames:    parameterNameStrings(method.Value.Parameters),
+		ParameterNames:    parameterNameStrings(method.Value.Parameters, method.Value.RestParameter),
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
 		OptionalParams:    optionalParams,
@@ -1263,7 +2069,7 @@ func (c *Checker) inferSimpleMethodReturnType(fn *parser.FunctionLiteral) types.
 	if returnType == nil {
 		return types.Any
 	}
-	return types.GetWidenedType(returnType)
+	return c.rel.DeeplyWidenType(returnType)
 }
 
 // inferPropertyType determines the type of a class property
@@ -1278,11 +2084,40 @@ func (c *Checker) inferPropertyType(prop *parser.PropertyDefinition) types.Type 
 		} else {
 			propType = types.Any
 		}
+		// The initializer of an annotated property is checked against the
+		// annotation (reported on the property name, like a variable declaration).
+		if prop.Value != nil && annotationType != nil {
+			c.visitWithContext(prop.Value, &ContextualType{ExpectedType: annotationType, IsContextual: true})
+			if initType := prop.Value.GetComputedType(); initType != nil && !c.assignableToFresh(prop.Value, initType, annotationType) {
+				var errNode parser.Node = prop.Value
+				if prop.Key != nil {
+					errNode = prop.Key
+				}
+				c.reportNotAssignable(errNode, prop.Value, initType, annotationType, headAssign)
+			}
+		}
 	} else if prop.Value != nil {
-		// Type check the initializer expression to get its type
-		c.visit(prop.Value)
+		// Type check the initializer expression to get its type. An instance
+		// property initializer runs when an instance is created, not when the
+		// class is defined; `this` there is the instance, whose type is still
+		// being assembled here, so treat it as any.
+		if !prop.IsStatic {
+			prevThis := c.currentThisType
+			c.currentThisType = types.Any
+			c.deferredContextDepth++
+			c.visit(prop.Value)
+			c.deferredContextDepth--
+			c.currentThisType = prevThis
+		} else {
+			c.visit(prop.Value)
+		}
 		if initType := prop.Value.GetComputedType(); initType != nil {
 			propType = initType
+			// A mutable property takes the widened type of its initializer
+			// (`foo = 1` is a number); readonly properties keep the literal.
+			if !prop.Readonly && isWideningInitializer(prop.Value) {
+				propType = c.rel.DeeplyWidenType(initType)
+			}
 		} else {
 			propType = types.Any
 		}
@@ -1291,11 +2126,9 @@ func (c *Checker) inferPropertyType(prop *parser.PropertyDefinition) types.Type 
 		propType = types.Any
 	}
 
-	// Wrap with readonly if the property is readonly
-	if prop.Readonly {
-		return types.NewReadonlyType(propType)
-	}
-
+	// A readonly field's type is its plain type: readonly is a property of the
+	// member (recorded in ClassMeta), not of the value - `readonly tags:
+	// string[]` holds a mutable array.
 	return propType
 }
 
@@ -1316,29 +2149,74 @@ func (c *Checker) getAccessLevel(isPublic, isPrivate, isProtected bool) types.Ac
 func (c *Checker) addStaticMembers(body *parser.ClassBody, constructorType *types.ObjectType, instanceType ...*types.ObjectType) *types.ObjectType {
 	// Get the class name from constructor metadata
 	className := constructorType.GetClassName()
+	c.addAmbientMethodSignatures(body, true, constructorType)
 	var classInstanceType *types.ObjectType
 	if len(instanceType) > 0 {
 		classInstanceType = instanceType[0]
 	}
 
+	// Static accessors are properties: the getter's return type (else the
+	// setter's parameter type), read-only without a setter.
+	staticGetters := map[string]types.Type{}
+	staticSetters := map[string]types.Type{}
+	staticAccess := map[string]types.AccessModifier{}
+	for _, method := range body.Methods {
+		if !method.IsStatic || (method.Kind != "getter" && method.Kind != "setter") {
+			continue
+		}
+		c.setClassContext(className, types.AccessContextStaticMethod)
+		name := c.extractPropertyName(method.Key)
+		var accessorType types.Type = types.Any
+		if fnType, ok := c.inferMethodType(method).(*types.ObjectType); ok && len(fnType.CallSigs()) > 0 {
+			sig := fnType.CallSigs()[0]
+			if method.Kind == "getter" && sig.ReturnType != nil {
+				accessorType = sig.ReturnType
+			} else if method.Kind == "setter" && len(sig.ParameterTypes) > 0 {
+				accessorType = sig.ParameterTypes[0]
+			}
+		}
+		if method.Kind == "getter" {
+			staticGetters[name] = accessorType
+		} else {
+			staticSetters[name] = accessorType
+		}
+		if _, seen := staticAccess[name]; !seen || method.Kind == "getter" {
+			staticAccess[name] = c.getAccessLevel(method.IsPublic, method.IsPrivate, method.IsProtected)
+		}
+	}
+	for name, t := range staticSetters {
+		if _, hasGetter := staticGetters[name]; !hasGetter {
+			constructorType.WithClassMember(name, t, staticAccess[name], true, false)
+		}
+	}
+	for name, t := range staticGetters {
+		_, hasSetter := staticSetters[name]
+		constructorType.WithClassMember(name, t, staticAccess[name], true, !hasSetter)
+		if !hasSetter {
+			setReadonlyProperty(constructorType, name, true)
+		}
+	}
+
 	// Add static methods
 	for _, method := range body.Methods {
-		if method.IsStatic && method.Kind != "constructor" {
+		if method.IsStatic && method.Kind != "constructor" && method.Kind != "getter" && method.Kind != "setter" {
 			// Set static method context for access control checking
 			c.setClassContext(className, types.AccessContextStaticMethod)
 			c.validateClassMemberOverride(method.Key, c.extractPropertyName(method.Key), true, method.IsOverride, false, className, classInstanceType)
 
-			methodType := c.inferMethodType(method)
+			methodType := c.methodTypeWithOverloads(body, method, c.inferMethodType(method))
 
 			// Determine access level
 			accessLevel := c.getAccessLevel(method.IsPublic, method.IsPrivate, method.IsProtected)
 
 			// Add method with access control metadata
 			methodName := c.extractPropertyName(method.Key)
-			constructorType.WithClassMember(methodName, methodType, accessLevel, true, false)
+			constructorType.WithClassMethod(methodName, methodType, accessLevel, true, false)
 
-			debugPrintf("// [Checker Class] Added static method '%s' to constructor type: %s (%s)\n",
-				methodName, methodType.String(), accessLevel.String())
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Added static method '%s' to constructor type: %s (%s)\n",
+					methodName, methodType.String(), accessLevel.String())
+			}
 		}
 	}
 
@@ -1369,15 +2247,60 @@ func (c *Checker) addStaticMembers(body *parser.ClassBody, constructorType *type
 
 			// Handle optional properties
 			if prop.Optional {
-				constructorType.OptionalProperties[propName] = true
+				constructorType.OptionalProps()[propName] = true
 			}
 
-			debugPrintf("// [Checker Class] Added static property '%s' to constructor type: %s (%s, readonly: %v)\n",
-				propName, propType.String(), accessLevel.String(), prop.Readonly)
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Added static property '%s' to constructor type: %s (%s, readonly: %v)\n",
+					propName, propType.String(), accessLevel.String(), prop.Readonly)
+			}
 		}
 	}
 
+	c.addClassIndexSignatures(body, constructorType, true)
+	c.deferStaticMethodBodies(className, body, constructorType, classInstanceType)
+
 	return constructorType
+}
+
+// deferStaticMethodBodies checks the bodies of static methods and accessors
+// once the constructor type is complete: `this` in them is the class object,
+// so it sees the static members and not the instance ones.
+func (c *Checker) deferStaticMethodBodies(className string, body *parser.ClassBody, constructorType, instanceType *types.ObjectType) {
+	if instanceType != nil && instanceType.GetClassName() != "" {
+		className = instanceType.GetClassName() // the constructor type carries no class metadata yet
+	}
+	var methods []*parser.MethodDefinition
+	for _, method := range body.Methods {
+		if method.IsStatic && method.Kind != "constructor" && method.Value != nil && len(method.Value.TypeParameters) == 0 {
+			methods = append(methods, method)
+		}
+	}
+	if len(methods) == 0 {
+		return
+	}
+	strict := c.blockDepth == 0 && c.functionNestingDepth == 0
+	run := func() {
+		prevThis, prevInstance, prevContext, prevStrict := c.currentThisType, c.currentClassInstanceType, c.currentClassContext, c.strictDeferredMethodBodies
+		defer func() {
+			c.currentThisType, c.currentClassInstanceType, c.currentClassContext, c.strictDeferredMethodBodies = prevThis, prevInstance, prevContext, prevStrict
+		}()
+		c.currentThisType = constructorType
+		if instanceType != nil {
+			c.currentClassInstanceType = instanceType
+		}
+		c.strictDeferredMethodBodies = strict
+		for _, method := range methods {
+			c.setClassContext(className, types.AccessContextStaticMethod)
+			c.checkMethodBodyWithContext(method.Value)
+			c.refineMethodReturnType(constructorType, body, method)
+		}
+	}
+	if c.deferMethodBodies {
+		c.deferredMethodBodies = append(c.deferredMethodBodies, deferredMethodBodyCheck{env: c.env, run: run})
+		return
+	}
+	run()
 }
 
 // extractParameterTypes extracts types from function parameters
@@ -1419,6 +2342,9 @@ func (c *Checker) extractParameterTypes(fn *parser.FunctionLiteral) []types.Type
 	}
 
 	for _, param := range fn.Parameters {
+		if param.IsThis {
+			continue // the receiver is not an argument
+		}
 		if param.TypeAnnotation != nil {
 			// Use explicit type annotation
 			paramType := c.resolveTypeAnnotation(param.TypeAnnotation)
@@ -1441,12 +2367,15 @@ func (c *Checker) extractParameterTypes(fn *parser.FunctionLiteral) []types.Type
 
 // extractOptionalParams determines which parameters are optional
 func (c *Checker) extractOptionalParams(fn *parser.FunctionLiteral) []bool {
-	optionalParams := make([]bool, len(fn.Parameters))
+	optionalParams := make([]bool, 0, len(fn.Parameters))
 
-	for i, param := range fn.Parameters {
+	for _, param := range fn.Parameters {
+		if param.IsThis {
+			continue
+		}
 		// A parameter is optional if it's explicitly marked optional (y?: number)
 		// or if it has a default value (y: number = 42)
-		optionalParams[i] = param.Optional || param.DefaultValue != nil
+		optionalParams = append(optionalParams, param.Optional || param.DefaultValue != nil)
 	}
 
 	return optionalParams
@@ -1510,7 +2439,9 @@ func (c *Checker) extractRestParameterType(fn *parser.FunctionLiteral) types.Typ
 
 // handleClassInheritance processes class inheritance (extends clause)
 func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superClassExpr parser.Expression) {
-	debugPrintf("// [Checker Class] === STARTING handleClassInheritance: %s extends %s ===\n", instanceType.GetClassName(), superClassExpr.String())
+	if checkerDebug {
+		debugPrintf("// [Checker Class] === STARTING handleClassInheritance: %s extends %s ===\n", instanceType.GetClassName(), superClassExpr.String())
+	}
 
 	// Handle different superclass types
 	var constructorType types.Type
@@ -1524,8 +2455,39 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		debugPrintf("// [Checker Class] Superclass is simple identifier: %s\n", ident.Value)
 		constructorType, _, exists = c.env.Resolve(ident.Value)
 		if !exists {
-			c.addError(superClassExpr, fmt.Sprintf("superclass '%s' is not defined", ident.Value))
-			return
+			// A class/let/const declared later in the file is reported by
+			// reportMissingSuperclass (TS2449/TS2448), even though its type
+			// may already be registered.
+			if c.blockScopedInfoFor(ident.Value) == nil {
+				if c.deferMethodBodies && c.programHoistedNames[ident.Value] {
+					// Classes are checked before top-level variables and
+					// functions are defined, so the name may still appear;
+					// decide once every declaration is in place.
+					c.deferredHeritageChecks = append(c.deferredHeritageChecks, deferredHeritageCheck{expr: ident, env: c.env, instance: instanceType})
+					return
+				}
+				// tsc: a class's own type parameters are not in scope in its
+				// base class expression, so naming one is plain TS2304.
+				_, ownTypeParam := c.env.typeParameters[ident.Value]
+				if typeOnly, found := c.env.ResolveType(ident.Value); found && !ownTypeParam {
+					// A type-only name (interface or alias) used where a value is needed.
+					if _, isObj := types.GetEffectiveType(typeOnly).(*types.ObjectType); isObj {
+						c.addErrorWithCode(superClassExpr, errors.TS2689, fmt.Sprintf("Cannot extend an interface '%s'. Did you mean 'implements'?", ident.Value))
+					} else {
+						c.addErrorWithCode(superClassExpr, errors.TS2693, fmt.Sprintf("'%s' only refers to a type, but is being used as a value here.", ident.Value))
+					}
+					return
+				}
+			}
+			if info := c.blockScopedInfoFor(ident.Value); info != nil && info.kind != bsClass && c.deferMethodBodies &&
+				ident.Token != nil && ident.Token.StartPos >= info.pos {
+				// A let/const above the class, defined by a later pass:
+				// its base is wired once it is (wireDeferredClassBases).
+				c.deferredHeritageChecks = append(c.deferredHeritageChecks, deferredHeritageCheck{expr: ident, env: c.env, instance: instanceType, wireOnly: true})
+			}
+			c.reportMissingSuperclass(ident)
+			// Carry on with an any-typed base so later uses of the class resolve.
+			constructorType, exists = types.Any, true
 		}
 		// For identifiers, the constructor type is also the super type
 		superType = constructorType
@@ -1535,28 +2497,57 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		// 2. Instantiate it with the given type arguments
 		debugPrintf("// [Checker Class] Processing GenericTypeRef for '%s'\n", genRef.Name.Value)
 		debugPrintf("// [Checker Class] Looking for generic base constructor '%s'\n", genRef.Name.Value)
-		baseConstructor, _, resolveExists := c.env.Resolve(genRef.Name.Value)
+		var baseConstructor types.Type
+		var resolveExists bool
+		if genRef.Qualifier != nil {
+			// `extends React.Component<P>`: the constructor is the qualified
+			// value.
+			member := &parser.MemberExpression{Token: genRef.Token, Object: genRef.Qualifier, Property: genRef.Name}
+			savedAllowForwardReferences := c.allowForwardReferences
+			c.allowForwardReferences = true
+			c.visit(member)
+			c.allowForwardReferences = savedAllowForwardReferences
+			baseConstructor = member.GetComputedType()
+			resolveExists = baseConstructor != nil
+		} else {
+			baseConstructor, _, resolveExists = c.env.Resolve(genRef.Name.Value)
+		}
 		if !resolveExists {
 			debugPrintf("// [Checker Class] Generic base constructor '%s' not found in environment\n", genRef.Name.Value)
-			c.addError(superClassExpr, fmt.Sprintf("generic superclass '%s' is not defined", genRef.Name.Value))
+			if _, isType := c.env.ResolveType(genRef.Name.Value); isType {
+				c.addErrorWithCode(superClassExpr, errors.TS2689, fmt.Sprintf("Cannot extend an interface '%s'. Did you mean 'implements'?", genRef.Name.Value))
+			} else {
+				c.addErrorWithCode(superClassExpr, errors.TS2304, fmt.Sprintf("Cannot find name '%s'.", genRef.Name.Value))
+			}
+			// The type arguments are checked all the same.
+			for _, arg := range genRef.TypeArguments {
+				c.resolveTypeAnnotation(arg)
+			}
 			return
 		}
 		debugPrintf("// [Checker Class] Found generic base constructor '%s': %T\n", genRef.Name.Value, baseConstructor)
 
 		// Properly instantiate the generic constructor with type arguments
 		if len(genRef.TypeArguments) > 0 {
-			debugPrintf("// [Checker Class] Instantiating generic base constructor with %d type args\n", len(genRef.TypeArguments))
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Instantiating generic base constructor with %d type args\n", len(genRef.TypeArguments))
+			}
 
 			// Resolve type arguments to types
 			resolvedTypeArgs := make([]types.Type, len(genRef.TypeArguments))
 			for i, typeArg := range genRef.TypeArguments {
 				resolvedTypeArgs[i] = c.resolveTypeAnnotation(typeArg)
-				debugPrintf("// [Checker Class] Resolved type arg %d: %s\n", i, resolvedTypeArgs[i].String())
+				if resolvedTypeArgs[i] == nil {
+					resolvedTypeArgs[i] = types.Any // its error is already reported
+				}
+				if checkerDebug {
+					debugPrintf("// [Checker Class] Resolved type arg %d: %s\n", i, resolvedTypeArgs[i].String())
+				}
 			}
 
 			genericType, isGeneric := baseConstructor.(*types.GenericType)
 			if !isGeneric {
-				c.addError(superClassExpr, fmt.Sprintf("'%s' is not a generic type", genRef.Name.Value))
+				c.addErrorWithCode(superClassExpr, errors.TS2315, fmt.Sprintf("Type '%s' is not generic.", genRef.Name.Value))
 				return
 			}
 			instantiatedConstructor := c.instantiateGenericType(genericType, resolvedTypeArgs, nil)
@@ -1570,13 +2561,29 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		// Also resolve superType via type annotation for generic refs
 		superType = c.resolveTypeAnnotation(superClassExpr)
 	} else {
-		// For other expressions (function literals, call expressions, etc.), visit as expression
+		// For other expressions (member expressions, call expressions, etc.), visit as expression.
+		//
+		// Class declarations are checked in Pass 1, before top-level `const`/`let`/`var`
+		// bindings are defined in the environment (Pass 2). A superclass expression like
+		// `lib.default.Base` needs to resolve the outer-scope identifier `lib`, which may
+		// not exist yet at this point even though it's perfectly valid JS/TS. Temporarily
+		// allow forward references (treating not-yet-defined identifiers as `any`, same as
+		// method bodies already do - see checkMethodBodyWithContext) so the base identifier
+		// doesn't spuriously fail with "cannot find name" during Pass 1.
+		savedAllowForwardReferences := c.allowForwardReferences
+		c.allowForwardReferences = true
 		debugPrintf("// [Checker Class] Processing 'else' branch for superclass expression: %T\n", superClassExpr)
 		c.visit(superClassExpr)
+		c.allowForwardReferences = savedAllowForwardReferences
 		constructorType = superClassExpr.GetComputedType()
 		if constructorType == nil {
 			// If visiting didn't produce a type, it's likely an error already reported
 			constructorType = types.Any
+		}
+		if _, isCall := superClassExpr.(*parser.CallExpression); isCall && constructorType == types.Any && c.deferMethodBodies {
+			// A mixin application of a function Pass 2 declares: wired
+			// once it is (wireDeferredClassBases).
+			c.deferredHeritageChecks = append(c.deferredHeritageChecks, deferredHeritageCheck{env: c.env, instance: instanceType, wireOnly: true, base: superClassExpr})
 		}
 		superType = constructorType
 		exists = true
@@ -1589,6 +2596,26 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		return
 	}
 	debugPrintf("// [Checker Class] Constructor resolution successful, exists = true\n")
+
+	// An intersection of constructors (a mixin application's result) is
+	// extended through the constructor it stands for.
+	if it, isIt := types.GetEffectiveType(constructorType).(*types.IntersectionType); isIt {
+		if ctor := c.intersectionConstructor(it); ctor != nil {
+			constructorType, superType = ctor, ctor
+		}
+	}
+	// A base whose type is a type parameter (a mixin's `superClass: T`, T
+	// extends Constructor<Base>) is constructed through its constraint, as
+	// tsc's getBaseConstructorTypeOfClass resolves the apparent type.
+	if tp, isTP := constructorType.(*types.TypeParameterType); isTP {
+		if base, isObj := types.GetEffectiveType(c.baseConstraint(tp, 0)).(*types.ObjectType); isObj && len(base.ConstructSigs()) > 0 {
+			constructorType, superType = base, base
+			if c.mixinBases == nil {
+				c.mixinBases = map[*types.ObjectType]types.Type{}
+			}
+			c.mixinBases[instanceType] = tp
+		}
+	}
 
 	// Verify constructorType is a constructor (class or function)
 	var superObjType *types.ObjectType
@@ -1632,18 +2659,18 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 	}
 
 	if !ok {
-		c.addError(superClassExpr, fmt.Sprintf("'%s' is not a class or constructor function and cannot be extended", superClassExpr.String()))
+		c.reportNonConstructorBase(superClassExpr, constructorType)
 		return
 	}
 
 	// Check if it has constructor signatures or call signatures
 	// Classes have ConstructSignatures, functions have CallSignatures (and can be used as constructors in JS)
 	if constructorType, ok := constructorType.(*types.ObjectType); ok {
-		hasConstructor := len(constructorType.ConstructSignatures) > 0
-		hasCallable := len(constructorType.CallSignatures) > 0
+		hasConstructor := len(constructorType.ConstructSigs()) > 0
+		hasCallable := len(constructorType.CallSigs()) > 0
 
 		if !hasConstructor && !hasCallable {
-			c.addError(superClassExpr, fmt.Sprintf("'%s' is not a class or constructor function and cannot be extended", superClassExpr.String()))
+			c.reportNonConstructorBase(superClassExpr, constructorType)
 			return
 		}
 
@@ -1659,16 +2686,16 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		if superInstanceType == nil {
 			// Try to extract instance type from constructor's return type
 			if objType, isObjType := constructorType.(*types.ObjectType); isObjType {
-				if len(objType.ConstructSignatures) > 0 && objType.ConstructSignatures[0].ReturnType != nil {
+				if len(objType.ConstructSigs()) > 0 && objType.ConstructSigs()[0].ReturnType != nil {
 					// Use the constructor's return type as the instance type
-					if instType, ok := objType.ConstructSignatures[0].ReturnType.(*types.ObjectType); ok {
+					if instType, ok := objType.ConstructSigs()[0].ReturnType.(*types.ObjectType); ok {
 						debugPrintf("// [Checker Class] Extracted instance type from constructor return type for '%s'\n", ident.Value)
 						superInstanceType = instType
 					} else {
 						debugPrintf("// [Checker Class] Constructor return type is not ObjectType for '%s', using placeholder\n", ident.Value)
 						superInstanceType = types.NewObjectType()
 					}
-				} else if len(objType.CallSignatures) > 0 {
+				} else if len(objType.CallSigs()) > 0 {
 					debugPrintf("// [Checker Class] Using placeholder instance type for function constructor '%s'\n", ident.Value)
 					superInstanceType = types.NewObjectType()
 				} else {
@@ -1678,9 +2705,11 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 				}
 			} else if genericType, isGeneric := constructorType.(*types.GenericType); isGeneric {
 				// Generic class constructor - extract instance type from body's ConstructSignatures
-				if bodyObj, ok := genericType.Body.(*types.ObjectType); ok {
-					if len(bodyObj.ConstructSignatures) > 0 && bodyObj.ConstructSignatures[0].ReturnType != nil {
-						if instType, ok := bodyObj.ConstructSignatures[0].ReturnType.(*types.ObjectType); ok {
+				if inst := c.defaultGenericInstance(ident); inst != nil {
+					superInstanceType = inst
+				} else if bodyObj, ok := genericType.Body.(*types.ObjectType); ok {
+					if len(bodyObj.ConstructSigs()) > 0 && bodyObj.ConstructSigs()[0].ReturnType != nil {
+						if instType, ok := bodyObj.ConstructSigs()[0].ReturnType.(*types.ObjectType); ok {
 							debugPrintf("// [Checker Class] Extracted instance type from generic constructor body for '%s'\n", ident.Value)
 							superInstanceType = instType
 						} else {
@@ -1702,8 +2731,8 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		// For generic applications (e.g., extends Agent<any, any>), extract instance type
 		// from the constructor's ConstructSignatures return type
 		extracted := false
-		if superObjType != nil && len(superObjType.ConstructSignatures) > 0 {
-			if retType := superObjType.ConstructSignatures[0].ReturnType; retType != nil {
+		if superObjType != nil && len(superObjType.ConstructSigs()) > 0 {
+			if retType := superObjType.ConstructSigs()[0].ReturnType; retType != nil {
 				if instType, ok := retType.(*types.ObjectType); ok {
 					debugPrintf("// [Checker Class] Extracted instance type from generic constructor return type\n")
 					superInstanceType = instType
@@ -1730,30 +2759,46 @@ func (c *Checker) handleClassInheritance(instanceType *types.ObjectType, superCl
 		}
 		// Store both the name and the resolved constructor type for efficient super call resolution
 		instanceType.ClassMeta.SetSuperClassWithConstructor(superClassName, constructorType)
+		// A class whose constructor is private cannot be extended, except
+		// by a class declared inside it.
+		if base, ok := constructorType.(*types.ObjectType); ok && base.ClassMeta != nil && base.ClassMeta.ConstructorAccess == types.AccessPrivate && !c.insideClassDecl(base.ClassMeta, superClassExpr) {
+			c.addErrorWithCode(superClassExpr, "TS2675", fmt.Sprintf("Cannot extend a class '%s'. Class constructor is marked as private.", superClassName))
+		}
 	}
 
 	// Add superclass to BaseTypes for structural inheritance
-	instanceType.BaseTypes = append(instanceType.BaseTypes, superInstanceType)
+	instanceType.Materialize()
+	// A mixin constructor builds an intersection (`C & Base`): each of its
+	// object members is a base.
+	if parts := intersectionInstanceParts(superObjType); parts != nil {
+		instanceType.BaseTypes = append(instanceType.Bases(), parts...)
+		return
+	}
+	instanceType.BaseTypes = append(instanceType.Bases(), superInstanceType)
 
-	debugPrintf("// [Checker Class] Successfully set up inheritance: %s extends %s\n", instanceType.GetClassName(), superClassExpr.String())
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Successfully set up inheritance: %s extends %s\n", instanceType.GetClassName(), superClassExpr.String())
+	}
 }
 
 // registerInterfaceImplementation registers that a class implements an interface (without validation)
 func (c *Checker) registerInterfaceImplementation(instanceType *types.ObjectType, interfaceName string) {
-	debugPrintf("// [Checker Class] Registering interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Registering interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	}
 
 	// Check if interface exists
 	interfaceType, exists := c.env.ResolveType(interfaceName)
 	if !exists {
-		c.addError(nil, fmt.Sprintf("interface '%s' is not defined", interfaceName))
+		// An unresolvable implements target is reported where the clause is
+		// resolved (TS2304); qualified names are not resolved here (FIXME).
 		return
 	}
 
 	// Verify interfaceType is an interface (ObjectType without constructor signatures)
 	interfaceObjType, ok := interfaceType.(*types.ObjectType)
 	if !ok {
-		c.addError(nil, fmt.Sprintf("'%s' is not an interface and cannot be implemented", interfaceName))
-		return
+		return // a generic or merged interface: not modelled here
 	}
 
 	// Add interface to class metadata
@@ -1762,33 +2807,45 @@ func (c *Checker) registerInterfaceImplementation(instanceType *types.ObjectType
 	}
 
 	// Add interface to BaseTypes for structural inheritance
-	instanceType.BaseTypes = append(instanceType.BaseTypes, interfaceObjType)
+	instanceType.Materialize()
+	instanceType.BaseTypes = append(instanceType.Bases(), interfaceObjType)
 
-	debugPrintf("// [Checker Class] Successfully registered interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Successfully registered interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	}
 }
 
 // validateInterfaceImplementationDeferred validates interface implementation after class is fully built
-func (c *Checker) validateInterfaceImplementationDeferred(instanceType *types.ObjectType, interfaceName string) {
-	debugPrintf("// [Checker Class] Validating deferred interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+func (c *Checker) validateInterfaceImplementationDeferred(instanceType *types.ObjectType, interfaceName string, errNode parser.Node) {
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Validating deferred interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	}
 
 	// Check if interface exists (should exist since we registered it earlier)
 	interfaceType, exists := c.env.ResolveType(interfaceName)
 	if !exists {
-		c.addError(nil, fmt.Sprintf("interface '%s' is not defined", interfaceName))
+		// FIXME: qualified names in an implements clause are not resolved
+		// here; only a plain unresolvable name is reported.
+		if isPlainIdentifierName(interfaceName) && errNode != nil {
+			if _, _, isValue := c.env.Resolve(interfaceName); !isValue {
+				c.addErrorWithCode(errNode, errors.TS2304, fmt.Sprintf("Cannot find name '%s'.", interfaceName))
+			}
+		}
 		return
 	}
 
 	// Verify interfaceType is an interface
 	interfaceObjType, ok := interfaceType.(*types.ObjectType)
 	if !ok {
-		c.addError(nil, fmt.Sprintf("'%s' is not an interface and cannot be implemented", interfaceName))
-		return
+		return // a generic or merged interface: not modelled here
 	}
 
 	// Now validate that the class actually implements the interface
-	c.validateInterfaceImplementation(instanceType, interfaceObjType, interfaceName)
+	c.validateInterfaceImplementation(instanceType, interfaceObjType, interfaceName, errNode)
 
-	debugPrintf("// [Checker Class] Successfully validated interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	if checkerDebug {
+		debugPrintf("// [Checker Class] Successfully validated interface implementation: %s implements %s\n", instanceType.GetClassName(), interfaceName)
+	}
 }
 
 // getClassInstanceType retrieves the instance type for a given class name
@@ -1811,7 +2868,7 @@ func (c *Checker) checkSuperExpression(node *parser.SuperExpression) {
 	// 2. Within an object method (for accessing prototype chain)
 	// 3. In eval code called from a method context (allowSuperInEval)
 	if c.currentClassContext == nil && !c.inObjectMethod && !c.allowSuperInEval {
-		c.addError(node, "super expression can only be used within a class or object method")
+		c.addErrorWithCode(node, "TS2660", "'super' can only be referenced in members of derived classes or object literal expressions.")
 		node.SetComputedType(types.Any)
 		return
 	}
@@ -1837,7 +2894,8 @@ func (c *Checker) checkSuperExpression(node *parser.SuperExpression) {
 	// instead of looking it up by name to avoid timing issues
 	classInstanceType := c.currentClassInstanceType
 	if classInstanceType == nil || classInstanceType.ClassMeta == nil {
-		c.addError(node, "super expression can only be used within a class context")
+		// Reached from a computed property name, outside the class body proper.
+		c.addErrorWithCode(node, "TS2466", "'super' cannot be referenced in a computed property name.")
 		node.SetComputedType(types.Any)
 		return
 	}
@@ -1845,13 +2903,45 @@ func (c *Checker) checkSuperExpression(node *parser.SuperExpression) {
 	// Check if the current class has a superclass
 	superClassName := classInstanceType.ClassMeta.SuperClassName
 	if superClassName == "" {
-		c.addError(node, fmt.Sprintf("class '%s' does not extend any class", classInstanceType.GetClassName()))
+		c.reportSuperWithoutBase(node, classInstanceType, false)
 		node.SetComputedType(types.Any)
 		return
 	}
 
-	// Get the superclass instance type
+	// If the superclass expression itself only resolved to 'any' (e.g. a class
+	// declaration processed before the outer-scope value it extends has a known
+	// type - see handleClassInheritance's forward-reference handling), super
+	// member access is unchecked, same as TypeScript does for `extends <any>`.
+	if classInstanceType.ClassMeta.SuperConstructorType == types.Any {
+		node.SetComputedType(types.Any)
+		debugPrintf("// [Checker SuperExpr] Superclass constructor type is 'any', using 'any' for super\n")
+		return
+	}
+
+	// In a static method `super` is the superclass constructor, whose members
+	// are the static ones.
+	if c.currentClassContext != nil && c.currentClassContext.ContextType == types.AccessContextStaticMethod {
+		if superCtor, _, found := c.env.Resolve(superClassName); found && superCtor != nil {
+			node.SetComputedType(superCtor)
+		} else {
+			node.SetComputedType(types.Any)
+		}
+		return
+	}
+
+	// Get the superclass instance type. For a simple identifier superclass this
+	// resolves by name; for a non-identifier superclass expression (e.g.
+	// `class Sub extends lib.default.Base`), SuperClassName is just the
+	// expression's string form and won't resolve as a class name, so fall back
+	// to the instance type already computed and stored in BaseTypes[0] by
+	// handleClassInheritance (superclass is always added there first, before
+	// any implemented interfaces).
 	superInstanceType := c.getClassInstanceType(superClassName)
+	if superInstanceType == nil && len(classInstanceType.Bases()) > 0 {
+		if baseObjType, ok := classInstanceType.Bases()[0].(*types.ObjectType); ok {
+			superInstanceType = baseObjType
+		}
+	}
 	if superInstanceType == nil {
 		c.addError(node, fmt.Sprintf("could not resolve superclass '%s'", superClassName))
 		node.SetComputedType(types.Any)
@@ -1861,35 +2951,70 @@ func (c *Checker) checkSuperExpression(node *parser.SuperExpression) {
 	// Set the computed type to the superclass instance type
 	// This allows super.method() and super() calls to work correctly
 	node.SetComputedType(superInstanceType)
-	debugPrintf("// [Checker SuperExpr] Super expression type: %s\n", superInstanceType.String())
+	if checkerDebug {
+		debugPrintf("// [Checker SuperExpr] Super expression type: %s\n", superInstanceType.String())
+	}
 }
 
 // validateInterfaceImplementation checks that a class properly implements an interface
-func (c *Checker) validateInterfaceImplementation(classType *types.ObjectType, interfaceType *types.ObjectType, interfaceName string) {
+func (c *Checker) validateInterfaceImplementation(classType *types.ObjectType, interfaceType *types.ObjectType, interfaceName string, errNode parser.Node) {
 	className := classType.GetClassName()
 	debugPrintf("// [Checker Class] Validating interface implementation: %s implements %s\n", className, interfaceName)
 
+	head := fmt.Sprintf("Class '%s' incorrectly implements interface '%s'.", className, interfaceName)
+	report := func(detail string) {
+		msg := head + "\n  " + detail
+		if errNode != nil {
+			c.addErrorWithCode(errNode, errors.TS2420, msg)
+		} else {
+			c.addErrorWithCode(nil, errors.TS2420, msg)
+		}
+	}
+
 	// Check that all interface properties are implemented
-	for propName, propType := range interfaceType.Properties {
-		classProperty, hasProp := classType.Properties[propName]
+	// The class's own members and its superclasses'. Its base types also list
+	// the interfaces it implements, whose members it must not get credit for.
+	classProps := make(map[string]types.Type, len(classType.Props()))
+	for _, base := range classType.Bases() {
+		if baseObj, ok := c.resolveStructural(base).(*types.ObjectType); ok && baseObj.IsClassInstance() {
+			for name, t := range baseObj.GetEffectiveProperties() {
+				classProps[name] = t
+			}
+		}
+	}
+	for name, t := range classType.Props() {
+		classProps[name] = t
+	}
+	for _, propName := range types.SortedPropertyNames(interfaceType.GetEffectiveProperties()) {
+		propType := interfaceType.GetEffectiveProperties()[propName]
+		classProperty, hasProp := classProps[propName]
 		if !hasProp {
-			c.addError(nil, fmt.Sprintf("class '%s' is missing property '%s' required by interface '%s'", className, propName, interfaceName))
-			continue
+			if interfaceType.IsPropertyOptional(propName) {
+				continue
+			}
+			report(fmt.Sprintf("Property '%s' is missing in type '%s' but required in type '%s'.", propName, className, interfaceName))
+			return
 		}
 
+		// The class's `this` is the class here.
+		if types.MentionsTypeParameter(classProperty, types.PolymorphicThis) {
+			classProperty = c.substituteTypes(classProperty, map[string]types.Type{"this": classType})
+		}
 		// Check type compatibility - handle generic methods specially
 		if !c.isCompatibleWithInterfaceProperty(classProperty, propType) {
-			c.addError(nil, fmt.Sprintf("property '%s' in class '%s' is not compatible with interface '%s' (expected %s, got %s)",
-				propName, className, interfaceName, propType.String(), classProperty.String()))
+			report(fmt.Sprintf("Types of property '%s' are incompatible.", propName))
+			return
 		}
 	}
 
 	// Check that all interface call signatures are implemented
 	// For classes, this typically means checking methods
-	for _, interfaceSig := range interfaceType.CallSignatures {
+	for _, interfaceSig := range interfaceType.CallSigs() {
 		// For method implementations, we need to check if the class has compatible methods
 		// This is a simplified check - a full implementation would need more sophisticated matching
-		debugPrintf("// [Checker Class] Interface %s requires call signature: %s\n", interfaceName, interfaceSig.String())
+		if checkerDebug {
+			debugPrintf("// [Checker Class] Interface %s requires call signature: %s\n", interfaceName, interfaceSig.String())
+		}
 	}
 
 	debugPrintf("// [Checker Class] Interface implementation validation completed for %s implements %s\n", className, interfaceName)
@@ -1900,7 +3025,7 @@ func (c *Checker) validateInterfaceImplementation(classType *types.ObjectType, i
 // and the class has a concrete method implementation (ObjectType with call signatures)
 func (c *Checker) isCompatibleWithInterfaceProperty(classProperty, interfaceProperty types.Type) bool {
 	// First try the standard assignability check
-	if types.IsAssignable(classProperty, interfaceProperty) {
+	if c.rel.IsAssignable(classProperty, interfaceProperty) {
 		return true
 	}
 
@@ -1908,7 +3033,9 @@ func (c *Checker) isCompatibleWithInterfaceProperty(classProperty, interfaceProp
 	// and class has a method implementation (ObjectType with call signatures)
 	if genericType, ok := interfaceProperty.(*types.GenericType); ok {
 		// Interface property is a generic method like transform<T, U>(...)
-		debugPrintf("// [Checker Class] Interface property is GenericType: %s\n", genericType.String())
+		if checkerDebug {
+			debugPrintf("// [Checker Class] Interface property is GenericType: %s\n", genericType.String())
+		}
 
 		// Class property should be a callable ObjectType
 		classObjType, ok := classProperty.(*types.ObjectType)
@@ -1937,8 +3064,10 @@ func (c *Checker) isCompatibleWithInterfaceProperty(classProperty, interfaceProp
 
 		// Check parameter count matches
 		if len(classSig.ParameterTypes) != len(bodySig.ParameterTypes) {
-			debugPrintf("// [Checker Class] Parameter count mismatch: class has %d, interface has %d\n",
-				len(classSig.ParameterTypes), len(bodySig.ParameterTypes))
+			if checkerDebug {
+				debugPrintf("// [Checker Class] Parameter count mismatch: class has %d, interface has %d\n",
+					len(classSig.ParameterTypes), len(bodySig.ParameterTypes))
+			}
 			return false
 		}
 
@@ -2105,6 +3234,10 @@ func (c *Checker) synthesizeParameterProperties(body *parser.ClassBody) {
 
 			// Add this synthetic property to the class body
 			body.Properties = append(body.Properties, propDef)
+			if c.parameterProperties == nil {
+				c.parameterProperties = map[*parser.PropertyDefinition]bool{}
+			}
+			c.parameterProperties[propDef] = true
 
 			debugPrintf("// [Checker Class] Synthesized parameter property '%s' (public: %t, private: %t, protected: %t, readonly: %t)\n",
 				param.Name.Value, param.IsPublic, param.IsPrivate, param.IsProtected, param.IsReadonly)
@@ -2146,4 +3279,385 @@ func containsReturnWithValue(node parser.Node) bool {
 		// Not a return
 	}
 	return false
+}
+
+// deferredHeritageCheck is an `extends <identifier>` clause whose name was not
+// yet bound when the class was processed.
+type deferredHeritageCheck struct {
+	expr *parser.Identifier
+	env  *Environment
+	// instance is the class whose base expr names; wired once the
+	// top-level binding has a type (see wireDeferredClassBases).
+	instance *types.ObjectType
+	// wireOnly marks a let/const declared above the class: it is only
+	// wired, its existence was settled.
+	wireOnly bool
+	// base is a call base (`extends Mixin(Base)`) that read functions
+	// Pass 2 had not declared yet; wired with it instead of expr.
+	base parser.Expression
+}
+
+// reportNonConstructorBase reports TS2507 when the value of an extends clause
+// is something TypeScript cannot construct. Types we cannot judge reliably
+// (type parameters, unions, intersections, ...) are given the benefit of the
+// doubt, and `extends null` is legal.
+func (c *Checker) reportNonConstructorBase(expr parser.Expression, t types.Type) {
+	switch bt := t.(type) {
+	case *types.ObjectType:
+		if len(bt.ConstructSigs()) > 0 {
+			return
+		}
+		// Built-in constructors are modelled as callable types with a
+		// prototype; a plain function cannot be extended.
+		if _, hasProto := bt.EffectiveProperty("prototype"); hasProto || (bt.IsClassConstructor()) {
+			return
+		}
+		// An interface `new(...)` member is modeled as a property named "new".
+		if _, ok := bt.Props()["new"]; ok {
+			return
+		}
+	case *types.Primitive:
+		if bt == types.Null || bt == types.Any || bt == types.Unknown {
+			return
+		}
+	case *types.LiteralType:
+	default:
+		return
+	}
+	c.addErrorWithCode(expr, errors.TS2507, fmt.Sprintf("Type '%s' is not a constructor function type.", t.String()))
+}
+
+// runDeferredHeritageChecks resolves `extends <identifier>` clauses recorded
+// while the class was processed, now that all declarations are bound.
+func (c *Checker) runDeferredHeritageChecks() {
+	for _, check := range c.deferredHeritageChecks {
+		if check.wireOnly {
+			continue
+		}
+		name := check.expr.Value
+		if _, _, found := check.env.Resolve(name); found {
+			resolved, _, _ := check.env.Resolve(name)
+			c.reportNonConstructorBase(check.expr, resolved)
+			continue
+		}
+		if c.getBuiltinType(name) != nil {
+			continue
+		}
+		c.addCannotFindNameError(check.expr, check.env, name)
+	}
+	c.deferredHeritageChecks = nil
+}
+
+// inheritedClassMemberNames lists the member names a class inherits from its
+// base classes, for spelling suggestions.
+func (c *Checker) inheritedClassMemberNames(instanceType *types.ObjectType, isStatic bool) []string {
+	var names []string
+	seenObj := make(map[*types.ObjectType]bool)
+	var collect func(obj *types.ObjectType)
+	collect = func(obj *types.ObjectType) {
+		if obj == nil || seenObj[obj] {
+			return
+		}
+		seenObj[obj] = true
+		for _, name := range types.SortedPropertyNames(obj.Props()) {
+			names = append(names, name)
+		}
+		if isStatic {
+			if obj.ClassMeta != nil {
+				if baseCtor, ok := obj.ClassMeta.SuperConstructorType.(*types.ObjectType); ok {
+					collect(baseCtor)
+				}
+			}
+			return
+		}
+		for _, baseType := range obj.Bases() {
+			if baseObj, ok := baseType.(*types.ObjectType); ok {
+				collect(baseObj)
+			}
+		}
+	}
+	if isStatic {
+		if instanceType.ClassMeta != nil {
+			if baseCtor, ok := instanceType.ClassMeta.SuperConstructorType.(*types.ObjectType); ok {
+				collect(baseCtor)
+			}
+		}
+		return names
+	}
+	for _, baseType := range instanceType.Bases() {
+		if baseObj, ok := baseType.(*types.ObjectType); ok {
+			collect(baseObj)
+		}
+	}
+	return names
+}
+
+// isWideningInitializer reports whether an initializer expression produces a
+// type whose literal parts are widened when it initializes a mutable location
+// (literals, object/array literals and conditionals of them).
+func isWideningInitializer(node parser.Node) bool {
+	switch n := node.(type) {
+	case *parser.ObjectLiteral, *parser.ArrayLiteral:
+		return true
+	case *parser.TernaryExpression:
+		return isWideningInitializer(n.Consequence) && isWideningInitializer(n.Alternative)
+	}
+	return isFreshLiteralExpression(node)
+}
+
+// inheritStaticMembers makes the static side of a derived class see the static
+// members of its base class: the base constructor type becomes a base type of
+// the derived constructor type.
+func (c *Checker) inheritStaticMembers(constructorType, instanceType *types.ObjectType) {
+	if constructorType == nil || instanceType == nil || instanceType.ClassMeta == nil {
+		return
+	}
+	baseCtor, ok := c.resolveStructural(instanceType.ClassMeta.SuperConstructorType).(*types.ObjectType)
+	if !ok || baseCtor == nil || baseCtor == constructorType {
+		return
+	}
+	for _, existing := range constructorType.Bases() {
+		if existing == types.Type(baseCtor) {
+			return
+		}
+	}
+	constructorType.Materialize()
+	constructorType.BaseTypes = append(constructorType.Bases(), baseCtor)
+}
+
+// resolveTypeofInMembers resolves `typeof x` queries (and conditional types
+// waiting on them, like `ReturnType<typeof x>`) that member annotations could
+// not resolve while the class was hoisted, before x had a type.
+func (c *Checker) resolveTypeofInMembers(instance *types.ObjectType) {
+	if instance == nil {
+		return
+	}
+	for name, propType := range instance.Props() {
+		if resolved := c.resolveTypeofInType(propType); resolved != propType {
+			instance.SetProperty(name, resolved)
+		}
+		if fn, ok := instance.Props()[name].(*types.ObjectType); ok {
+			for _, sig := range fn.CallSigs() {
+				for i, paramType := range sig.ParameterTypes {
+					sig.ParameterTypes[i] = c.resolveTypeofInType(paramType)
+				}
+				sig.ReturnType = c.resolveTypeofInType(sig.ReturnType)
+			}
+		}
+	}
+}
+
+// addAmbientMethodSignatures adds the method signatures of an ambient class
+// (`declare class`, or a class in a `declare namespace`) as members: with no
+// implementations, the signatures are the methods, and repeated names are
+// overloads. Abstract and optional signatures are added by the caller.
+func (c *Checker) addAmbientMethodSignatures(body *parser.ClassBody, static bool, target *types.ObjectType) {
+	if body == nil || body != c.ambientClassBody {
+		return
+	}
+	var order []string
+	byName := map[string][]*parser.MethodSignature{}
+	for _, sig := range body.MethodSigs {
+		if sig.IsStatic != static || sig.IsAbstract || sig.Optional || sig.Key == nil {
+			continue
+		}
+		name, known := getMethodKeyString(sig.Key)
+		if !known {
+			continue
+		}
+		if _, seen := byName[name]; !seen {
+			order = append(order, name)
+		}
+		byName[name] = append(byName[name], sig)
+	}
+	for _, name := range order {
+		if _, exists := target.Props()[name]; exists {
+			continue // an implementation (or accessor) already defines it
+		}
+		sigs := byName[name]
+		var methodType types.Type
+		if len(sigs) == 1 {
+			methodType = c.inferMethodTypeFromSignature(sigs[0])
+		} else {
+			merged := types.NewObjectType()
+			for _, sig := range sigs {
+				if callSigs, ok := overloadableCallSignatures(c.inferMethodTypeFromSignature(sig)); ok {
+					merged.Materialize()
+					merged.CallSignatures = append(merged.CallSigs(), callSigs...)
+				}
+			}
+			methodType = merged
+		}
+		first := sigs[0]
+		access := c.getAccessLevel(first.IsPublic, first.IsPrivate, first.IsProtected)
+		target.WithClassMethod(name, methodType, access, static, false)
+	}
+}
+
+// hasAnnotatedSetter reports whether body has a setter for name whose
+// parameter has a type annotation.
+func hasAnnotatedSetter(body *parser.ClassBody, name string, static bool) bool {
+	for _, m := range body.Methods {
+		if m != nil && m.Kind == "setter" && m.IsStatic == static && m.Value != nil {
+			if n, ok := getMethodKeyString(m.Key); ok && n == name {
+				for _, p := range m.Value.Parameters {
+					if p != nil && p.TypeAnnotation != nil {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// inheritSetterAnnotations gives a getter with no return type annotation
+// the parameter annotation of its setter: tsc types the accessor pair by
+// the setter's annotation then, and checks the getter's returns against it.
+func inheritSetterAnnotations(body *parser.ClassBody) {
+	if body == nil {
+		return
+	}
+	for _, g := range body.Methods {
+		if g == nil || g.Kind != "getter" || g.Value == nil || g.Value.ReturnTypeAnnotation != nil {
+			continue
+		}
+		name, ok := accessorKeyText(g.Key)
+		if !ok {
+			continue
+		}
+		for _, s := range body.Methods {
+			if s == nil || s.Kind != "setter" || s.IsStatic != g.IsStatic || s.Value == nil || len(s.Value.Parameters) == 0 {
+				continue
+			}
+			if sn, ok := accessorKeyText(s.Key); ok && sn == name {
+				if p := s.Value.Parameters[0]; p != nil && p.TypeAnnotation != nil {
+					// FIXME: a type query (`typeof y`) used as the getter's
+					// return annotation resolves to a different type than in
+					// the setter's parameter, so it is left out for now.
+					if _, query := p.TypeAnnotation.(*parser.TypeofTypeExpression); !query {
+						g.Value.ReturnTypeAnnotation = p.TypeAnnotation
+					}
+				}
+				break
+			}
+		}
+	}
+}
+
+// accessorKeyText names an accessor's key for pairing a getter with its
+// setter: the static name, or for a late-bound computed key (an entity name
+// such as `[E.A]`) the key's text, which names the same member when it is
+// the same name. Other computed keys (`[1 << 6]`) name no member.
+func accessorKeyText(key parser.Expression) (string, bool) {
+	if name, ok := getMethodKeyString(key); ok {
+		return name, true
+	}
+	if ck, ok := key.(*parser.ComputedPropertyName); ok && entityNameText(ck.Expr) != "" {
+		return "[" + entityNameText(ck.Expr) + "]", true
+	}
+	return "", false
+}
+
+// isPlainIdentifierName reports whether a heritage name is a single
+// identifier rather than a qualified or parenthesized one.
+func isPlainIdentifierName(name string) bool {
+	return name != "" && !strings.ContainsAny(name, ".()<>[] ")
+}
+
+// declaredConstructorAccess is the accessibility of a class's constructor:
+// that of its constructor declarations, or, without one, the base class's
+// (the inherited constructor keeps its declaration).
+func (c *Checker) declaredConstructorAccess(body *parser.ClassBody, instanceType *types.ObjectType) types.AccessModifier {
+	if body != nil {
+		for _, m := range body.Methods {
+			if m == nil || m.Kind != "constructor" {
+				continue
+			}
+			switch {
+			case m.IsPrivate:
+				return types.AccessPrivate
+			case m.IsProtected:
+				return types.AccessProtected
+			}
+			return types.AccessPublic
+		}
+	}
+	if instanceType != nil && instanceType.ClassMeta != nil {
+		if base, ok := instanceType.ClassMeta.SuperConstructorType.(*types.ObjectType); ok && base.ClassMeta != nil {
+			return base.ClassMeta.ConstructorAccess
+		}
+	}
+	return types.AccessPublic
+}
+
+// recordClassDeclRange notes where a class body lies in its file.
+func (c *Checker) recordClassDeclRange(meta *types.ClassMetadata, body *parser.ClassBody) {
+	if meta == nil || body == nil || body.Token == nil {
+		return
+	}
+	meta.DeclFile = c.currentFilePath()
+	meta.DeclStart, meta.DeclEnd = body.Token.StartPos, body.EndPos
+}
+
+// insideClassDecl reports whether node lies inside the body of the class
+// meta describes, in the same file.
+func (c *Checker) insideClassDecl(meta *types.ClassMetadata, node parser.Node) bool {
+	if meta == nil || meta.DeclEnd == 0 || meta.DeclFile != c.currentFilePath() {
+		return false
+	}
+	tok := leftmostToken(node)
+	if tok == nil {
+		return false
+	}
+	return tok.StartPos >= meta.DeclStart && tok.StartPos < meta.DeclEnd
+}
+
+// declaredInterface reports whether name is an interface already declared
+// in this scope, which a class of that name merges into even when it has no
+// members of its own (`interface EventEmitter extends NodeJS.EventEmitter {}`).
+func (c *Checker) declaredInterface(name string) bool {
+	existing, ok := c.env.ResolveTypeLocal(name)
+	if !ok {
+		return false
+	}
+	iface, ok := existing.(*types.ObjectType)
+	return ok && !iface.Pending && iface.ClassMeta == nil && iface.DisplayName == name
+}
+
+// defaultGenericInstance is the instance type a bare generic class name
+// stands for (`extends Base` with no type arguments): Base instantiated with
+// its type parameters' defaults. nil when name is no generic type.
+// FIXME: tsc reports TS2314 for a parameter without a default; it is any
+// here, quietly, as runtime code relies on (`class MyAgent extends Agent`).
+func (c *Checker) defaultGenericInstance(name *parser.Identifier) *types.ObjectType {
+	typeSide, found := c.env.ResolveType(name.Value)
+	if !found {
+		return nil
+	}
+	g, ok := typeSide.(*types.GenericType)
+	if !ok {
+		return nil
+	}
+	args := make([]types.Type, len(g.TypeParameters))
+	filled := make(map[string]types.Type, len(g.TypeParameters))
+	for i, tp := range g.TypeParameters {
+		args[i] = types.Any
+		if tp.Default != nil {
+			// A default may name the parameters before it (<A, B = A>).
+			args[i] = c.substituteTypes(tp.Default, filled)
+		}
+		filled[tp.Name] = args[i]
+	}
+	inst, _ := c.instantiateGenericType(g, args, nil).(*types.ObjectType)
+	return inst
+}
+
+// classDisplayName is how a class's name prints: a class expression without
+// a name (named __AnonymousClass_N internally) is tsc's `(Anonymous class)`.
+func classDisplayName(name string) string {
+	if strings.HasPrefix(name, "__AnonymousClass_") {
+		return "(Anonymous class)"
+	}
+	return name
 }

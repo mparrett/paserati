@@ -3,6 +3,7 @@ package parser
 import (
 	"bytes"
 	"fmt"
+	"github.com/nooga/paserati/pkg/errors"
 	"os"
 	"strings"
 
@@ -37,6 +38,18 @@ type Expression interface {
 // --- Base struct for Expressions to hold ComputedType --- (Optional but helps)
 type BaseExpression struct {
 	ComputedType types.Type
+	// OpenParen is the outermost '(' the expression was written inside,
+	// where its source text (and tsc's diagnostics on it) begins.
+	OpenParen *lexer.Token
+}
+
+// ParenStart returns the outermost '(' wrapping the expression, if any.
+func (be *BaseExpression) ParenStart() *lexer.Token {
+	return be.OpenParen
+}
+
+func (be *BaseExpression) setParenStart(t *lexer.Token) {
+	be.OpenParen = t
 }
 
 func (be *BaseExpression) GetComputedType() types.Type {
@@ -55,6 +68,32 @@ type Program struct {
 	Statements          []Statement
 	HoistedDeclarations map[string]Expression // Changed: Store hoisted Expression (e.g., FunctionLiteral)
 	Source              *source.SourceFile    // Source file context for error reporting
+	// BindErrors are the duplicate-declaration diagnostics (TS2300, TS2451,
+	// TS2393, ...) found by the declaration binder. The type checker reports them.
+	BindErrors []errors.PaseratiError
+	// DeclaredTypeNames are the names of all interfaces, type aliases, classes,
+	// enums and namespaces declared anywhere in the program.
+	DeclaredTypeNames map[string]bool
+	// UnresolvedPrivateNames are the tokens of private-name references
+	// (obj.#x) that no enclosing class declares, mapped to whether the
+	// reference is inside a class body. Only set by parsers in
+	// tscDiagnostics mode, which leave these to the checker.
+	UnresolvedPrivateNames map[*lexer.Token]bool
+	// JSDocDiagnostics are the checker errors about a JS file's JSDoc tags
+	// found while applying them (TS8024, ...): reported only when the file
+	// is type-checked.
+	JSDocDiagnostics []JSDocDiagnostic
+	// UsesImportMeta is set when the program reads import.meta, which makes
+	// a file a module for tsc's module detection.
+	UsesImportMeta bool
+	// HasParseErrors is set when parsing reported errors: the tree may be an
+	// error-recovered partial one, fit for type checking (tsc checks such
+	// files too) but not for code generation.
+	HasParseErrors bool
+	// HasParseDiagnostics is tsc's hasParseDiagnostics: a parse error proper,
+	// not one of the grammar or binder diagnostics tsc reports from its
+	// checker or binder (which the parser here reports early).
+	HasParseDiagnostics bool
 }
 
 func (p *Program) TokenLiteral() string {
@@ -80,6 +119,11 @@ type LetStatement struct {
 	Token        *lexer.Token     // The lexer.LET token
 	Declarations []*VarDeclarator // List of variable declarations
 	Declare      bool             // True for ambient declarations (declare let)
+	// Explicit resource management (ES2026). `using x = expr` and
+	// `await using x = expr` reuse this node with a const-like binding; the
+	// compiler lowers blocks containing them into try/finally dispose calls.
+	IsUsing      bool // True for `using x = expr`
+	IsAwaitUsing bool // True for `await using x = expr` (implies IsUsing)
 	// Legacy fields for backward compatibility (first declaration)
 	Name           *Identifier // The variable name
 	TypeAnnotation Expression  // Parsed type node (e.g., *Identifier)
@@ -115,10 +159,11 @@ func (ls *LetStatement) String() string {
 
 // VarDeclarator represents a single variable declaration within a var statement
 type VarDeclarator struct {
-	Name           *Identifier // The variable name
-	TypeAnnotation Expression  // Parsed type node (e.g., *Identifier)
-	Value          Expression  // The expression being assigned
-	ComputedType   types.Type  // Stores the resolved type from TypeAnnotation or Value
+	Name               *Identifier // The variable name
+	TypeAnnotation     Expression  // Parsed type node (e.g., *Identifier)
+	Value              Expression  // The expression being assigned
+	ComputedType       types.Type  // Stores the resolved type from TypeAnnotation or Value
+	DefiniteAssignment bool        // Whether the declarator has a `!` assertion (let x!: T)
 }
 
 // VarStatement represents a `var` variable declaration.
@@ -235,6 +280,22 @@ func (es *ExpressionStatement) String() string {
 	return ""
 }
 
+// RunInitializersStatement is never produced by the parser: the compiler
+// injects it at the start of a class's instance field initialization to run
+// the initializers that non-static method decorators registered with
+// addInitializer, with `this` bound to the new instance. Initializers names
+// the hidden binding holding them.
+type RunInitializersStatement struct {
+	Token        *lexer.Token
+	Initializers *Identifier
+}
+
+func (rs *RunInitializersStatement) statementNode()       {}
+func (rs *RunInitializersStatement) TokenLiteral() string { return rs.Token.Literal }
+func (rs *RunInitializersStatement) String() string {
+	return "%runInitializers(" + rs.Initializers.Value + ")"
+}
+
 // --- Expression Nodes ---
 
 // Identifier represents an identifier in the source code.
@@ -244,6 +305,9 @@ type Identifier struct {
 	Value          string // The name of the identifier
 	IsConstant     bool   // Populated by Type Checker
 	IsFromWith     bool   // True if this identifier comes from a with object (populated by Type Checker)
+	// AwaitMissingOperand marks an `await` that tsc parses as an await
+	// expression with no operand (TS1109), so it names no binding.
+	AwaitMissingOperand bool
 }
 
 func (i *Identifier) expressionNode()      {}
@@ -267,21 +331,31 @@ func (pi *PrivateIdentifier) String() string       { return pi.Value }
 // <Name> : <TypeAnnotation>
 // Also supports destructuring patterns: ([a, b]: [number, number]) or ({x, y}: Point)
 type Parameter struct {
-	Token           *lexer.Token // The token of the parameter name
-	Name            *Identifier  // For simple parameters
-	Pattern         Expression   // For destructuring patterns (ArrayParameterPattern/ObjectParameterPattern)
-	TypeAnnotation  Expression   // Parsed type node (e.g., *Identifier)
-	ComputedType    types.Type   // Stores the resolved type from TypeAnnotation
-	Optional        bool         // Whether this parameter is optional (param?)
-	DefaultValue    Expression   // Default value expression (param = defaultValue)
-	IsThis          bool         // Whether this is an explicit 'this' parameter
-	IsDestructuring bool         // Whether this parameter uses destructuring pattern
+	Token          *lexer.Token // The token of the parameter name
+	Name           *Identifier  // For simple parameters
+	Pattern        Expression   // For destructuring patterns (ArrayParameterPattern/ObjectParameterPattern)
+	TypeAnnotation Expression   // Parsed type node (e.g., *Identifier)
+	ComputedType   types.Type   // Stores the resolved type from TypeAnnotation
+	Optional       bool         // Whether this parameter is optional (param?)
+	// OptionalPattern marks the parameter a destructuring parameter written
+	// optional (`({ a }?: T) {}`) was rewritten to: TS2463 in an
+	// implementation.
+	OptionalPattern bool
+	DefaultValue    Expression // Default value expression (param = defaultValue)
+	IsThis          bool       // Whether this is an explicit 'this' parameter
+	IsDestructuring bool       // Whether this parameter uses destructuring pattern
+	// SourcePattern is the destructuring pattern a synthesized parameter
+	// (`__destructured_param_N`) stands for; signatures print it as the name.
+	SourcePattern Expression
 
 	// Parameter property modifiers (only valid in constructor context)
 	IsPublic    bool // true if marked with 'public' (constructor parameter property)
 	IsPrivate   bool // true if marked with 'private' (constructor parameter property)
 	IsProtected bool // true if marked with 'protected' (constructor parameter property)
 	IsReadonly  bool // true if marked with 'readonly' (constructor parameter property)
+	IsOverride  bool // true if marked with 'override' (constructor parameter property)
+
+	Decorators []*Decorator // parameter decorators (@dec x); parsed, not interpreted
 }
 
 func (p *Parameter) expressionNode()      {} // Parameters can appear in type expressions
@@ -332,6 +406,9 @@ type RestParameter struct {
 	Pattern        Expression   // Optional destructuring pattern (e.g., ...[x, y] or ...{a, b})
 	TypeAnnotation Expression   // Optional type annotation (e.g., 'string[]' in ...args: string[])
 	ComputedType   types.Type   // Stores the resolved type (should be array type)
+	// NotLast marks a rest parameter that more parameters follow (TS1014),
+	// accepted by a speculative parse that reports it only once it commits.
+	NotLast bool
 }
 
 func (rp *RestParameter) expressionNode()      {}
@@ -434,6 +511,7 @@ type StringLiteral struct {
 	BaseExpression              // Embed base for ComputedType
 	Token          *lexer.Token // The lexer.STRING token
 	Value          string
+	HasEscape      bool // True if the source literal contained an escape sequence or line continuation (see Directive Prologue detection, which must match raw source text)
 }
 
 func (s *StringLiteral) expressionNode()      {}
@@ -446,6 +524,9 @@ type TemplateLiteral struct {
 	BaseExpression              // Embed base for ComputedType (always string)
 	Token          *lexer.Token // The opening '`' token
 	Parts          []Node       // Alternating string parts and expressions
+	// EscapeDiags are the scanner diagnostics for invalid escapes in the string
+	// parts; reported only when the template is untagged.
+	EscapeDiags []lexer.TokenDiag
 }
 
 func (tl *TemplateLiteral) expressionNode()      {}
@@ -518,6 +599,18 @@ func (ul *UndefinedLiteral) expressionNode()      {}
 func (ul *UndefinedLiteral) TokenLiteral() string { return ul.Token.Literal }
 func (ul *UndefinedLiteral) String() string       { return ul.Token.Literal }
 
+// TypedPlaceholder is an expression of a fixed type the checker synthesizes,
+// such as the strings array a tagged template passes to its tag. It never
+// reaches the compiler.
+type TypedPlaceholder struct {
+	BaseExpression
+	Token *lexer.Token
+}
+
+func (tp *TypedPlaceholder) expressionNode()      {}
+func (tp *TypedPlaceholder) TokenLiteral() string { return tp.Token.Literal }
+func (tp *TypedPlaceholder) String() string       { return "<placeholder>" }
+
 // RegexLiteral represents a regular expression literal /pattern/flags.
 type RegexLiteral struct {
 	BaseExpression              // Embed base for ComputedType
@@ -577,11 +670,17 @@ type DynamicImportExpression struct {
 	Token          *lexer.Token // The lexer.IMPORT token
 	Source         Expression   // The module specifier expression
 	Options        Expression   // Optional import options expression (for import attributes)
+	// ExtraArgs holds arguments past the second; only tsc-diagnostics parsing
+	// produces them (and a nil Source for import()), the checker reports them.
+	ExtraArgs []Expression
 }
 
 func (die *DynamicImportExpression) expressionNode()      {}
 func (die *DynamicImportExpression) TokenLiteral() string { return die.Token.Literal }
 func (die *DynamicImportExpression) String() string {
+	if die.Source == nil {
+		return "import()"
+	}
 	if die.Options != nil {
 		return fmt.Sprintf("import(%s, %s)", die.Source.String(), die.Options.String())
 	}
@@ -594,6 +693,7 @@ type DeferredImportExpression struct {
 	BaseExpression              // Embed base for ComputedType
 	Token          *lexer.Token // The lexer.IMPORT token
 	Source         Expression   // The module specifier expression
+	Phase          string       // "defer" or "source"
 }
 
 func (die *DeferredImportExpression) expressionNode()      {}
@@ -606,17 +706,35 @@ func (die *DeferredImportExpression) String() string {
 // function <Name>(<Parameters>) : <ReturnTypeAnnotation> { <Body> }
 // Or anonymous: function(<Parameters>) : <ReturnTypeAnnotation> { <Body> }
 type FunctionLiteral struct {
-	BaseExpression                        // Embed base for ComputedType (Function type)
-	Token                *lexer.Token     // The 'function' token
-	Name                 *Identifier      // Optional function name
-	IsGenerator          bool             // true for function* (generator functions)
-	IsAsync              bool             // true for async functions
-	IsFieldInitializer   bool             // true for class field initializer wrapper functions (eval forbids 'arguments')
-	TypeParameters       []*TypeParameter // Generic type parameters (e.g., <T, U>)
-	Parameters           []*Parameter     // Regular parameters
-	RestParameter        *RestParameter   // Optional rest parameter (...args)
-	ReturnTypeAnnotation Expression       // << RENAMED & TYPE CHANGED
-	Body                 *BlockStatement  // Function body
+	Doc            string       // JSDoc comment directly before this node, delimiters stripped; "" if none
+	BaseExpression              // Embed base for ComputedType (Function type)
+	Token          *lexer.Token // The 'function' token
+	// SourceStart / SourceEnd delimit the node's source text for
+	// Function.prototype.toString (paserati#524), as byte offsets + 1 so the
+	// zero value means "not recorded"; see FunctionSource.
+	SourceStart, SourceEnd int
+	Name                   *Identifier      // Optional function name
+	IsGenerator            bool             // true for function* (generator functions)
+	IsAsync                bool             // true for async functions
+	IsFieldInitializer     bool             // true for class field initializer wrapper functions (eval forbids 'arguments')
+	TypeParameters         []*TypeParameter // Generic type parameters (e.g., <T, U>)
+	Parameters             []*Parameter     // Regular parameters
+	RestParameter          *RestParameter   // Optional rest parameter (...args)
+	ReturnTypeAnnotation   Expression       // << RENAMED & TYPE CHANGED
+	Body                   *BlockStatement  // Function body
+
+	// LoweredParams is the parameter list as written when destructuring
+	// parameters were lowered into the first LoweredStmts body statements
+	// (see transformFunctionWithDestructuring); early-error checks need the
+	// original shape. Nil when nothing was lowered.
+	LoweredParams []*Parameter
+	LoweredStmts  int
+
+	// Parenthesized is true for a function expression wrapped in its own
+	// parentheses: `(function f() {});` is an expression statement, not a
+	// function declaration - f is not bound in the enclosing scope and the
+	// statement has a completion value (paserati#542).
+	Parenthesized bool
 }
 
 func (fl *FunctionLiteral) expressionNode()      {} // Functions can be expressions
@@ -678,6 +796,9 @@ type AssignmentExpression struct {
 	Left               Expression   // The target of the assignment (must be Identifier for now)
 	Value              Expression   // The value being assigned
 	IsFieldInitializer bool         // True for class field initializer assignments (eval forbids 'arguments')
+	// JSDocType is the `@type {T}` tag of a JS assignment declaration
+	// (`/** @type {T} */ this.x = v`): the declared type of the property.
+	JSDocType Expression
 }
 
 func (ae *AssignmentExpression) expressionNode()      {}
@@ -725,14 +846,31 @@ func (ue *UpdateExpression) String() string {
 // ArrowFunctionLiteral represents an arrow function definition.
 // (<Parameters>) => <BodyExpression | BodyStatements>
 type ArrowFunctionLiteral struct {
-	BaseExpression                        // Embed base for ComputedType (Function type)
-	Token                *lexer.Token     // The '=>' token
-	IsAsync              bool             // true for async arrow functions
-	TypeParameters       []*TypeParameter // Generic type parameters (e.g., <T, U>)
-	Parameters           []*Parameter     // Regular parameters
-	RestParameter        *RestParameter   // Optional rest parameter (...args)
-	ReturnTypeAnnotation Expression       // << MODIFIED
-	Body                 Node             // Can be Expression or *BlockStatement
+	BaseExpression              // Embed base for ComputedType (Function type)
+	Token          *lexer.Token // The '=>' token
+	// SourceStart / SourceEnd delimit the node's source text for
+	// Function.prototype.toString (paserati#524), as byte offsets + 1 so the
+	// zero value means "not recorded"; see FunctionSource.
+	SourceStart, SourceEnd int
+	IsAsync                bool             // true for async arrow functions
+	TypeParameters         []*TypeParameter // Generic type parameters (e.g., <T, U>)
+	Parameters             []*Parameter     // Regular parameters
+	RestParameter          *RestParameter   // Optional rest parameter (...args)
+	ReturnTypeAnnotation   Expression       // << MODIFIED
+	Body                   Node             // Can be Expression or *BlockStatement
+
+	// LoweredParams / LoweredStmts: see FunctionLiteral.
+	LoweredParams []*Parameter
+	LoweredStmts  int
+	// Parenthesized is true when this arrow function was wrapped in its own
+	// parens, e.g. `((x) => {})`. An ArrowFunction is not a MemberExpression/
+	// LeftHandSideExpression, so `.`, `?.`, `[`, `(`, and tagged templates
+	// cannot apply directly to it (`(x) => {}[0]` is a syntax error in real
+	// engines - see PrefixParseFns' parseInfixContinuation) unless it was
+	// parenthesized first (`((x) => {})[0]` is fine). Mirrors
+	// PrefixExpression.Parenthesized, which exists for the same reason
+	// ((-x) ** y vs -x ** y).
+	Parenthesized bool
 }
 
 func (afl *ArrowFunctionLiteral) expressionNode()      {}
@@ -791,6 +929,7 @@ func (afl *ArrowFunctionLiteral) String() string {
 // { <statement1>; <statement2>; ... }
 type BlockStatement struct {
 	Token               *lexer.Token // The { token
+	EndPos              int          // Byte offset just past the closing '}' (0 if unknown); see FunctionSource
 	Statements          []Statement
 	HoistedDeclarations map[string]Expression // Changed: Store hoisted Expression within this block
 }
@@ -1043,6 +1182,9 @@ func (bs *BreakStatement) String() string {
 // --- New: Empty Statement ---
 type EmptyStatement struct {
 	Token *lexer.Token // The ';' token
+	// UMDName is the name `export as namespace Name;` (which parses to an
+	// empty statement) declares as a UMD global; nil otherwise.
+	UMDName *Identifier
 }
 
 func (es *EmptyStatement) statementNode()       {}
@@ -1142,9 +1284,10 @@ func (ts *TryStatement) String() string {
 
 // CatchClause represents a catch block.
 type CatchClause struct {
-	Token     *lexer.Token    // The 'catch' token
-	Parameter Expression      // Exception variable: identifier or destructuring pattern (optional in ES2019+)
-	Body      *BlockStatement // The catch block
+	Token          *lexer.Token    // The 'catch' token
+	Parameter      Expression      // Exception variable: identifier or destructuring pattern (optional in ES2019+)
+	TypeAnnotation Expression      // Optional TS annotation on the binding: catch (e: unknown). Only any/unknown are legal (TS1196).
+	Body           *BlockStatement // The catch block
 }
 
 func (cc *CatchClause) String() string {
@@ -1153,6 +1296,10 @@ func (cc *CatchClause) String() string {
 	if cc.Parameter != nil {
 		out.WriteString(" (")
 		out.WriteString(cc.Parameter.String())
+		if cc.TypeAnnotation != nil {
+			out.WriteString(": ")
+			out.WriteString(cc.TypeAnnotation.String())
+		}
 		out.WriteString(")")
 	}
 	out.WriteString(" ")
@@ -1223,6 +1370,7 @@ type TypeofExpression struct {
 	BaseExpression              // Embed base for ComputedType (always string)
 	Token          *lexer.Token // The 'typeof' token
 	Operand        Expression   // The expression whose type we want to get
+	Parenthesized  bool         // written as (typeof x), allowed left of **
 }
 
 func (te *TypeofExpression) expressionNode()      {}
@@ -1373,6 +1521,7 @@ type InfixExpression struct {
 	Left           Expression   // The expression to the left of the operator
 	Operator       string       // e.g., "+", "-", "*", "/", "==", "!=", "<", ">"
 	Right          Expression   // The expression to the right of the operator
+	Parenthesized  bool         // True if wrapped in parens (distinguishes (a || b) ?? c from a || b ?? c)
 }
 
 func (ie *InfixExpression) expressionNode()      {}
@@ -1517,6 +1666,7 @@ func (te *TernaryExpression) String() string {
 
 // TypeAliasStatement represents a `type Name = Type;` declaration.
 type TypeAliasStatement struct {
+	Doc            string           // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Token          *lexer.Token     // The 'type' token
 	Name           *Identifier      // The name of the alias
 	TypeParameters []*TypeParameter // Generic type parameters (e.g., <T, U>)
@@ -1608,12 +1758,19 @@ type GenericTypeRef struct {
 	Token          *lexer.Token // The identifier token
 	Name           *Identifier  // The generic type name (e.g., "Array")
 	TypeArguments  []Expression // The type arguments (e.g., [string] in Array<string>)
+	// Qualifier is the namespace path for a qualified reference such as
+	// `N.C<T>` (Name is then the rightmost identifier, `C`). Nil otherwise.
+	Qualifier Expression
 }
 
 func (g *GenericTypeRef) expressionNode()      {}
 func (g *GenericTypeRef) TokenLiteral() string { return g.Token.Literal }
 func (g *GenericTypeRef) String() string {
 	var out bytes.Buffer
+	if g.Qualifier != nil {
+		out.WriteString(g.Qualifier.String())
+		out.WriteString(".")
+	}
 	out.WriteString(g.Name.Value)
 	out.WriteString("<")
 	args := []string{}
@@ -1635,6 +1792,24 @@ type ArrayLiteral struct {
 	BaseExpression              // Embed base for ComputedType (e.g., types.ArrayType)
 	Token          *lexer.Token // The '[' token
 	Elements       []Expression
+	Parenthesized  bool // True if wrapped in parens: ([a]) is not an assignment pattern
+	// CommaAfterSpread records that a spread element was directly followed by
+	// a comma (`[...x,]`), which is fine in a literal but an early error once
+	// the literal is reinterpreted as a destructuring pattern.
+	CommaAfterSpread bool
+	// Elisions marks which of Elements is a genuine elision - a real hole
+	// written in source as an empty slot between commas ([1,,3], a
+	// trailing [1,2,,], or new Array-style leading/only commas [,,,]) -
+	// rather than an explicit `undefined`. Elements still holds an
+	// UndefinedLiteral placeholder at that position (so every other AST
+	// consumer - the checker, tuple-context checking, for-of spread
+	// compilation, and the cover-grammar conversion to a destructuring
+	// target - sees the exact same non-nil node shape it always has and
+	// needs no changes); only compileArrayLiteral (compile_literal.go)
+	// consults this parallel slice, to emit a real Hole value (paserati#300)
+	// instead of Undefined at that position. nil (not every literal has
+	// elisions) or, when non-nil, always the same length as Elements.
+	Elisions []bool
 }
 
 func (al *ArrayLiteral) expressionNode()      {}
@@ -1686,6 +1861,7 @@ type TupleTypeExpression struct {
 	ElementTypes   []Expression // The type expressions for each element
 	OptionalFlags  []bool       // Which elements are optional (same length as ElementTypes)
 	RestElement    Expression   // Optional rest element type (...T[])
+	RestToken      *lexer.Token // The '...' of the rest element
 }
 
 func (tte *TupleTypeExpression) expressionNode()      {}
@@ -1742,9 +1918,14 @@ func (ie *IndexExpression) TokenLiteral() string { return ie.Token.Literal }
 func (ie *IndexExpression) String() string {
 	var out bytes.Buffer
 	out.WriteString("(")
-	out.WriteString(ie.Left.String())
+	// Left is nil for the continuation segment of an optional chain (`a?.b[x]`).
+	if ie.Left != nil {
+		out.WriteString(ie.Left.String())
+	}
 	out.WriteString("[")
-	out.WriteString(ie.Index.String())
+	if ie.Index != nil {
+		out.WriteString(ie.Index.String())
+	}
 	out.WriteString("])")
 	if ie.ComputedType != nil {
 		out.WriteString(fmt.Sprintf(" /* type: %s */", ie.ComputedType.String()))
@@ -1767,15 +1948,35 @@ func (me *MemberExpression) TokenLiteral() string { return me.Token.Literal }
 func (me *MemberExpression) String() string {
 	var out bytes.Buffer
 	out.WriteString("(")
-	out.WriteString(me.Object.String())
+	// Object is nil for the continuation segment of an optional chain (`a?.b.c`).
+	if me.Object != nil {
+		out.WriteString(me.Object.String())
+	}
 	out.WriteString(".")
-	out.WriteString(me.Property.String())
+	if me.Property != nil {
+		out.WriteString(me.Property.String())
+	}
 	out.WriteString(")")
 	if me.ComputedType != nil {
 		out.WriteString(fmt.Sprintf(" /* type: %s */", me.ComputedType.String()))
 	}
 	return out.String()
 }
+
+// ChainBase stands in for the missing receiver at the root of an optional
+// chain's continuation while the checker types it. It never appears in a parsed
+// tree: the checker installs it temporarily and restores the nil root.
+type ChainBase struct {
+	BaseExpression
+	Token *lexer.Token
+	// Receiver is the object the chain head's property was read from, which a
+	// method call in the continuation passes as `this`.
+	Receiver Expression
+}
+
+func (cb *ChainBase) expressionNode()      {}
+func (cb *ChainBase) TokenLiteral() string { return "" }
+func (cb *ChainBase) String() string       { return "<chain>" }
 
 // OptionalChainingExpression represents optional chaining property access (e.g., object?.property).
 // For long chains like obj?.a.b.c, the entire chain after ?. is captured to enable proper short-circuiting.
@@ -1785,6 +1986,7 @@ type OptionalChainingExpression struct {
 	Object         Expression   // The expression on the left (e.g., identifier, call result)
 	Property       Expression   // The property access (identifier or computed expression)
 	Continuation   Expression   // Optional: continuation of the chain (.b.c, [x], (), etc.) that should short-circuit together
+	Parenthesized  bool         // True if wrapped in parens
 }
 
 func (oce *OptionalChainingExpression) expressionNode()      {}
@@ -1812,6 +2014,7 @@ type OptionalIndexExpression struct {
 	Object         Expression   // The expression on the left (e.g., identifier, call result)
 	Index          Expression   // The index expression (e.g., string, number, variable)
 	Continuation   Expression   // Optional: continuation of the chain that should short-circuit together
+	Parenthesized  bool         // True if wrapped in parens
 }
 
 func (oie *OptionalIndexExpression) expressionNode()      {}
@@ -1840,6 +2043,7 @@ type OptionalCallExpression struct {
 	Function       Expression   // The function expression on the left
 	Arguments      []Expression // The function arguments
 	Continuation   Expression   // Optional: continuation of the chain that should short-circuit together
+	Parenthesized  bool         // True if wrapped in parens
 }
 
 func (oce *OptionalCallExpression) expressionNode()      {}
@@ -1938,7 +2142,13 @@ type ImportDeclaration struct {
 	Source     *StringLiteral    // From where ("./module")
 	IsTypeOnly bool              // true for "import type" statements
 	IsDeferred bool              // true for "import defer * as ns" statements
+	IsSource   bool              // true for "import source x" (source phase) statements
 	Attributes map[string]string // Import attributes (e.g., { type: "json" })
+	// ClauseToken is the first token after `import` (tsc's import clause
+	// start), where grammar errors about the clause are reported.
+	ClauseToken *lexer.Token
+	// AttributesToken is the `with` keyword of the attributes, if any.
+	AttributesToken *lexer.Token
 }
 
 func (id *ImportDeclaration) statementNode()       {}
@@ -2075,6 +2285,9 @@ type ExportNamedDeclaration struct {
 	Specifiers  []ExportSpecifier // Named exports: export { x, y }
 	Source      *StringLiteral    // Re-export source: export { x } from "mod"
 	IsTypeOnly  bool              // true for "export type" statements
+	// Attributes are the import attributes of `export { x } from "m" with {...}`.
+	Attributes      map[string]string
+	AttributesToken *lexer.Token // the `with` keyword of the attributes, if any
 }
 
 func (end *ExportNamedDeclaration) statementNode()       {}
@@ -2114,6 +2327,10 @@ func (end *ExportNamedDeclaration) String() string {
 type ExportDefaultDeclaration struct {
 	Token       *lexer.Token // The 'export' token
 	Declaration Expression   // The default export expression
+	// IsDeclaration is true for the `export default function/class ...`
+	// declaration forms (a named one binds its name in the module scope),
+	// false for `export default AssignmentExpression`.
+	IsDeclaration bool
 }
 
 func (edd *ExportDefaultDeclaration) statementNode()       {}
@@ -2138,6 +2355,8 @@ type ExportAllDeclaration struct {
 	Source     *StringLiteral    // The module source
 	IsTypeOnly bool              // true for "export type * from" statements
 	Attributes map[string]string // Optional import attributes (e.g., { type: "json" })
+	// AttributesToken is the `with` keyword of the attributes, if any.
+	AttributesToken *lexer.Token
 }
 
 func (ead *ExportAllDeclaration) statementNode()       {}
@@ -2174,6 +2393,8 @@ type ExportNamedSpecifier struct {
 	Token    *lexer.Token // The exported name token
 	Local    Expression   // Local name being exported (Identifier or StringLiteral)
 	Exported Expression   // Export name (Identifier or StringLiteral, same as Local if no alias)
+	// IsTypeOnly marks an inline `type` modifier: `export { type T, v }`.
+	IsTypeOnly bool
 }
 
 func (ens *ExportNamedSpecifier) exportSpecifier()     {}
@@ -2199,7 +2420,14 @@ type FunctionTypeExpression struct {
 	Parameters     []Expression     // Slice of Expression nodes representing parameter types
 	OptionalParams []bool           // Tracks optional parameters in method/call signatures
 	RestParameter  Expression       // Optional rest parameter type (e.g., ...args: string[])
-	ReturnType     Expression       // Expression node for the return type
+	// ParameterNames is each parameter's written name, then the rest
+	// parameter's (types.Signature.ParameterNames convention).
+	ParameterNames []string
+	ThisType       Expression // Optional explicit `this` parameter type
+	ReturnType     Expression // Expression node for the return type
+	// IsMethodSignature marks `m(x: T): U` members of type literals and
+	// interfaces, whose parameters stay bivariant under strictFunctionTypes.
+	IsMethodSignature bool
 }
 
 func (fte *FunctionTypeExpression) expressionNode()      {}
@@ -2250,6 +2478,7 @@ type MappedTypeExpression struct {
 	TypeParameter  *Identifier  // The iteration variable (e.g., "P" in [P in K])
 	ConstraintType Expression   // The type being iterated over (e.g., K in [P in K])
 	ValueType      Expression   // The resulting value type for each property
+	NameType       Expression   // Optional key remapping: `[P in K as N]` (parsed, not yet applied by the checker)
 
 	// Modifiers for the mapped type
 	ReadonlyModifier string // "+", "-", or "" (for readonly modifier)
@@ -2388,6 +2617,24 @@ func (tlte *TemplateLiteralTypeExpression) String() string {
 // GetComputedType satisfies the Expression interface
 func (tlte *TemplateLiteralTypeExpression) GetComputedType() types.Type { return tlte.ComputedType }
 
+// ReadonlyTypeExpression is the `readonly` type operator: `readonly T[]`,
+// `readonly [A, B]`.
+type ReadonlyTypeExpression struct {
+	BaseExpression
+	Token *lexer.Token // The 'readonly' token
+	Type  Expression   // The array or tuple type it applies to
+}
+
+func (rte *ReadonlyTypeExpression) expressionNode()      {}
+func (rte *ReadonlyTypeExpression) TokenLiteral() string { return rte.Token.Literal }
+func (rte *ReadonlyTypeExpression) String() string {
+	if rte.Type == nil {
+		return "readonly"
+	}
+	return "readonly " + rte.Type.String()
+}
+func (rte *ReadonlyTypeExpression) GetComputedType() types.Type { return rte.ComputedType }
+
 // --- NEW: KeyofTypeExpression ---
 
 // KeyofTypeExpression represents a keyof type operator like keyof T
@@ -2422,11 +2669,68 @@ func (kte *KeyofTypeExpression) GetComputedType() types.Type { return kte.Comput
 
 // TypeofTypeExpression represents a typeof type operator like typeof someVariable
 // Used in type contexts to extract the type of a value
+// ImportEqualsDeclaration is `import x = require("m")` (the module's
+// `export =` value, or its namespace) or `import x = N.M` (an alias of an
+// entity name), optionally `export`ed or `type`-only.
+type ImportEqualsDeclaration struct {
+	Token      *lexer.Token // The 'import' token
+	Name       *Identifier
+	Require    *StringLiteral // the module specifier of require("m"); nil for an entity alias
+	Entity     Expression     // N.M (Identifier or MemberExpression); nil for require
+	IsExported bool
+	IsTypeOnly bool
+}
+
+func (ied *ImportEqualsDeclaration) statementNode()       {}
+func (ied *ImportEqualsDeclaration) TokenLiteral() string { return ied.Token.Literal }
+func (ied *ImportEqualsDeclaration) String() string {
+	target := ""
+	if ied.Require != nil {
+		target = fmt.Sprintf("require(%q)", ied.Require.Value)
+	} else if ied.Entity != nil {
+		target = ied.Entity.String()
+	}
+	return fmt.Sprintf("import %s = %s;", ied.Name.Value, target)
+}
+
+// ExportAssignment is `export = expr;`: the module's whole export (CommonJS
+// style, as declaration files for CommonJS packages use).
+type ExportAssignment struct {
+	Token      *lexer.Token // The 'export' token
+	Expression Expression
+}
+
+func (ea *ExportAssignment) statementNode()       {}
+func (ea *ExportAssignment) TokenLiteral() string { return ea.Token.Literal }
+func (ea *ExportAssignment) String() string       { return "export = " + ea.Expression.String() + ";" }
+
+// ImportTypeExpression is `import("specifier")` in a type: the module's
+// namespace. It is used qualified (`import("x").T<A>`) or in a type query
+// (`typeof import("x")`).
+type ImportTypeExpression struct {
+	BaseExpression
+	Token     *lexer.Token // The 'import' token
+	Specifier string
+	Source    *StringLiteral // The specifier literal, for diagnostics
+	// ResolutionMode is the "resolution-mode" import attribute ("import" or
+	// "require"), or "".
+	ResolutionMode string
+}
+
+func (ite *ImportTypeExpression) expressionNode()      {}
+func (ite *ImportTypeExpression) TokenLiteral() string { return ite.Token.Literal }
+func (ite *ImportTypeExpression) String() string {
+	return fmt.Sprintf("import(%q)", ite.Specifier)
+}
+
 type TypeofTypeExpression struct {
 	BaseExpression              // Embed base for ComputedType
 	Token          *lexer.Token // The 'typeof' token
 	Identifier     string       // The identifier whose type we want (first segment, or full name for simple case)
 	Path           []string     // Full dotted path segments, e.g. ["M2", "Point"] for typeof M2.Point
+	// Import is set for `typeof import("x").a.b`: Path then holds the
+	// segments after the import (empty for the module itself).
+	Import *ImportTypeExpression
 }
 
 func (tte *TypeofTypeExpression) expressionNode()      {}
@@ -2462,6 +2766,7 @@ type InferTypeExpression struct {
 	BaseExpression              // Embed base for ComputedType
 	Token          *lexer.Token // The 'infer' token
 	TypeParameter  string       // The type parameter being inferred (e.g., 'R' in 'infer R')
+	Constraint     Expression   // Optional constraint: `infer R extends string` (parsed, not yet checked)
 }
 
 func (ite *InferTypeExpression) expressionNode()      {}
@@ -2492,6 +2797,7 @@ type TypePredicateExpression struct {
 	Token          *lexer.Token // The 'is' token
 	Parameter      *Identifier  // The parameter being tested (e.g., "x" in "x is string")
 	Type           Expression   // The type being tested for
+	Asserts        bool         // `asserts x is T` / `asserts x` (an assertion signature)
 }
 
 func (tpe *TypePredicateExpression) expressionNode()      {}
@@ -2499,6 +2805,9 @@ func (tpe *TypePredicateExpression) TokenLiteral() string { return tpe.Token.Lit
 func (tpe *TypePredicateExpression) String() string {
 	var out bytes.Buffer
 
+	if tpe.Asserts {
+		out.WriteString("asserts ")
+	}
 	if tpe.Parameter != nil {
 		out.WriteString(tpe.Parameter.String())
 	}
@@ -2589,13 +2898,17 @@ func (op *ObjectProperty) String() string {
 
 // ShorthandMethod represents a shorthand method in object literals like { method() { ... } }
 type ShorthandMethod struct {
-	BaseExpression                       // Embed base for ComputedType (Function type)
-	Token                *lexer.Token    // The identifier token (method name)
-	Name                 *Identifier     // Method name
-	Parameters           []*Parameter    // Regular method parameters
-	RestParameter        *RestParameter  // Optional rest parameter (...args)
-	ReturnTypeAnnotation Expression      // Optional return type annotation
-	Body                 *BlockStatement // Method body
+	BaseExpression              // Embed base for ComputedType (Function type)
+	Token          *lexer.Token // The identifier token (method name)
+	// SourceStart / SourceEnd delimit the node's source text for
+	// Function.prototype.toString (paserati#524), as byte offsets + 1 so the
+	// zero value means "not recorded"; see FunctionSource.
+	SourceStart, SourceEnd int
+	Name                   *Identifier     // Method name
+	Parameters             []*Parameter    // Regular method parameters
+	RestParameter          *RestParameter  // Optional rest parameter (...args)
+	ReturnTypeAnnotation   Expression      // Optional return type annotation
+	Body                   *BlockStatement // Method body
 }
 
 func (sm *ShorthandMethod) expressionNode()      {}
@@ -2640,7 +2953,8 @@ type ObjectLiteral struct {
 	BaseExpression              // Embed base for ComputedType (e.g., types.ObjectType)
 	Token          *lexer.Token // The '{' token
 	// --- MODIFIED: Use slice instead of map to preserve order ---
-	Properties []*ObjectProperty
+	Properties    []*ObjectProperty
+	Parenthesized bool // True if wrapped in parens: ({a}) is not an assignment pattern
 }
 
 func (ol *ObjectLiteral) expressionNode()      {}
@@ -2691,6 +3005,7 @@ func (ote *ObjectTypeExpression) String() string {
 
 // ObjectTypeProperty represents a property in an object type literal.
 type ObjectTypeProperty struct {
+	Doc                  string       // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Name                 *Identifier  // Property name (nil for call signatures and index signatures)
 	Type                 Expression   // Property type annotation or function type for call signatures
 	Optional             bool         // Whether the property is optional (for future use)
@@ -2764,6 +3079,7 @@ func (otp *ObjectTypeProperty) String() string {
 // InterfaceDeclaration represents an interface declaration.
 // interface Name { property: Type; method(): ReturnType; }
 type InterfaceDeclaration struct {
+	Doc            string               // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Token          *lexer.Token         // The 'interface' token
 	Name           *Identifier          // Interface name
 	TypeParameters []*TypeParameter     // Generic type parameters (e.g., <T, U>)
@@ -2813,11 +3129,13 @@ func (id *InterfaceDeclaration) String() string {
 
 // InterfaceProperty represents a property or method signature in an interface.
 type InterfaceProperty struct {
+	Doc                    string      // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Name                   *Identifier // Property/method name
 	ComputedName           Expression  // Computed property name for [expression]: syntax
 	Type                   Expression  // Type annotation (for properties) or function type (for methods)
 	IsMethod               bool        // Whether this is a method signature
 	Optional               bool        // Whether the property is optional (Name?)
+	Readonly               bool        // Whether the member is marked 'readonly'
 	IsConstructorSignature bool        // Whether this is a constructor signature (new (): T)
 	IsComputedProperty     bool        // Whether this is a computed property name [expr]:
 
@@ -2876,8 +3194,11 @@ type ConstructorTypeExpression struct {
 	Token          *lexer.Token     // The 'new' token
 	TypeParameters []*TypeParameter // Optional type parameters: new<T>(...)
 	Parameters     []Expression     // Parameter types for the constructor
+	OptionalParams []bool           // Which parameters were written `name?: T`
 	RestParameter  Expression       // Rest parameter type for variadic constructors
+	ParameterNames []string         // as FunctionTypeExpression.ParameterNames
 	ReturnType     Expression       // The constructed type (T in `new (): T`)
+	IsAbstract     bool             // `abstract new (...) => T`
 }
 
 func (cte *ConstructorTypeExpression) expressionNode()      {}
@@ -3058,6 +3379,36 @@ func (add *ArrayDestructuringDeclaration) String() string {
 	return out.String()
 }
 
+// DeclarationGroup represents a single let/const/var clause whose declarator
+// list mixes plain bindings with destructuring patterns, e.g.
+// `let r = 1, {a} = obj, b = 2`. There is no single AST node that can hold both
+// kinds of declarator (VarDeclarator.Name is an *Identifier, and the
+// destructuring declarations are statements in their own right), so the parser
+// desugars such a clause into one declaration statement per declarator and
+// groups them here, in source order.
+//
+// A DeclarationGroup introduces no scope of its own: its members must be
+// checked/compiled exactly as if they were siblings in the enclosing statement
+// list. In statement position the parser splices the members straight into that
+// list, so a group normally only survives where a single Statement is required -
+// most notably a `for` initializer (`for (let i = 0, {a} = obj; ...)`).
+type DeclarationGroup struct {
+	Token        *lexer.Token // The 'let', 'const', or 'var' token
+	Declarations []Statement  // One declaration statement per declarator, in source order
+}
+
+func (dg *DeclarationGroup) statementNode()       {}
+func (dg *DeclarationGroup) TokenLiteral() string { return dg.Token.Literal }
+func (dg *DeclarationGroup) String() string {
+	parts := []string{}
+	for _, d := range dg.Declarations {
+		if d != nil {
+			parts = append(parts, d.String())
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
 // ObjectDestructuringDeclaration represents let/const/var {a, b} = expr
 type ObjectDestructuringDeclaration struct {
 	Token          *lexer.Token             // The 'let', 'const', or 'var' token
@@ -3180,6 +3531,7 @@ type FunctionSignature struct {
 	RestParameter        *RestParameter // Optional rest parameter (...args)
 	ReturnTypeAnnotation Expression     // Return type annotation (required for overloads)
 	Declare              bool           // True for ambient `declare function` signatures
+	HasBody              bool           // a body followed anyway (an error), parsed apart
 }
 
 func (fs *FunctionSignature) statementNode()       {}
@@ -3259,15 +3611,23 @@ func (d *Decorator) String() string {
 
 // ClassDeclaration represents a class declaration statement
 type ClassDeclaration struct {
-	Token          *lexer.Token     // The 'class' token
-	Name           *Identifier      // Class name
-	TypeParameters []*TypeParameter // Generic type parameters (e.g., <T, U>)
-	SuperClass     Expression       // nil for basic classes (supports generic extends)
-	Implements     []*Identifier    // Interfaces this class implements
-	Body           *ClassBody       // Class body containing methods and properties
-	IsAbstract     bool             // true if this is an abstract class
-	Declare        bool             // true for `declare class` (ambient, type-only)
-	Decorators     []*Decorator     // Decorators applied to the class
+	Doc   string       // JSDoc comment directly before this node, delimiters stripped; "" if none
+	Token *lexer.Token // The 'class' token
+	// SourceStart / SourceEnd delimit the node's source text for
+	// Function.prototype.toString (paserati#524), as byte offsets + 1 so the
+	// zero value means "not recorded"; see FunctionSource.
+	SourceStart, SourceEnd int
+	Name                   *Identifier      // Class name
+	TypeParameters         []*TypeParameter // Generic type parameters (e.g., <T, U>)
+	SuperClass             Expression       // nil for basic classes (supports generic extends)
+	// SuperTypeArgs are the type arguments of a qualified superclass
+	// (`extends React.Component<P>`), which SuperClass leaves out.
+	SuperTypeArgs []Expression
+	Implements    []*Identifier // Interfaces this class implements
+	Body          *ClassBody    // Class body containing methods and properties
+	IsAbstract    bool          // true if this is an abstract class
+	Declare       bool          // true for `declare class` (ambient, type-only)
+	Decorators    []*Decorator  // Decorators applied to the class
 }
 
 func (cd *ClassDeclaration) statementNode()       {}
@@ -3316,14 +3676,21 @@ func (cd *ClassDeclaration) String() string {
 // ClassExpression represents a class expression (can be anonymous)
 type ClassExpression struct {
 	BaseExpression
-	Token          *lexer.Token     // The 'class' token
-	Name           *Identifier      // nil for anonymous classes
-	TypeParameters []*TypeParameter // Generic type parameters (e.g., <T, U>)
-	SuperClass     Expression       // nil for basic classes (supports generic extends)
-	Implements     []*Identifier    // Interfaces this class implements
-	Body           *ClassBody       // Class body containing methods and properties
-	IsAbstract     bool             // true if this is an abstract class
-	Decorators     []*Decorator     // Decorators applied to the class
+	Token *lexer.Token // The 'class' token
+	// SourceStart / SourceEnd delimit the node's source text for
+	// Function.prototype.toString (paserati#524), as byte offsets + 1 so the
+	// zero value means "not recorded"; see FunctionSource.
+	SourceStart, SourceEnd int
+	Name                   *Identifier      // nil for anonymous classes
+	TypeParameters         []*TypeParameter // Generic type parameters (e.g., <T, U>)
+	SuperClass             Expression       // nil for basic classes (supports generic extends)
+	// SuperTypeArgs are the type arguments of a qualified superclass
+	// (`extends React.Component<P>`), which SuperClass leaves out.
+	SuperTypeArgs []Expression
+	Implements    []*Identifier // Interfaces this class implements
+	Body          *ClassBody    // Class body containing methods and properties
+	IsAbstract    bool          // true if this is an abstract class
+	Decorators    []*Decorator  // Decorators applied to the class
 }
 
 func (ce *ClassExpression) TokenLiteral() string { return ce.Token.Literal }
@@ -3372,11 +3739,25 @@ func (ce *ClassExpression) String() string {
 // ClassBody represents the body of a class containing methods and properties
 type ClassBody struct {
 	Token              *lexer.Token            // The '{' token
+	EndPos             int                     // Byte offset just past the closing '}'; see FunctionSource
 	Methods            []*MethodDefinition     // Class method implementations
 	Properties         []*PropertyDefinition   // Class properties
 	ConstructorSigs    []*ConstructorSignature // Constructor overload signatures
 	MethodSigs         []*MethodSignature      // Method overload signatures
 	StaticInitializers []*BlockStatement       // Static initializer blocks: static { ... }
+	IndexSignatures    []*ClassIndexSignature  // Index signatures: [key: K]: V
+}
+
+// ClassIndexSignature is an index signature member of a class body,
+// `[key: K]: V`, optionally static and/or readonly. It declares no runtime
+// member; it only shapes the instance (or constructor) type.
+type ClassIndexSignature struct {
+	Token     *lexer.Token // The '[' token
+	KeyName   *Identifier
+	KeyType   Expression
+	ValueType Expression
+	IsStatic  bool
+	Readonly  bool
 }
 
 func (cb *ClassBody) TokenLiteral() string { return cb.Token.Literal }
@@ -3402,6 +3783,7 @@ func (cb *ClassBody) String() string {
 
 // MethodDefinition represents a method in a class
 type MethodDefinition struct {
+	Doc string // JSDoc comment directly before this node, delimiters stripped; "" if none
 	BaseExpression
 	Token       *lexer.Token     // The method name token
 	Key         Expression       // Method name (Identifier or ComputedPropertyName)
@@ -3524,6 +3906,7 @@ func (cs *ConstructorSignature) String() string {
 
 // MethodSignature represents a method overload signature in a class
 type MethodSignature struct {
+	Doc                  string           // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Token                *lexer.Token     // The method name token
 	Key                  Expression       // Method name (Identifier or ComputedPropertyName)
 	TypeParameters       []*TypeParameter // Generic type parameters (e.g., <T, U>)
@@ -3538,6 +3921,7 @@ type MethodSignature struct {
 	IsProtected          bool
 	IsAbstract           bool // Abstract method modifier
 	IsOverride           bool // Override method modifier
+	HasBody              bool // an abstract method written with a body (an error)
 }
 
 func (ms *MethodSignature) statementNode()       {}
@@ -3607,6 +3991,7 @@ func (cpn *ComputedPropertyName) String() string       { return "[" + cpn.Expr.S
 
 // PropertyDefinition represents a property declaration in a class
 type PropertyDefinition struct {
+	Doc string // JSDoc comment directly before this node, delimiters stripped; "" if none
 	BaseExpression
 	Token              *lexer.Token // The property name token
 	Key                Expression   // Property name (Identifier or ComputedPropertyName)
@@ -3621,7 +4006,12 @@ type PropertyDefinition struct {
 	IsProtected        bool         // For private access modifier
 	IsOverride         bool         // For override keyword
 	IsDeclare          bool         // For declare keyword
+	IsAbstract         bool         // For abstract keyword
+	IsAccessor         bool         // For the auto-accessor `accessor` keyword
 	Decorators         []*Decorator // Decorators applied to this property
+	// FromThisAssignment marks a property synthesized in a JavaScript class
+	// from a `this.name = value` statement; it was not written in the source.
+	FromThisAssignment bool
 }
 
 func (pd *PropertyDefinition) TokenLiteral() string { return pd.Token.Literal }
@@ -3718,6 +4108,7 @@ func DumpAST(program *Program, title string) {
 
 // EnumDeclaration represents an enum declaration (enum Name { ... })
 type EnumDeclaration struct {
+	Doc string // JSDoc comment directly before this node, delimiters stripped; "" if none
 	BaseExpression
 	Token   *lexer.Token  // The 'enum' token
 	Name    *Identifier   // Enum name
@@ -3750,6 +4141,7 @@ func (ed *EnumDeclaration) String() string {
 
 // EnumMember represents a member of an enum
 type EnumMember struct {
+	Doc   string       // JSDoc comment directly before this node, delimiters stripped; "" if none
 	Token *lexer.Token // The member name token
 	Name  *Identifier  // Member name
 	Value Expression   // Optional initializer (nil for auto-increment)
@@ -3783,6 +4175,12 @@ type NamespaceDeclaration struct {
 	Body       *BlockStatement // Body block; statements may be ExportNamedDeclaration wrappers
 	Declare    bool            // True for `declare namespace`
 	IsExported bool            // True if declared as `export namespace ...`
+	// AmbientModule is set for `declare module "m" { ... }` and
+	// `declare global { ... }`: Name holds "m" (or "global") but binds nothing.
+	AmbientModule bool
+	// Shorthand marks `declare module "m";`, an ambient module without a
+	// body: everything imported from it is any.
+	Shorthand bool
 }
 
 func (n *NamespaceDeclaration) statementNode()       {}
@@ -4085,4 +4483,55 @@ func dumpNode(node Node, indent string) {
 		// Fallback for unhandled node types
 		fmt.Fprintf(os.Stderr, "%T { /* details not implemented */ }", node)
 	}
+}
+
+// FunctionSourceSpan returns the byte span [start, end) of a function-like
+// node's source text - what Function.prototype.toString returns for the
+// function it creates (paserati#524). A recorded SourceStart/SourceEnd wins;
+// otherwise the span runs from the node's own token to the end of its body.
+// ok is false when the span is unknown.
+func FunctionSourceSpan(n Node) (start, end int, ok bool) {
+	pick := func(recStart, recEnd int, tok *lexer.Token, bodyEnd int) (int, int, bool) {
+		start, end := recStart-1, recEnd-1
+		if recStart == 0 && tok != nil {
+			start = tok.StartPos
+		}
+		if recEnd == 0 {
+			end = bodyEnd
+		}
+		return start, end, start >= 0 && end > start
+	}
+	switch f := n.(type) {
+	case *FunctionLiteral:
+		bodyEnd := 0
+		if f.Body != nil {
+			bodyEnd = f.Body.EndPos
+		}
+		return pick(f.SourceStart, f.SourceEnd, f.Token, bodyEnd)
+	case *ArrowFunctionLiteral:
+		bodyEnd := 0
+		if b, isBlock := f.Body.(*BlockStatement); isBlock && b != nil {
+			bodyEnd = b.EndPos
+		}
+		return pick(f.SourceStart, f.SourceEnd, nil, bodyEnd)
+	case *ShorthandMethod:
+		bodyEnd := 0
+		if f.Body != nil {
+			bodyEnd = f.Body.EndPos
+		}
+		return pick(f.SourceStart, f.SourceEnd, f.Token, bodyEnd)
+	case *ClassDeclaration:
+		bodyEnd := 0
+		if f.Body != nil {
+			bodyEnd = f.Body.EndPos
+		}
+		return pick(f.SourceStart, f.SourceEnd, f.Token, bodyEnd)
+	case *ClassExpression:
+		bodyEnd := 0
+		if f.Body != nil {
+			bodyEnd = f.Body.EndPos
+		}
+		return pick(f.SourceStart, f.SourceEnd, f.Token, bodyEnd)
+	}
+	return 0, 0, false
 }

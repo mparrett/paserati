@@ -1,8 +1,10 @@
 package builtins
 
 import (
-	"errors"
 	"fmt"
+	"strings"
+
+	"github.com/nooga/paserati/pkg/wtf8"
 
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
@@ -59,16 +61,20 @@ func (a *ArrayInitializer) InitTypes(ctx *TypeContext) error {
 	// Create Array.prototype type with selective generic methods
 	arrayProtoType := types.NewObjectType().
 		WithProperty("length", types.Number).
-		// Keep mutation methods non-generic for flexibility
-		WithVariadicProperty("push", []types.Type{}, types.Number, &types.ArrayType{ElementType: types.Any}).
-		WithProperty("pop", types.NewSimpleFunction([]types.Type{}, types.Any)).
-		WithProperty("shift", types.NewSimpleFunction([]types.Type{}, types.Any)).
-		WithVariadicProperty("unshift", []types.Type{}, types.Number, &types.ArrayType{ElementType: types.Any}).
+		WithProperty("push", a.createGenericMethod("push", tParam,
+			types.NewVariadicFunction([]types.Type{}, types.Number, tArrayType))).
+		WithProperty("pop", a.createGenericMethod("pop", tParam,
+			types.NewSimpleFunction([]types.Type{}, types.NewUnionType(tType, types.Undefined)))).
+		WithProperty("shift", a.createGenericMethod("shift", tParam,
+			types.NewSimpleFunction([]types.Type{}, types.NewUnionType(tType, types.Undefined)))).
+		WithProperty("unshift", a.createGenericMethod("unshift", tParam,
+			types.NewVariadicFunction([]types.Type{}, types.Number, tArrayType))).
 		WithProperty("slice", a.createGenericMethod("slice", tParam,
 			types.NewOptionalFunction([]types.Type{types.Number, types.Number}, tArrayType, []bool{true, true}))).
 		// Keep concat non-generic for flexibility with different array types
 		WithVariadicProperty("concat", []types.Type{}, &types.ArrayType{ElementType: types.Any}, &types.ArrayType{ElementType: types.Any}).
 		WithProperty("join", types.NewOptionalFunction([]types.Type{types.String}, types.String, []bool{true})).
+		WithProperty("toLocaleString", types.NewOptionalFunction([]types.Type{types.Any, types.Any}, types.String, []bool{true, true})).
 		WithProperty("toString", types.NewSimpleFunction([]types.Type{}, types.String)).
 		WithProperty("reverse", a.createGenericMethod("reverse", tParam,
 			types.NewSimpleFunction([]types.Type{}, tArrayType))).
@@ -81,28 +87,28 @@ func (a *ArrayInitializer) InitTypes(ctx *TypeContext) error {
 		// Make callback-based methods generic (these are the important ones!)
 		WithProperty("find", a.createGenericMethod("find", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.NewUnionType(tType, types.Undefined)))).
 		WithProperty("findIndex", a.createGenericMethod("findIndex", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.Number))).
 		WithProperty("filter", a.createGenericMethod("filter", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				tArrayType))).
 		WithProperty("map", a.createGenericMapMethod(tParam)).
 		WithProperty("forEach", a.createGenericMethod("forEach", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Undefined, []bool{false, true, true})},
-				types.Undefined))).
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Void, []bool{false, true, true})},
+				types.Void))).
 		WithProperty("every", a.createGenericMethod("every", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.Boolean))).
 		WithProperty("some", a.createGenericMethod("some", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.Boolean))).
 		// Keep reduce non-generic for now since it's complex
 		WithProperty("reduce", types.NewOptionalFunction([]types.Type{types.NewSimpleFunction([]types.Type{types.Any, types.Any, types.Number, &types.ArrayType{ElementType: types.Any}}, types.Any), types.Any}, types.Any, []bool{false, true})).
@@ -126,12 +132,12 @@ func (a *ArrayInitializer) InitTypes(ctx *TypeContext) error {
 		// findLast: (predicate: (value: T, index?: number, array?: T[]) => boolean) => T | undefined
 		WithProperty("findLast", a.createGenericMethod("findLast", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.NewUnionType(tType, types.Undefined)))).
 		// findLastIndex: (predicate: (value: T, index?: number, array?: T[]) => boolean) => number
 		WithProperty("findLastIndex", a.createGenericMethod("findLastIndex", tParam,
 			types.NewSimpleFunction([]types.Type{
-				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Boolean, []bool{false, true, true})},
+				types.NewOptionalFunction([]types.Type{tType, types.Number, tArrayType}, types.Unknown, []bool{false, true, true})},
 				types.Number))).
 		// copyWithin: (target: number, start?: number, end?: number) => T[]
 		WithProperty("copyWithin", a.createGenericMethod("copyWithin", tParam,
@@ -214,14 +220,28 @@ func (a *ArrayInitializer) InitTypes(ctx *TypeContext) error {
 	}
 
 	// Create Array constructor type
+	// tsc's ArrayConstructor: (arrayLength?: number): any[],
+	// <T>(arrayLength: number): T[] and <T>(...items: T[]): T[], each both
+	// called and constructed.
+	anyArray := &types.ArrayType{ElementType: types.Any}
+	lengthOnly := &types.Signature{ParameterTypes: []types.Type{types.Number}, ParameterNames: []string{"arrayLength"}, OptionalParams: []bool{true}, ReturnType: anyArray}
+	elemParam := func() (*types.TypeParameter, *types.ArrayType) {
+		tp := &types.TypeParameter{Name: "T"}
+		return tp, &types.ArrayType{ElementType: &types.TypeParameterType{Parameter: tp}}
+	}
+	lengthT, lengthTArr := elemParam()
+	typedLength := &types.Signature{TypeParameters: []*types.TypeParameter{lengthT}, ParameterTypes: []types.Type{types.Number}, ParameterNames: []string{"arrayLength"}, ReturnType: lengthTArr}
+	itemsT, itemsTArr := elemParam()
+	items := &types.Signature{TypeParameters: []*types.TypeParameter{itemsT}, ParameterNames: []string{"items"}, IsVariadic: true, RestParameterType: itemsTArr, ReturnType: itemsTArr}
+	ofT, ofTArr := elemParam()
+	ofSig := &types.Signature{TypeParameters: []*types.TypeParameter{ofT}, ParameterNames: []string{"items"}, IsVariadic: true, RestParameterType: ofTArr, ReturnType: ofTArr}
 	arrayCtorType := types.NewObjectType().
-		WithSimpleCallSignature([]types.Type{}, &types.ArrayType{ElementType: types.Any}).                                             // Array() -> array
-		WithSimpleCallSignature([]types.Type{types.Number}, &types.ArrayType{ElementType: types.Any}).                                 // Array(length) -> array
-		WithVariadicCallSignature([]types.Type{}, &types.ArrayType{ElementType: types.Any}, &types.ArrayType{ElementType: types.Any}). // Array(...elements) -> array
+		WithCallSignature(lengthOnly).WithCallSignature(typedLength).WithCallSignature(items).
+		WithConstructSignature(lengthOnly).WithConstructSignature(typedLength).WithConstructSignature(items).
 		WithProperty("isArray", types.NewSimpleFunction([]types.Type{types.Any}, &types.TypePredicateType{ParameterName: "arg", Type: &types.ArrayType{ElementType: types.Any}})).
 		WithProperty("from", types.NewOptionalFunction([]types.Type{types.Any, types.NewSimpleFunction([]types.Type{types.Any, types.Number}, types.Any)}, &types.ArrayType{ElementType: types.Any}, []bool{false, true})).
 		WithProperty("fromAsync", types.NewOptionalFunction([]types.Type{types.Any, types.NewSimpleFunction([]types.Type{types.Any, types.Number}, types.Any), types.Any}, fromAsyncReturnType, []bool{false, true, true})).
-		WithVariadicProperty("of", []types.Type{}, &types.ArrayType{ElementType: types.Any}, &types.ArrayType{ElementType: types.Any}).
+		WithProperty("of", types.NewObjectType().WithCallSignature(ofSig)).
 		WithProperty("prototype", arrayProtoType)
 
 	// Define Array constructor in global environment
@@ -238,7 +258,12 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	arrayProto := vm.NewObject(objectProto).AsPlainObject()
 
 	// Set Array.prototype.length = 0 per ECMAScript spec
-	arrayProto.SetOwnNonEnumerable("length", vm.NumberValue(0))
+	// Array.prototype is an Array exotic object: its length is
+	// { writable: true, enumerable: false, configurable: false }.
+	{
+		w, e, c := true, false, false
+		arrayProto.DefineOwnProperty("length", vm.NumberValue(0), &w, &e, &c)
+	}
 
 	// Add Array prototype methods
 	arrayProto.SetOwnNonEnumerable("push", vm.NewNativeFunction(1, true, "push", func(args []vm.Value) (vm.Value, error) {
@@ -246,14 +271,43 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NumberValue(0), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
-		for i := 0; i < len(args); i++ {
-			thisArray.Append(args[i])
+		// No TypeArray fast path (see pop's identical comment above for
+		// why): the old one appended directly, bypassing
+		// Set(..., "length", ..., true)'s required TypeError on a
+		// frozen/non-writable-length array (the no-argument case,
+		// push() with zero elements to write still performs this step).
+		// Known gap this doesn't close: writing each new index still
+		// goes through arrayLikeSet's plain arr.Set(i, val), not a full
+		// [[Set]] that would walk Array.prototype for an inherited setter
+		// - so a setter defined on Array.prototype[<next index>] that
+		// freezes the array mid-push (the same trick pop's
+		// set-length-array-is-frozen.js test uses, via a getter) isn't
+		// observed here; push's own version of that test needs that walk.
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		return vm.NumberValue(float64(thisArray.Length())), nil
+		if length+len(args) > maxSafeInteger {
+			return vm.Undefined, vmInstance.NewTypeError(fmt.Sprintf("Pushing %d elements on an array-like of length %d is disallowed, as the total surpasses 2**53-1", len(args), length))
+		}
+		for _, arg := range args {
+			if err := arrayLikeSet(vmInstance, thisVal, length, arg); err != nil {
+				return vm.Undefined, err
+			}
+			length++
+		}
+		if err := arrayLikeSetLength(vmInstance, thisVal, length); err != nil {
+			return vm.Undefined, err
+		}
+		return vm.NumberValue(float64(length)), nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("pop", vm.NewNativeFunction(0, false, "pop", func(args []vm.Value) (vm.Value, error) {
@@ -261,14 +315,47 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil || thisArray.Length() == 0 {
-			return vm.Undefined, nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
-		lastIndex := thisArray.Length() - 1
-		lastElement := thisArray.Get(lastIndex)
-		thisArray.SetLength(lastIndex)
-		return lastElement, nil
+		// No TypeArray fast path here (unlike several sibling methods
+		// below): the generic arrayLike* helpers ARE the fast path for a
+		// real Array (arrayLikeLength/Get/Delete/SetLength each resolve to
+		// a couple of ArrayObject method calls, no extra allocation), and
+		// skipping them like the old fast path here did meant bypassing
+		// DeletePropertyOrThrow and Set(..., "length", ..., true)'s
+		// required TypeError on a frozen/non-writable-length array - a
+		// gap Test262's set-length-*-is-frozen.js /
+		// set-length-*-length-is-non-writable.js cover, including one
+		// (set-length-array-is-frozen.js) that only throws because a
+		// getter on Array.prototype[0] freezes the array *during* the Get
+		// step, before the length write - arrayLikeGet's prototype-chain
+		// fallback (for the hole this creates) is what makes that
+		// ordering observable at all.
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if length == 0 {
+			return vm.Undefined, arrayLikeSetLength(vmInstance, thisVal, 0)
+		}
+		newLen := length - 1
+		element, _, err := arrayLikeGet(vmInstance, thisVal, newLen)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if err := arrayLikeDelete(vmInstance, thisVal, newLen); err != nil {
+			return vm.Undefined, err
+		}
+		if err := arrayLikeSetLength(vmInstance, thisVal, newLen); err != nil {
+			return vm.Undefined, err
+		}
+		return element, nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("shift", vm.NewNativeFunction(0, false, "shift", func(args []vm.Value) (vm.Value, error) {
@@ -276,18 +363,50 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil || thisArray.Length() == 0 {
-			return vm.Undefined, nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
-		firstElement := thisArray.Get(0)
-		// Shift all elements left
-		newElements := make([]vm.Value, thisArray.Length()-1)
-		for i := 1; i < thisArray.Length(); i++ {
-			newElements[i-1] = thisArray.Get(i)
+		// No TypeArray fast path (see pop's identical comment just above
+		// for why): the old one rebuilt elements directly, bypassing
+		// DeletePropertyOrThrow/Set(..., "length", ..., true)'s required
+		// TypeError on a frozen/non-writable-length array.
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		thisArray.SetElements(newElements)
-		return firstElement, nil
+		if length == 0 {
+			return vm.Undefined, arrayLikeSetLength(vmInstance, thisVal, 0)
+		}
+		first, _, err := arrayLikeGet(vmInstance, thisVal, 0)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		for k := 1; k < length; k++ {
+			from, to := k, k-1
+			v, exists, err := arrayLikeGet(vmInstance, thisVal, from)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if exists {
+				if err := arrayLikeSet(vmInstance, thisVal, to, v); err != nil {
+					return vm.Undefined, err
+				}
+			} else if err := arrayLikeDelete(vmInstance, thisVal, to); err != nil {
+				return vm.Undefined, err
+			}
+		}
+		if err := arrayLikeDelete(vmInstance, thisVal, length-1); err != nil {
+			return vm.Undefined, err
+		}
+		if err := arrayLikeSetLength(vmInstance, thisVal, length-1); err != nil {
+			return vm.Undefined, err
+		}
+		return first, nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("unshift", vm.NewNativeFunction(1, true, "unshift", func(args []vm.Value) (vm.Value, error) {
@@ -295,180 +414,101 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NumberValue(0), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
-		// Create new array with unshifted elements
-		newElements := make([]vm.Value, 0, thisArray.Length()+len(args))
-		// Add new elements first
-		for i := 0; i < len(args); i++ {
-			newElements = append(newElements, args[i])
+		// No TypeArray fast path (see pop's identical comment above for
+		// why): the old one rebuilt elements directly, bypassing
+		// Set(..., "length", ..., true)'s required TypeError on a
+		// frozen/non-writable-length array (the zero-argument case still
+		// performs this step).
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		// Add existing elements
-		for i := 0; i < thisArray.Length(); i++ {
-			newElements = append(newElements, thisArray.Get(i))
+		argCount := len(args)
+		if argCount > 0 {
+			// Per spec step 4a: throw TypeError before shifting anything if
+			// the new length would exceed 2^53-1 - length is already
+			// clamped to that bound by ToLength, but adding argCount on top
+			// of an already-maxed length can legitimately push past it, and
+			// without this check the shift loop below would attempt on the
+			// order of 2^53 iterations even when (as here) every access is
+			// individually cheap.
+			if length+argCount > maxSafeInteger {
+				return vm.Undefined, vmInstance.NewTypeError("Invalid array length")
+			}
+			for k := length; k > 0; k-- {
+				from, to := k-1, k+argCount-1
+				v, exists, err := arrayLikeGet(vmInstance, thisVal, from)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				if exists {
+					if err := arrayLikeSet(vmInstance, thisVal, to, v); err != nil {
+						return vm.Undefined, err
+					}
+				} else if err := arrayLikeDelete(vmInstance, thisVal, to); err != nil {
+					return vm.Undefined, err
+				}
+			}
+			for j, arg := range args {
+				if err := arrayLikeSet(vmInstance, thisVal, j, arg); err != nil {
+					return vm.Undefined, err
+				}
+			}
 		}
-		thisArray.SetElements(newElements)
-		return vm.NumberValue(float64(thisArray.Length())), nil
+		newLen := length + argCount
+		if err := arrayLikeSetLength(vmInstance, thisVal, newLen); err != nil {
+			return vm.Undefined, err
+		}
+		return vm.NumberValue(float64(newLen)), nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("slice", vm.NewNativeFunction(2, false, "slice", func(args []vm.Value) (vm.Value, error) {
-		thisVal := vmInstance.GetThis()
-		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
-			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
-		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NewArray(), nil
-		}
-		length := thisArray.Length()
-		start := 0
-		if len(args) >= 1 && !args[0].IsUndefined() {
-			var err error
-			start, err = toIntegerOrInfinityWithVM(vmInstance, args[0])
-			if err != nil {
-				if err == ErrVMUnwinding {
-					return vm.Undefined, nil
-				}
-				return vm.Undefined, err
-			}
-			if start < 0 {
-				start = length + start
-				if start < 0 {
-					start = 0
-				}
-			} else if start > length {
-				start = length
-			}
-		}
-		end := length
-		if len(args) >= 2 && !args[1].IsUndefined() {
-			var err error
-			end, err = toIntegerOrInfinityWithVM(vmInstance, args[1])
-			if err != nil {
-				if err == ErrVMUnwinding {
-					return vm.Undefined, nil
-				}
-				return vm.Undefined, err
-			}
-			if end < 0 {
-				end = length + end
-				if end < 0 {
-					end = 0
-				}
-			} else if end > length {
-				end = length
-			}
-		}
-		if start >= end {
-			return vm.NewArray(), nil
-		}
-		elements := make([]vm.Value, end-start)
-		for i := start; i < end; i++ {
-			elements[i-start] = thisArray.Get(i)
-		}
-		return vm.NewArrayWithArgs(elements), nil
+		return arraySlice(vmInstance, args)
 	}))
 
 	arrayProto.SetOwnNonEnumerable("splice", vm.NewNativeFunction(2, true, "splice", func(args []vm.Value) (vm.Value, error) {
+		return arraySplice(vmInstance, args)
+	}))
+
+	arrayProto.SetOwnNonEnumerable("concat", vm.NewNativeFunction(1, true, "concat", func(args []vm.Value) (vm.Value, error) {
+		return arrayConcat(vmInstance, args)
+	}))
+
+	// Array.prototype.toLocaleString(locales, options) (ECMA-402 13.4.1): each
+	// element's own toLocaleString, given the same locales and options.
+	arrayProto.SetOwnNonEnumerable("toLocaleString", vm.NewNativeFunction(0, false, "toLocaleString", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NewArray(), nil
-		}
-		length := thisArray.Length()
-		start := 0
-		if len(args) >= 1 {
-			var err error
-			start, err = toIntegerOrInfinityWithVM(vmInstance, args[0])
-			if err != nil {
-				if err == ErrVMUnwinding {
-					return vm.Undefined, nil
-				}
-				return vm.Undefined, err
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
 			}
-			if start < 0 {
-				start = length + start
-				if start < 0 {
-					start = 0
-				}
-			} else if start > length {
-				start = length
-			}
+			thisVal = boxed
 		}
-		deleteCount := length - start
-		if len(args) >= 2 {
-			var err error
-			deleteCount, err = toIntegerOrInfinityWithVM(vmInstance, args[1])
-			if err != nil {
-				if err == ErrVMUnwinding {
-					return vm.Undefined, nil
-				}
-				return vm.Undefined, err
-			}
-			if deleteCount < 0 {
-				deleteCount = 0
-			} else if deleteCount > length-start {
-				deleteCount = length - start
-			}
+		obj, err := vmInstance.ToObject(thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		// Create array with deleted elements
-		deleted := vm.NewArray()
-		for i := 0; i < deleteCount; i++ {
-			deleted.AsArray().Append(thisArray.Get(start + i))
+		length, err := arrayLikeLength(vmInstance, obj)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		// Remove elements and insert new ones
-		// First collect items to insert
-		itemsToInsert := make([]vm.Value, 0)
-		for i := 2; i < len(args); i++ {
-			itemsToInsert = append(itemsToInsert, args[i])
-		}
-		// Perform splice operation manually
-		// Create new elements array
-		newElements := make([]vm.Value, 0)
-		// Add elements before start
-		for i := 0; i < start; i++ {
-			newElements = append(newElements, thisArray.Get(i))
-		}
-		// Add items to insert
-		for _, item := range itemsToInsert {
-			newElements = append(newElements, item)
-		}
-		// Add elements after deleted section
-		for i := start + deleteCount; i < length; i++ {
-			newElements = append(newElements, thisArray.Get(i))
-		}
-		thisArray.SetElements(newElements)
-		return deleted, nil
-	}))
-
-	arrayProto.SetOwnNonEnumerable("concat", vm.NewNativeFunction(1, true, "concat", func(args []vm.Value) (vm.Value, error) {
-		thisArray := vmInstance.GetThis().AsArray()
-		if thisArray == nil {
-			return vm.NewArray(), nil
-		}
-		result := vm.NewArray()
-		// Add elements from this array
-		for i := 0; i < thisArray.Length(); i++ {
-			result.AsArray().Append(thisArray.Get(i))
-		}
-		// Add elements from arguments
-		for i := 0; i < len(args); i++ {
-			if otherArray := args[i].AsArray(); otherArray != nil {
-				// If it's an array, add each element
-				for j := 0; j < otherArray.Length(); j++ {
-					result.AsArray().Append(otherArray.Get(j))
-				}
-			} else {
-				// If it's not an array, add the element itself
-				result.AsArray().Append(args[i])
-			}
-		}
-		return result, nil
+		return localeStringOfElements(vmInstance, length, func(i int) (vm.Value, error) {
+			v, _, err := arrayLikeGet(vmInstance, obj, i)
+			return v, err
+		}, intlArg(args, 0), intlArg(args, 1))
 	}))
 
 	arrayProto.SetOwnNonEnumerable("join", vm.NewNativeFunction(1, false, "join", func(args []vm.Value) (vm.Value, error) {
@@ -476,44 +516,84 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NewString(""), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		// Per ECMA-262 23.1.3.16 Array.prototype.join step 3: "If separator
+		// is undefined, let sep be the single-element String ','" - an
+		// explicit `undefined` argument must default to "," exactly like an
+		// omitted one, not stringify to the literal "undefined". This also
+		// matters when type checking is enabled: the compiler pads a call
+		// site to a native function's declared (checker-known) arity with
+		// explicit `undefined` arguments for any parameter the checker
+		// considers optional-but-unprovided (compileArgumentsWithOptionalHandling,
+		// pkg/compiler/compiler.go), so `arr.join()` and `arr.join(undefined)`
+		// are indistinguishable from this function's point of view - only a
+		// `len(args) >= 1` check (as opposed to checking the value itself)
+		// would wrongly treat the padded call the same as an explicit
+		// separator.
 		separator := ","
-		if len(args) >= 1 {
+		if len(args) >= 1 && !args[0].IsUndefined() {
 			separator = args[0].ToString()
 		}
-		// Build joined string
-		if thisArray.Length() == 0 {
+		if length == 0 {
 			return vm.NewString(""), nil
 		}
-		result := thisArray.Get(0).ToString()
-		for i := 1; i < thisArray.Length(); i++ {
-			result += separator + thisArray.Get(i).ToString()
+		first, _, err := arrayLikeGet(vmInstance, thisVal, 0)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		return vm.NewString(result), nil
+		// Builder, not `+=`: repeated concatenation copied the accumulated
+		// string on every element, making join quadratic (#595).
+		var sb strings.Builder
+		sb.WriteString(joinElementToString(vmInstance, first))
+		for i := 1; i < length; i++ {
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			sb.WriteString(separator)
+			sb.WriteString(joinElementToString(vmInstance, v))
+		}
+		return vm.NewString(wtf8.JoinSurrogatePairs(sb.String())), nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("toString", vm.NewNativeFunction(0, false, "toString", func(args []vm.Value) (vm.Value, error) {
-		// Per ECMAScript spec, Array.prototype.toString is equivalent to calling join() with no arguments
+		// Array.prototype.toString (23.1.3.36): this.join() when callable,
+		// otherwise %Object.prototype.toString%.
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NewString(""), nil
+		array := thisVal
+		if !array.IsObject() && !array.IsCallable() {
+			boxed, err := vmInstance.ToObject(array)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			array = boxed
 		}
-		// Build comma-separated string (same as join with default separator)
-		if thisArray.Length() == 0 {
-			return vm.NewString(""), nil
+		join, err := vmInstance.GetProperty(array, "join")
+		if err != nil {
+			return vm.Undefined, err
 		}
-		result := thisArray.Get(0).ToString()
-		for i := 1; i < thisArray.Length(); i++ {
-			result += "," + thisArray.Get(i).ToString()
+		if join.IsCallable() {
+			return vmInstance.Call(join, array, nil)
 		}
-		return vm.NewString(result), nil
+		objToString, err := vmInstance.GetProperty(vmInstance.ObjectPrototype, "toString")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		return vmInstance.Call(objToString, array, nil)
 	}))
 
 	arrayProto.SetOwnNonEnumerable("reverse", vm.NewNativeFunction(0, false, "reverse", func(args []vm.Value) (vm.Value, error) {
@@ -521,71 +601,113 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		if thisVal.Type() == vm.TypeArray {
+			thisArray := thisVal.AsArray()
+			length := thisArray.Length()
+			for i := 0; i < length/2; i++ {
+				j := length - 1 - i
+				left := thisArray.Get(i)
+				right := thisArray.Get(j)
+				thisArray.Set(i, right)
+				thisArray.Set(j, left)
+			}
 			return thisVal, nil
 		}
-		length := thisArray.Length()
-		// Reverse elements in place
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
 		for i := 0; i < length/2; i++ {
 			j := length - 1 - i
-			left := thisArray.Get(i)
-			right := thisArray.Get(j)
-			thisArray.Set(i, right)
-			thisArray.Set(j, left)
+			left, leftExists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			right, rightExists, err := arrayLikeGet(vmInstance, thisVal, j)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if rightExists {
+				if err := arrayLikeSet(vmInstance, thisVal, i, right); err != nil {
+					return vm.Undefined, err
+				}
+			} else if err := arrayLikeDelete(vmInstance, thisVal, i); err != nil {
+				return vm.Undefined, err
+			}
+			if leftExists {
+				if err := arrayLikeSet(vmInstance, thisVal, j, left); err != nil {
+					return vm.Undefined, err
+				}
+			} else if err := arrayLikeDelete(vmInstance, thisVal, j); err != nil {
+				return vm.Undefined, err
+			}
 		}
-		return vmInstance.GetThis(), nil // Return the same array
+		return thisVal, nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("sort", vm.NewNativeFunction(1, false, "sort", func(args []vm.Value) (vm.Value, error) {
+		comparefn := vm.Undefined
+		if len(args) > 0 {
+			comparefn = args[0]
+		}
+		if !comparefn.IsUndefined() && !comparefn.IsCallable() {
+			return vm.Undefined, vmInstance.NewTypeError("The comparison function must be either a function or undefined")
+		}
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return thisVal, nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
-		length := thisArray.Length()
-		if length <= 1 {
-			return vmInstance.GetThis(), nil
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		// Extract elements to slice
-		elements := make([]vm.Value, length)
-		for i := 0; i < length; i++ {
-			elements[i] = thisArray.Get(i)
-		}
-
-		// Get comparator function if provided
-		var compareFn vm.Value
-		if len(args) > 0 && args[0].IsCallable() {
-			compareFn = args[0]
-		}
-
-		// Simple bubble sort (not efficient but correct)
-		for i := 0; i < length-1; i++ {
-			for j := 0; j < length-i-1; j++ {
-				var shouldSwap bool
-				if compareFn.IsCallable() {
-					// Use the comparator function
-					result, err := vmInstance.Call(compareFn, vm.Undefined, []vm.Value{elements[j], elements[j+1]})
-					if err != nil {
-						return vm.Undefined, err
-					}
-					// Per ECMAScript: compareFn(a, b) > 0 means a should come after b
-					shouldSwap = result.ToFloat() > 0
-				} else {
-					// Default: string comparison per ECMAScript spec
-					shouldSwap = elements[j].ToString() > elements[j+1].ToString()
-				}
-				if shouldSwap {
-					elements[j], elements[j+1] = elements[j+1], elements[j]
-				}
+		// SortIndexedProperties(obj, len, SortCompare, skip-holes): holes
+		// are left out of the sort and end up deleted past the sorted
+		// values (paserati#547).
+		var items []vm.Value
+		for k := 0; k < length; k++ {
+			v, exists, err := arrayLikeGet(vmInstance, thisVal, k)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if exists {
+				items = append(items, v)
 			}
 		}
-		// Set sorted elements back
-		thisArray.SetElements(elements)
-		return vmInstance.GetThis(), nil // Return the same array
+		sorted, err := sortValues(vmInstance, items, comparefn)
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		}
+		for j, v := range sorted {
+			if err := arrayLikeSet(vmInstance, thisVal, j, v); err != nil {
+				return vm.Undefined, err
+			}
+		}
+		for j := len(sorted); j < length; j++ {
+			if err := arrayLikeDelete(vmInstance, thisVal, j); err != nil {
+				return vm.Undefined, err
+			}
+		}
+		return thisVal, nil
 	}))
 
 	arrayProto.SetOwnNonEnumerable("indexOf", vm.NewNativeFunction(1, false, "indexOf", func(args []vm.Value) (vm.Value, error) {
@@ -593,9 +715,17 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NumberValue(-1), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 		// If no argument, search for undefined
 		var searchElement vm.Value
@@ -604,7 +734,6 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			searchElement = vm.Undefined
 		}
-		length := thisArray.Length()
 		if length == 0 {
 			return vm.NumberValue(-1), nil
 		}
@@ -628,11 +757,15 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// ECMAScript spec: indexOf uses Strict Equality (===), not SameValueZero
 		// This means NaN !== NaN, so indexOf(NaN) should return -1
 		for i := fromIndex; i < length; i++ {
-			// Skip holes in sparse arrays
-			if !thisArray.HasIndex(i) {
+			v, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			// Skip holes in sparse arrays/array-likes
+			if !exists {
 				continue
 			}
-			if thisArray.Get(i).StrictlyEquals(searchElement) {
+			if v.StrictlyEquals(searchElement) {
 				return vm.NumberValue(float64(i)), nil
 			}
 		}
@@ -644,9 +777,17 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.NumberValue(-1), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 		// If no argument, search for undefined
 		var searchElement vm.Value
@@ -655,7 +796,6 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			searchElement = vm.Undefined
 		}
-		length := thisArray.Length()
 		if length == 0 {
 			return vm.NumberValue(-1), nil
 		}
@@ -678,11 +818,15 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// ECMAScript spec: lastIndexOf uses Strict Equality (===), not SameValueZero
 		// This means NaN !== NaN, so lastIndexOf(NaN) should return -1
 		for i := fromIndex; i >= 0; i-- {
-			// Skip holes in sparse arrays
-			if !thisArray.HasIndex(i) {
+			v, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			// Skip holes in sparse arrays/array-likes
+			if !exists {
 				continue
 			}
-			if thisArray.Get(i).StrictlyEquals(searchElement) {
+			if v.StrictlyEquals(searchElement) {
 				return vm.NumberValue(float64(i)), nil
 			}
 		}
@@ -694,9 +838,17 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil {
-			return vm.BooleanValue(false), nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 		// If no argument, search for undefined
 		var searchElement vm.Value
@@ -705,7 +857,6 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			searchElement = vm.Undefined
 		}
-		length := thisArray.Length()
 		if length == 0 {
 			return vm.BooleanValue(false), nil
 		}
@@ -729,7 +880,11 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// ECMAScript spec: includes uses SameValueZero, so NaN === NaN (Is() is correct)
 		// Note: includes DOES check holes and finds undefined in them (unlike indexOf)
 		for i := fromIndex; i < length; i++ {
-			if thisArray.Get(i).Is(searchElement) {
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if v.Is(searchElement) {
 				return vm.BooleanValue(true), nil
 			}
 		}
@@ -741,9 +896,20 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.find called on null or undefined")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil || len(args) < 1 {
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		if len(args) < 1 {
 			return vm.Undefined, nil
+		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 		callback := args[0]
 		if !callback.IsCallable() {
@@ -756,9 +922,12 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			thisArg = vm.Undefined
 		}
-		for i := 0; i < thisArray.Length(); i++ {
-			element := thisArray.Get(i)
-			result, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), vmInstance.GetThis()})
+		for i := 0; i < length; i++ {
+			element, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			result, err := vmInstance.CallArgs3(callback, thisArg, element, vm.NumberValue(float64(i)), thisVal)
 			if err != nil {
 				return vm.Undefined, err
 			}
@@ -774,9 +943,20 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.findIndex called on null or undefined")
 		}
-		thisArray := thisVal.AsArray()
-		if thisArray == nil || len(args) < 1 {
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
+		if len(args) < 1 {
 			return vm.NumberValue(-1), nil
+		}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 		callback := args[0]
 		if !callback.IsCallable() {
@@ -789,9 +969,12 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			thisArg = vm.Undefined
 		}
-		for i := 0; i < thisArray.Length(); i++ {
-			element := thisArray.Get(i)
-			result, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), vmInstance.GetThis()})
+		for i := 0; i < length; i++ {
+			element, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			result, err := vmInstance.CallArgs3(callback, thisArg, element, vm.NumberValue(float64(i)), thisVal)
 			if err != nil {
 				return vm.NumberValue(-1), err
 			}
@@ -803,166 +986,11 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	}))
 
 	arrayProto.SetOwnNonEnumerable("filter", vm.NewNativeFunction(1, false, "filter", func(args []vm.Value) (vm.Value, error) {
-		// 1. Let O be ? ToObject(this value).
-		thisVal := vmInstance.GetThis()
-		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
-			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.filter called on null or undefined")
-		}
-
-		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
-		}
-
-		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
-		var callback vm.Value
-		if len(args) >= 1 {
-			callback = args[0]
-		} else {
-			callback = vm.Undefined
-		}
-		if !callback.IsCallable() {
-			callbackStr := "undefined"
-			if callback.Type() != vm.TypeUndefined {
-				callbackStr = callback.ToString()
-			}
-			return vm.Undefined, vmInstance.NewTypeError(fmt.Sprintf("%s is not a function", callbackStr))
-		}
-
-		// Get thisArg (second argument to filter)
-		var thisArg vm.Value
-		if len(args) >= 2 {
-			thisArg = args[1]
-		} else {
-			thisArg = vm.Undefined
-		}
-
-		result := vm.NewArray()
-
-		// Support both arrays and array-like objects (with sparse array support)
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				// Only call callback for indices that actually exist (sparse array support)
-				if arr.HasIndex(i) {
-					element := arr.Get(i)
-					test, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.NewArray(), err
-					}
-					if test.IsTruthy() {
-						result.AsArray().Append(element)
-					}
-				}
-			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				// Only call callback for indices that actually exist
-				if _, ok := po.GetOwn(key); ok {
-					elem, _ := po.Get(key)
-					test, err := vmInstance.Call(callback, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.NewArray(), err
-					}
-					if test.IsTruthy() {
-						result.AsArray().Append(elem)
-					}
-				}
-			}
-		}
-		return result, nil
+		return arrayFilter(vmInstance, args)
 	}))
 
 	arrayProto.SetOwnNonEnumerable("map", vm.NewNativeFunction(1, false, "map", func(args []vm.Value) (vm.Value, error) {
-		// 1. Let O be ? ToObject(this value).
-		thisVal := vmInstance.GetThis()
-		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
-			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.map called on null or undefined")
-		}
-
-		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
-		}
-
-		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
-		var callback vm.Value
-		if len(args) >= 1 {
-			callback = args[0]
-		} else {
-			callback = vm.Undefined
-		}
-		if !callback.IsCallable() {
-			callbackStr := "undefined"
-			if callback.Type() != vm.TypeUndefined {
-				callbackStr = callback.ToString()
-			}
-			return vm.Undefined, vmInstance.NewTypeError(fmt.Sprintf("%s is not a function", callbackStr))
-		}
-
-		// Get thisArg (second argument to map)
-		var thisArg vm.Value
-		if len(args) >= 2 {
-			thisArg = args[1]
-		} else {
-			thisArg = vm.Undefined
-		}
-
-		// Create result array with same length (for sparse array support)
-		result := vm.NewArray()
-		resultArr := result.AsArray()
-		resultArr.SetLength(length)
-
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				// Only call callback for indices that actually exist (sparse array support)
-				if arr.HasIndex(i) {
-					element := arr.Get(i)
-					mappedValue, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.Undefined, err
-					}
-					resultArr.Set(i, mappedValue)
-				}
-			}
-			return result, nil
-		}
-
-		// Array-like: { length: N, 0: ..., 1: ..., ... }
-		if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				// Only call callback for indices that actually exist
-				if _, ok := po.GetOwn(key); ok {
-					elem, _ := po.Get(key)
-					mappedValue, err := vmInstance.Call(callback, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.Undefined, err
-					}
-					resultArr.Set(i, mappedValue)
-				}
-			}
-			return result, nil
-		}
-
-		// Non-array-like: return empty array
-		return result, nil
+		return arrayMap(vmInstance, args)
 	}))
 
 	arrayProto.SetOwnNonEnumerable("forEach", vm.NewNativeFunction(1, false, "forEach", func(args []vm.Value) (vm.Value, error) {
@@ -971,18 +999,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.forEach called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -1008,29 +1037,17 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			thisArg = vm.Undefined
 		}
 
-		// Support both arrays and array-like objects (with sparse array support)
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				// Only call callback for indices that actually exist (sparse array support)
-				if arr.HasIndex(i) {
-					element := arr.Get(i)
-					_, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.Undefined, err
-					}
-				}
+		for i := 0; i < length; i++ {
+			// Only call callback for indices that actually exist (sparse array support)
+			element, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				// Only call callback for indices that actually exist
-				if _, ok := po.GetOwn(key); ok {
-					elem, _ := po.Get(key)
-					_, err := vmInstance.Call(callback, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.Undefined, err
-					}
-				}
+			if !exists {
+				continue
+			}
+			if _, err := vmInstance.CallArgs3(callback, thisArg, element, vm.NumberValue(float64(i)), thisVal); err != nil {
+				return vm.Undefined, err
 			}
 		}
 		return vm.Undefined, nil
@@ -1042,18 +1059,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.every called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -1079,35 +1097,21 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			thisArg = vm.Undefined
 		}
 
-		// Support both arrays and array-like objects (with sparse array support)
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				// Only call callback for indices that actually exist (sparse array support)
-				if arr.HasIndex(i) {
-					element := arr.Get(i)
-					result, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.BooleanValue(false), err
-					}
-					if !result.IsTruthy() {
-						return vm.BooleanValue(false), nil
-					}
-				}
+		for i := 0; i < length; i++ {
+			// Only call callback for indices that actually exist (sparse array support)
+			element, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.BooleanValue(false), err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				// Only call callback for indices that actually exist
-				if _, ok := po.GetOwn(key); ok {
-					elem, _ := po.Get(key)
-					result, err := vmInstance.Call(callback, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.BooleanValue(false), err
-					}
-					if !result.IsTruthy() {
-						return vm.BooleanValue(false), nil
-					}
-				}
+			if !exists {
+				continue
+			}
+			result, err := vmInstance.CallArgs3(callback, thisArg, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.BooleanValue(false), err
+			}
+			if !result.IsTruthy() {
+				return vm.BooleanValue(false), nil
 			}
 		}
 		return vm.BooleanValue(true), nil
@@ -1119,18 +1123,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.some called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -1156,35 +1161,21 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			thisArg = vm.Undefined
 		}
 
-		// Support both arrays and array-like objects (with sparse array support)
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				// Only call callback for indices that actually exist (sparse array support)
-				if arr.HasIndex(i) {
-					element := arr.Get(i)
-					result, err := vmInstance.Call(callback, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.BooleanValue(false), err
-					}
-					if result.IsTruthy() {
-						return vm.BooleanValue(true), nil
-					}
-				}
+		for i := 0; i < length; i++ {
+			// Only call callback for indices that actually exist (sparse array support)
+			element, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.BooleanValue(false), err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				// Only call callback for indices that actually exist
-				if _, ok := po.GetOwn(key); ok {
-					elem, _ := po.Get(key)
-					result, err := vmInstance.Call(callback, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-					if err != nil {
-						return vm.BooleanValue(false), err
-					}
-					if result.IsTruthy() {
-						return vm.BooleanValue(true), nil
-					}
-				}
+			if !exists {
+				continue
+			}
+			result, err := vmInstance.CallArgs3(callback, thisArg, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.BooleanValue(false), err
+			}
+			if result.IsTruthy() {
+				return vm.BooleanValue(true), nil
 			}
 		}
 		return vm.BooleanValue(false), nil
@@ -1196,18 +1187,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.reduce called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -1230,42 +1222,39 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, vmInstance.NewTypeError("Reduce of empty array with no initial value")
 		}
 
-		accumulator := vm.Undefined
+		var accumulator vm.Value
 		startIndex := 0
 		if len(args) >= 2 {
 			accumulator = args[1]
-		} else if arr := thisVal.AsArray(); arr != nil {
-			accumulator = arr.Get(0)
-			startIndex = 1
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if v, ok := po.Get("0"); ok {
-				accumulator = v
+		} else {
+			// Step 8: the first present element seeds the accumulator;
+			// none at all is a TypeError.
+			found := false
+			for ; startIndex < length && !found; startIndex++ {
+				v, exists, err := arrayLikeGet(vmInstance, thisVal, startIndex)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				if exists {
+					accumulator, found = v, true
+				}
 			}
-			startIndex = 1
+			if !found {
+				return vm.Undefined, vmInstance.NewTypeError("Reduce of empty array with no initial value")
+			}
 		}
 
-		// Iterate
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := startIndex; i < length; i++ {
-				element := arr.Get(i)
-				var err error
-				accumulator, err = vmInstance.Call(callback, vm.Undefined, []vm.Value{accumulator, element, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
+		for i := startIndex; i < length; i++ {
+			element, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := startIndex; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				var elem vm.Value = vm.Undefined
-				if v, ok := po.Get(key); ok {
-					elem = v
-				}
-				var err error
-				accumulator, err = vmInstance.Call(callback, vm.Undefined, []vm.Value{accumulator, elem, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
+			if !exists {
+				continue
+			}
+			accumulator, err = vmInstance.CallArgs4(callback, vm.Undefined, accumulator, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.Undefined, err
 			}
 		}
 		return accumulator, nil
@@ -1277,18 +1266,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.reduceRight called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// 2. Let len be ? LengthOfArrayLike(O). - MUST access length BEFORE checking callback
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-				if length < 0 {
-					length = 0
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
@@ -1311,43 +1301,39 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, vmInstance.NewTypeError("Reduce of empty array with no initial value")
 		}
 
-		accumulator := vm.Undefined
+		var accumulator vm.Value
 		startIndex := length - 1
 		if len(args) >= 2 {
 			accumulator = args[1]
-		} else if arr := thisVal.AsArray(); arr != nil {
-			accumulator = arr.Get(length - 1)
-			startIndex = length - 2
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			key := fmt.Sprintf("%d", length-1)
-			if v, ok := po.Get(key); ok {
-				accumulator = v
+		} else {
+			// Step 8: the last present element seeds the accumulator;
+			// none at all is a TypeError.
+			found := false
+			for ; startIndex >= 0 && !found; startIndex-- {
+				v, exists, err := arrayLikeGet(vmInstance, thisVal, startIndex)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				if exists {
+					accumulator, found = v, true
+				}
 			}
-			startIndex = length - 2
+			if !found {
+				return vm.Undefined, vmInstance.NewTypeError("Reduce of empty array with no initial value")
+			}
 		}
 
-		// Iterate backwards
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := startIndex; i >= 0; i-- {
-				element := arr.Get(i)
-				var err error
-				accumulator, err = vmInstance.Call(callback, vm.Undefined, []vm.Value{accumulator, element, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
+		for i := startIndex; i >= 0; i-- {
+			element, exists, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := startIndex; i >= 0; i-- {
-				key := fmt.Sprintf("%d", i)
-				var elem vm.Value = vm.Undefined
-				if v, ok := po.Get(key); ok {
-					elem = v
-				}
-				var err error
-				accumulator, err = vmInstance.Call(callback, vm.Undefined, []vm.Value{accumulator, elem, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
+			if !exists {
+				continue
+			}
+			accumulator, err = vmInstance.CallArgs4(callback, vm.Undefined, accumulator, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.Undefined, err
 			}
 		}
 		return accumulator, nil
@@ -1360,15 +1346,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.at called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// Get length
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. Let relativeIndex be ? ToIntegerOrInfinity(index).
@@ -1398,15 +1388,11 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		// 6. Return ? Get(O, ! ToString(k)).
-		if arr := thisVal.AsArray(); arr != nil {
-			return arr.Get(k), nil
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			key := fmt.Sprintf("%d", k)
-			if v, ok := po.Get(key); ok {
-				return v, nil
-			}
+		v, _, err := arrayLikeGet(vmInstance, thisVal, k)
+		if err != nil {
+			return vm.Undefined, err
 		}
-		return vm.Undefined, nil
+		return v, nil
 	}))
 
 	// Array.prototype.findLast - find from end
@@ -1415,6 +1401,14 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.findLast called on null or undefined")
+		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
 		// 3. If IsCallable(predicate) is false, throw a TypeError exception.
@@ -1437,35 +1431,21 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		// Get length and iterate backwards
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := arr.Length() - 1; i >= 0; i-- {
-				element := arr.Get(i)
-				result, err := vmInstance.Call(predicate, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
-				if result.IsTruthy() {
-					return element, nil
-				}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		for i := length - 1; i >= 0; i-- {
+			element, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			length := 0
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
+			result, err := vmInstance.CallArgs3(predicate, thisArg, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.Undefined, err
 			}
-			for i := length - 1; i >= 0; i-- {
-				key := fmt.Sprintf("%d", i)
-				var elem vm.Value = vm.Undefined
-				if v, ok := po.Get(key); ok {
-					elem = v
-				}
-				result, err := vmInstance.Call(predicate, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
-				if result.IsTruthy() {
-					return elem, nil
-				}
+			if result.IsTruthy() {
+				return element, nil
 			}
 		}
 		return vm.Undefined, nil
@@ -1477,6 +1457,14 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.findLastIndex called on null or undefined")
+		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
 		// 3. If IsCallable(predicate) is false, throw a TypeError exception.
@@ -1499,35 +1487,21 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		// Get length and iterate backwards
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := arr.Length() - 1; i >= 0; i-- {
-				element := arr.Get(i)
-				result, err := vmInstance.Call(predicate, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.NumberValue(-1), err
-				}
-				if result.IsTruthy() {
-					return vm.NumberValue(float64(i)), nil
-				}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		for i := length - 1; i >= 0; i-- {
+			element, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			length := 0
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
+			result, err := vmInstance.CallArgs3(predicate, thisArg, element, vm.NumberValue(float64(i)), thisVal)
+			if err != nil {
+				return vm.NumberValue(-1), err
 			}
-			for i := length - 1; i >= 0; i-- {
-				key := fmt.Sprintf("%d", i)
-				var elem vm.Value = vm.Undefined
-				if v, ok := po.Get(key); ok {
-					elem = v
-				}
-				result, err := vmInstance.Call(predicate, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.NumberValue(-1), err
-				}
-				if result.IsTruthy() {
-					return vm.NumberValue(float64(i)), nil
-				}
+			if result.IsTruthy() {
+				return vm.NumberValue(float64(i)), nil
 			}
 		}
 		return vm.NumberValue(-1), nil
@@ -1540,14 +1514,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.copyWithin called on null or undefined")
 		}
-
-		arr := thisVal.AsArray()
-		if arr == nil {
-			// For array-like objects, return unchanged
-			return thisVal, nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
-		length := arr.Length()
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
 
 		// 3. Let relativeTarget be ? ToIntegerOrInfinity(target).
 		// Note: Must process arguments before any early returns, as they may throw
@@ -1638,16 +1617,30 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// Copy the elements
 		if count > 0 {
+			copyOne := func(i int) error {
+				v, exists, err := arrayLikeGet(vmInstance, thisVal, from+i)
+				if err != nil {
+					return err
+				}
+				if exists {
+					return arrayLikeSet(vmInstance, thisVal, to+i, v)
+				}
+				return arrayLikeDelete(vmInstance, thisVal, to+i)
+			}
 			// Need to handle overlapping regions
 			if from < to && to < from+count {
 				// Copy backwards to avoid overwriting source
 				for i := count - 1; i >= 0; i-- {
-					arr.Set(to+i, arr.Get(from+i))
+					if err := copyOne(i); err != nil {
+						return vm.Undefined, err
+					}
 				}
 			} else {
 				// Copy forwards
 				for i := 0; i < count; i++ {
-					arr.Set(to+i, arr.Get(from+i))
+					if err := copyOne(i); err != nil {
+						return vm.Undefined, err
+					}
 				}
 			}
 		}
@@ -1662,13 +1655,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.fill called on null or undefined")
 		}
-
-		arr := thisVal.AsArray()
-		if arr == nil {
-			return thisVal, nil
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
-		length := arr.Length()
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
 
 		// Get value to fill
 		value := vm.Undefined
@@ -1720,7 +1719,9 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// Fill the array
 		for i := start; i < end; i++ {
-			arr.Set(i, value)
+			if err := arrayLikeSet(vmInstance, thisVal, i, value); err != nil {
+				return vm.Undefined, err
+			}
 		}
 
 		return thisVal, nil
@@ -1728,138 +1729,12 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Array.prototype.flat - flatten nested arrays
 	arrayProto.SetOwnNonEnumerable("flat", vm.NewNativeFunction(0, false, "flat", func(args []vm.Value) (vm.Value, error) {
-		// 1. Let O be ? ToObject(this value).
-		thisVal := vmInstance.GetThis()
-		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
-			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.flat called on null or undefined")
-		}
-
-		// 3. Let depthNum be ? ToIntegerOrInfinity(depth) (default 1)
-		depth := 1
-		if len(args) >= 1 && args[0].Type() != vm.TypeUndefined {
-			var err error
-			depth, err = toIntegerOrInfinityWithVM(vmInstance, args[0])
-			if err != nil {
-				if err == ErrVMUnwinding {
-					return vm.Undefined, nil
-				}
-				return vm.Undefined, err
-			}
-		}
-
-		result := vm.NewArray()
-		resultArr := result.AsArray()
-
-		// Helper function to flatten recursively
-		var flattenInto func(source vm.Value, currentDepth int)
-		flattenInto = func(source vm.Value, currentDepth int) {
-			var length int
-			var getElement func(i int) vm.Value
-
-			if arr := source.AsArray(); arr != nil {
-				length = arr.Length()
-				getElement = func(i int) vm.Value { return arr.Get(i) }
-			} else if po := source.AsPlainObject(); po != nil {
-				if lv, ok := po.Get("length"); ok {
-					length = int(lv.ToFloat())
-				}
-				getElement = func(i int) vm.Value {
-					if v, ok := po.Get(fmt.Sprintf("%d", i)); ok {
-						return v
-					}
-					return vm.Undefined
-				}
-			} else {
-				return
-			}
-
-			for i := 0; i < length; i++ {
-				element := getElement(i)
-				if currentDepth > 0 && element.IsArray() {
-					flattenInto(element, currentDepth-1)
-				} else {
-					resultArr.Append(element)
-				}
-			}
-		}
-
-		flattenInto(thisVal, depth)
-		return result, nil
+		return arrayFlat(vmInstance, args)
 	}))
 
 	// Array.prototype.flatMap - map then flatten by one level
 	arrayProto.SetOwnNonEnumerable("flatMap", vm.NewNativeFunction(1, false, "flatMap", func(args []vm.Value) (vm.Value, error) {
-		// 1. Let O be ? ToObject(this value).
-		thisVal := vmInstance.GetThis()
-		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
-			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.flatMap called on null or undefined")
-		}
-
-		// 3. If IsCallable(mapperFunction) is false, throw a TypeError exception.
-		var mapper vm.Value
-		if len(args) >= 1 {
-			mapper = args[0]
-		} else {
-			mapper = vm.Undefined
-		}
-		if !mapper.IsCallable() {
-			return vm.Undefined, vmInstance.NewTypeError("flatMap mapper is not a function")
-		}
-
-		// Get thisArg (second argument to flatMap)
-		var thisArg vm.Value
-		if len(args) >= 2 {
-			thisArg = args[1]
-		} else {
-			thisArg = vm.Undefined
-		}
-
-		result := vm.NewArray()
-		resultArr := result.AsArray()
-
-		// Get length and iterate
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < arr.Length(); i++ {
-				element := arr.Get(i)
-				mapped, err := vmInstance.Call(mapper, thisArg, []vm.Value{element, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
-				// Flatten by one level
-				if mappedArr := mapped.AsArray(); mappedArr != nil {
-					for j := 0; j < mappedArr.Length(); j++ {
-						resultArr.Append(mappedArr.Get(j))
-					}
-				} else {
-					resultArr.Append(mapped)
-				}
-			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			length := 0
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-			}
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				var elem vm.Value = vm.Undefined
-				if v, ok := po.Get(key); ok {
-					elem = v
-				}
-				mapped, err := vmInstance.Call(mapper, thisArg, []vm.Value{elem, vm.NumberValue(float64(i)), thisVal})
-				if err != nil {
-					return vm.Undefined, err
-				}
-				if mappedArr := mapped.AsArray(); mappedArr != nil {
-					for j := 0; j < mappedArr.Length(); j++ {
-						resultArr.Append(mappedArr.Get(j))
-					}
-				} else {
-					resultArr.Append(mapped)
-				}
-			}
-		}
-
-		return result, nil
+		return arrayFlatMap(vmInstance, args)
 	}))
 
 	// Array.prototype.toSorted - non-mutating sort
@@ -1868,6 +1743,14 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.toSorted called on null or undefined")
+		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
 		// Check comparator if provided
@@ -1879,67 +1762,33 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			}
 		}
 
-		// Create a copy
-		result := vm.NewArray()
-		resultArr := result.AsArray()
-
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < arr.Length(); i++ {
-				resultArr.Append(arr.Get(i))
-			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			length := 0
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-			}
-			for i := 0; i < length; i++ {
-				key := fmt.Sprintf("%d", i)
-				if v, ok := po.Get(key); ok {
-					resultArr.Append(v)
-				} else {
-					resultArr.Append(vm.Undefined)
-				}
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		// ArrayCreate(len) throws before any iteration if len exceeds the
+		// max valid Array length (see checkArrayCreateLength).
+		if err := checkArrayCreateLength(vmInstance, length); err != nil {
+			return vm.Undefined, err
 		}
 
-		// Sort the copy using the same logic as sort
-		n := resultArr.Length()
-		if n <= 1 {
-			return result, nil
-		}
-
-		// Simple insertion sort for stability
-		for i := 1; i < n; i++ {
-			key := resultArr.Get(i)
-			j := i - 1
-			for j >= 0 {
-				cmp := 0
-				if comparator.IsCallable() {
-					res, err := vmInstance.Call(comparator, vm.Undefined, []vm.Value{resultArr.Get(j), key})
-					if err != nil {
-						return vm.Undefined, err
-					}
-					cmp = int(res.ToFloat())
-				} else {
-					// Default string comparison
-					a := resultArr.Get(j).ToString()
-					b := key.ToString()
-					if a > b {
-						cmp = 1
-					} else if a < b {
-						cmp = -1
-					}
-				}
-				if cmp <= 0 {
-					break
-				}
-				resultArr.Set(j+1, resultArr.Get(j))
-				j--
+		// SortIndexedProperties(O, len, SortCompare, read-through-holes).
+		items := make([]vm.Value, 0, length)
+		for i := 0; i < length; i++ {
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-			resultArr.Set(j+1, key)
+			items = append(items, v)
 		}
-
-		return result, nil
+		sorted, err := sortValues(vmInstance, items, comparator)
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		}
+		return vm.NewArrayWithArgs(sorted), nil
 	}))
 
 	// Array.prototype.toSpliced - non-mutating splice
@@ -1949,15 +1798,24 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.toSpliced called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// Get source length
-		var sourceLength int
-		if arr := thisVal.AsArray(); arr != nil {
-			sourceLength = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				sourceLength = int(lv.ToFloat())
-			}
+		sourceLength, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		// ArrayCreate(len) throws before any iteration if len exceeds the
+		// max valid Array length (see checkArrayCreateLength).
+		if err := checkArrayCreateLength(vmInstance, sourceLength); err != nil {
+			return vm.Undefined, err
 		}
 
 		// Parse start argument (? ToIntegerOrInfinity)
@@ -2015,21 +1873,13 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		result := vm.NewArray()
 		resultArr := result.AsArray()
 
-		// Helper to get element
-		getElement := func(i int) vm.Value {
-			if arr := thisVal.AsArray(); arr != nil {
-				return arr.Get(i)
-			} else if po := thisVal.AsPlainObject(); po != nil {
-				if v, ok := po.Get(fmt.Sprintf("%d", i)); ok {
-					return v
-				}
-			}
-			return vm.Undefined
-		}
-
 		// Copy elements before start
 		for i := 0; i < actualStart; i++ {
-			resultArr.Append(getElement(i))
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			resultArr.Append(v)
 		}
 
 		// Insert new elements
@@ -2039,7 +1889,11 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// Copy remaining elements after deleted section
 		for i := actualStart + actualDeleteCount; i < sourceLength; i++ {
-			resultArr.Append(getElement(i))
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			resultArr.Append(v)
 		}
 
 		return result, nil
@@ -2052,15 +1906,24 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.with called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// Get length
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		// ArrayCreate(len) throws before any iteration if len exceeds the
+		// max valid Array length (see checkArrayCreateLength).
+		if err := checkArrayCreateLength(vmInstance, length); err != nil {
+			return vm.Undefined, err
 		}
 
 		// 3. Let relativeIndex be ? ToIntegerOrInfinity(index).
@@ -2097,27 +1960,16 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		result := vm.NewArray()
 		resultArr := result.AsArray()
 
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := 0; i < length; i++ {
-				if i == actualIndex {
-					resultArr.Append(value)
-				} else {
-					resultArr.Append(arr.Get(i))
-				}
+		for i := 0; i < length; i++ {
+			if i == actualIndex {
+				resultArr.Append(value)
+				continue
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := 0; i < length; i++ {
-				if i == actualIndex {
-					resultArr.Append(value)
-				} else {
-					key := fmt.Sprintf("%d", i)
-					if v, ok := po.Get(key); ok {
-						resultArr.Append(v)
-					} else {
-						resultArr.Append(vm.Undefined)
-					}
-				}
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
+			resultArr.Append(v)
 		}
 
 		return result, nil
@@ -2130,34 +1982,36 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Array.prototype.toReversed called on null or undefined")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 
 		// Get length
-		var length int
-		if arr := thisVal.AsArray(); arr != nil {
-			length = arr.Length()
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			if lv, ok := po.Get("length"); ok {
-				length = int(lv.ToFloat())
-			}
+		length, err := arrayLikeLength(vmInstance, thisVal)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		// ArrayCreate(len) throws before any iteration if len exceeds the
+		// max valid Array length (see checkArrayCreateLength).
+		if err := checkArrayCreateLength(vmInstance, length); err != nil {
+			return vm.Undefined, err
 		}
 
 		// Create reversed copy
 		result := vm.NewArray()
 		resultArr := result.AsArray()
 
-		if arr := thisVal.AsArray(); arr != nil {
-			for i := length - 1; i >= 0; i-- {
-				resultArr.Append(arr.Get(i))
+		for i := length - 1; i >= 0; i-- {
+			v, _, err := arrayLikeGet(vmInstance, thisVal, i)
+			if err != nil {
+				return vm.Undefined, err
 			}
-		} else if po := thisVal.AsPlainObject(); po != nil {
-			for i := length - 1; i >= 0; i-- {
-				key := fmt.Sprintf("%d", i)
-				if v, ok := po.Get(key); ok {
-					resultArr.Append(v)
-				} else {
-					resultArr.Append(vm.Undefined)
-				}
-			}
+			resultArr.Append(v)
 		}
 
 		return result, nil
@@ -2186,13 +2040,19 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		case len(args) == 0:
 			result = vm.NewArray()
 		case len(args) == 1 && args[0].IsNumber():
-			length := int(args[0].ToFloat())
-			if length < 0 {
-				result = vm.NewArray() // Should throw RangeError in real JS
-			} else {
-				result = vm.NewArray()
-				result.AsArray().SetLength(length)
+			// Per spec (23.1.1.1), the single-number-argument form requires
+			// an exact array index: a non-negative integer that fits in the
+			// ArrayCreate bound. Anything else - negative, fractional, or
+			// >= 2^32 - throws RangeError rather than silently truncating
+			// or (for a huge length) hanging the process on the eventual
+			// element loop some other method would run over it.
+			lengthFloat := args[0].ToFloat()
+			length := int(lengthFloat)
+			if lengthFloat < 0 || float64(length) != lengthFloat || length > maxArrayLength {
+				return vm.Undefined, vmInstance.NewRangeError("Invalid array length")
 			}
+			result = vm.NewArray()
+			result.AsArray().SetLength(length)
 		default:
 			result = vm.NewArrayWithArgs(args)
 		}
@@ -2204,26 +2064,18 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	})
 
 	// Add prototype property
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(arrayProto))
+	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(arrayProto))
 
 	// Add static methods
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("isArray", vm.NewNativeFunction(1, false, "isArray", func(args []vm.Value) (vm.Value, error) {
 		if len(args) < 1 {
 			return vm.BooleanValue(false), nil
 		}
-		arg := args[0]
-		// Check if it's an Array type
-		if arg.Type() == vm.TypeArray {
-			return vm.BooleanValue(true), nil
+		isArr, err := isArraySpec(vmInstance, args[0])
+		if err != nil {
+			return vm.Undefined, err
 		}
-		// Per ECMAScript, Array.prototype is an Array exotic object and isArray should return true
-		// Check if arg is the Array.prototype object
-		if arg.IsObject() && vmInstance.ArrayPrototype.IsObject() {
-			if arg.AsPlainObject() == vmInstance.ArrayPrototype.AsPlainObject() {
-				return vm.BooleanValue(true), nil
-			}
-		}
-		return vm.BooleanValue(false), nil
+		return vm.BooleanValue(isArr), nil
 	}))
 
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("from", vm.NewNativeFunction(1, false, "from", func(args []vm.Value) (vm.Value, error) {
@@ -2253,16 +2105,47 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			thisArg = args[2]
 		}
 
+		// A constructor this value other than %Array% (a subclass, a custom
+		// constructor) builds the result itself.
+		if c := vmInstance.GetThis(); !c.Is(ctorWithProps) && vmInstance.IsConstructor(c) {
+			return arrayFromConstructor(vmInstance, c, arrayLike, mapFn, thisArg)
+		}
+
 		// If it's already an array, create a shallow copy
 		if arrayLike.Type() == vm.TypeArray {
 			sourceArray := arrayLike.AsArray()
 			result := vm.NewArray()
 			for i := 0; i < sourceArray.Length(); i++ {
-				element := sourceArray.Get(i)
+				// Read each source index through arrayLikeGet rather than
+				// sourceArray.Get(i) directly: Get(i) only ever reads the
+				// raw backing slot, but an own accessor property (get/set
+				// installed via Object.defineProperty, at any index)
+				// must have its getter invoked instead - exactly the
+				// accessor-first-then-raw-element precedence arrayLikeGet
+				// already uses for every other generic Array.prototype
+				// method (forEach/map/filter/...), and the same gap the
+				// array spread fix (extractSpreadArguments, pkg/vm/vm.go)
+				// closed for `[...arr]`. Both files live in package
+				// builtins, so arrayLikeGet can be called directly here
+				// rather than duplicating its accessor-check logic.
+				//
+				// A getter is arbitrary script and can shrink the array's
+				// own backing storage mid-loop (`sourceArray.length = 0`,
+				// `.pop()`, ...): arrayLikeGet's non-accessor fallback
+				// goes through ArrayObject.Get, which bounds-checks
+				// against the live elements slice on every call, and the
+				// loop condition itself re-reads sourceArray.Length()
+				// every iteration - so a shrink is observed immediately
+				// (as Undefined for an invalidated index, or the loop
+				// simply ending early) instead of risking a stale read.
+				element, _, err := arrayLikeGet(vmInstance, arrayLike, i)
+				if err != nil {
+					return vm.NewArray(), err
+				}
 				// Apply mapping function if provided
 				if mapFn.Type() != vm.TypeUndefined {
 					vmInstance.EnterHelperCall()
-					mapped, err := vmInstance.Call(mapFn, thisArg, []vm.Value{element, vm.NumberValue(float64(i))})
+					mapped, err := vmInstance.CallArgs2(mapFn, thisArg, element, vm.NumberValue(float64(i)))
 					vmInstance.ExitHelperCall()
 					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
 						return vm.NewArray(), nil
@@ -2355,7 +2238,7 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 				// Apply mapping function if provided
 				if mapFn.Type() != vm.TypeUndefined {
 					vmInstance.EnterHelperCall()
-					mapped, mapErr := vmInstance.Call(mapFn, thisArg, []vm.Value{value, vm.NumberValue(float64(index))})
+					mapped, mapErr := vmInstance.CallArgs2(mapFn, thisArg, value, vm.NumberValue(float64(index)))
 					vmInstance.ExitHelperCall()
 					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
 						return vm.NewArray(), nil
@@ -2379,11 +2262,14 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 				length := int(lengthVal.ToFloat())
 				result := vm.NewArray()
 				for i := 0; i < length; i++ {
+					if err := pollCancelled(vmInstance, i); err != nil {
+						return vm.Undefined, err
+					}
 					element, _ := vmInstance.GetProperty(arrayLike, fmt.Sprintf("%d", i))
 					// Apply mapping function if provided
 					if mapFn.Type() != vm.TypeUndefined {
 						vmInstance.EnterHelperCall()
-						mapped, mapErr := vmInstance.Call(mapFn, thisArg, []vm.Value{element, vm.NumberValue(float64(i))})
+						mapped, mapErr := vmInstance.CallArgs2(mapFn, thisArg, element, vm.NumberValue(float64(i)))
 						vmInstance.ExitHelperCall()
 						if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
 							return vm.NewArray(), nil
@@ -2440,7 +2326,7 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			if A.IsArray() {
 				arr := A.AsArray()
 				arr.Set(k, kValue)
-			} else if A.IsObject() {
+			} else if A.Type() == vm.TypeObject {
 				po := A.AsPlainObject()
 				// Check if we can create/update this property
 				// CreateDataPropertyOrThrow fails if:
@@ -2462,7 +2348,7 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// 8. Perform ? Set(A, "length", len, true).
 		if A.IsArray() {
 			// Already set by Set
-		} else if A.IsObject() {
+		} else if A.Type() == vm.TypeObject {
 			po := A.AsPlainObject()
 			lengthVal := vm.NumberValue(float64(len))
 			// Check if there's a setter for "length" and call it
@@ -2482,395 +2368,13 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Array.fromAsync ( asyncItems [ , mapfn [ , thisArg ] ] )
 	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("fromAsync", vm.NewNativeFunction(1, false, "fromAsync", func(args []vm.Value) (vm.Value, error) {
-		// Get asyncItems
-		var asyncItems vm.Value = vm.Undefined
-		if len(args) > 0 {
-			asyncItems = args[0]
-		}
-
-		// Check if asyncItems is undefined or null
-		if asyncItems.Type() == vm.TypeUndefined || asyncItems.Type() == vm.TypeNull {
-			// Return a rejected promise with TypeError
-			reason := vmInstance.NewTypeError("Cannot convert undefined or null to object")
-			return vmInstance.NewRejectedPromise(vm.NewString(reason.Error())), nil
-		}
-
-		// Get mapfn (optional)
-		var mapfn vm.Value = vm.Undefined
-		if len(args) > 1 {
-			mapfn = args[1]
-		}
-
-		// Get thisArg (optional)
-		var thisArg vm.Value = vm.Undefined
-		if len(args) > 2 {
-			thisArg = args[2]
-		}
-
-		// If mapfn is not undefined and not callable, throw TypeError
-		if mapfn.Type() != vm.TypeUndefined && !mapfn.IsCallable() {
-			reason := vmInstance.NewTypeError(fmt.Sprintf("%s is not a function", mapfn.Type().String()))
-			return vmInstance.NewRejectedPromise(vm.NewString(reason.Error())), nil
-		}
-
-		// Get C (the this value - for subclass support)
-		C := vmInstance.GetThis()
-
-		// Create the promise that will be returned
-		// We need to set up async iteration or array-like processing
-		// This is done inside a promise executor
-
-		// Create pending promise and resolve/reject functions
-		promise := vmInstance.NewPendingPromise()
-		promiseObj := promise.AsPromise()
-
-		// Helper function to resolve the promise with the result array
-		resolveWithArray := func(arr vm.Value) {
-			vmInstance.ResolvePromise(promiseObj, arr)
-		}
-
-		// Helper function to reject the promise
-		rejectWithError := func(err error) {
-			vmInstance.RejectPromise(promiseObj, vm.NewString(err.Error()))
-		}
-
-		// Start async processing
-		rt := vmInstance.GetAsyncRuntime()
-		rt.ScheduleMicrotask(func() {
-			// Try to get async iterator first
-			var iteratorMethod vm.Value = vm.Undefined
-			var usingAsyncIterator bool = false
-
-			// Check for Symbol.asyncIterator using the VM's GetSymbolProperty
-			if method, ok := vmInstance.GetSymbolProperty(asyncItems, SymbolAsyncIterator); ok && method.IsCallable() {
-				iteratorMethod = method
-				usingAsyncIterator = true
+		argAt := func(i int) vm.Value {
+			if i < len(args) {
+				return args[i]
 			}
-
-			// If no async iterator, check for sync iterator
-			if iteratorMethod.Type() == vm.TypeUndefined || !iteratorMethod.IsCallable() {
-				usingAsyncIterator = false
-				if method, ok := vmInstance.GetSymbolProperty(asyncItems, SymbolIterator); ok && method.IsCallable() {
-					iteratorMethod = method
-				}
-			}
-
-			// Create result array using constructor if appropriate
-			var A vm.Value
-			if C.IsCallable() && vmInstance.IsConstructor(C) {
-				// Use the constructor
-				result, err := vmInstance.Construct(C, []vm.Value{vm.NumberValue(0)})
-				if err != nil {
-					rejectWithError(err)
-					return
-				}
-				A = result
-			} else {
-				A = vm.NewArray()
-			}
-
-			// Process using iterator or array-like
-			if iteratorMethod.IsCallable() {
-				// Use iterator
-				iterator, err := vmInstance.Call(iteratorMethod, asyncItems, []vm.Value{})
-				if err != nil {
-					rejectWithError(err)
-					return
-				}
-
-				// Get next method - handle different iterator types
-				var nextMethod vm.Value = vm.Undefined
-
-				// For plain objects, use GetProperty
-				if iterator.Type() == vm.TypeObject {
-					nextMethod, err = vmInstance.GetProperty(iterator, "next")
-					if err != nil {
-						rejectWithError(err)
-						return
-					}
-				} else if iterator.Type() == vm.TypeGenerator {
-					// For generators, get from GeneratorPrototype
-					if vmInstance.GeneratorPrototype.Type() != vm.TypeUndefined {
-						proto := vmInstance.GeneratorPrototype.AsPlainObject()
-						if proto != nil {
-							if m, ok := proto.Get("next"); ok {
-								nextMethod = m
-							}
-						}
-					}
-				} else if iterator.Type() == vm.TypeAsyncGenerator {
-					// For async generators, get from AsyncGeneratorPrototype
-					if vmInstance.AsyncGeneratorPrototype.Type() != vm.TypeUndefined {
-						proto := vmInstance.AsyncGeneratorPrototype.AsPlainObject()
-						if proto != nil {
-							if m, ok := proto.Get("next"); ok {
-								nextMethod = m
-							}
-						}
-					}
-				}
-
-				if !nextMethod.IsCallable() {
-					rejectWithError(errors.New("iterator.next is not a function"))
-					return
-				}
-
-				// Iterate asynchronously
-				k := 0
-				var iterateNext func()
-				iterateNext = func() {
-					// Call next()
-					nextResult, err := vmInstance.Call(nextMethod, iterator, []vm.Value{})
-					if err != nil {
-						rejectWithError(err)
-						return
-					}
-
-					// Handle async iterator (nextResult might be a promise)
-					var handleNextResult func(result vm.Value)
-					handleNextResult = func(result vm.Value) {
-						// Get done and value
-						var done bool = false
-						var value vm.Value = vm.Undefined
-
-						if result.IsObject() {
-							obj := result.AsPlainObject()
-							if obj != nil {
-								if doneVal, ok := obj.GetOwn("done"); ok {
-									done = doneVal.IsTruthy()
-								}
-								if v, ok := obj.GetOwn("value"); ok {
-									value = v
-								}
-							}
-						}
-
-						if done {
-							// Set length and resolve
-							if A.IsArray() {
-								// Length is automatically updated for arrays
-							} else if A.IsObject() {
-								A.AsPlainObject().SetOwn("length", vm.NumberValue(float64(k)))
-							}
-							resolveWithArray(A)
-							return
-						}
-
-						// For async iterator, the value might be a promise
-						var handleValue func(val vm.Value)
-						handleValue = func(val vm.Value) {
-							// Apply mapfn if present
-							var mappedValue vm.Value = val
-							if mapfn.IsCallable() {
-								result, err := vmInstance.Call(mapfn, thisArg, []vm.Value{val, vm.NumberValue(float64(k))})
-								if err != nil {
-									rejectWithError(err)
-									return
-								}
-								mappedValue = result
-							}
-
-							// If mappedValue is a promise, wait for it
-							if mappedValue.Type() == vm.TypePromise {
-								mp := mappedValue.AsPromise()
-								if mp != nil && mp.State == vm.PromisePending {
-									vmInstance.AddPromiseReaction(mappedValue, true, func(v vm.Value) {
-										// Add to result array
-										if A.IsArray() {
-											A.AsArray().Set(k, v)
-										} else if A.IsObject() {
-											A.AsPlainObject().SetOwn(fmt.Sprintf("%d", k), v)
-										}
-										k++
-										iterateNext()
-									})
-									vmInstance.AddPromiseReaction(mappedValue, false, func(r vm.Value) {
-										rejectWithError(errors.New(r.ToString()))
-									})
-									return
-								} else if mp != nil && mp.State == vm.PromiseFulfilled {
-									mappedValue = mp.Result
-								} else if mp != nil && mp.State == vm.PromiseRejected {
-									rejectWithError(errors.New(mp.Result.ToString()))
-									return
-								}
-							}
-
-							// Add to result array
-							if A.IsArray() {
-								A.AsArray().Set(k, mappedValue)
-							} else if A.IsObject() {
-								A.AsPlainObject().SetOwn(fmt.Sprintf("%d", k), mappedValue)
-							}
-							k++
-							rt.ScheduleMicrotask(iterateNext)
-						}
-
-						// If value is a promise (for sync iterator with promise elements), wait for it
-						if value.Type() == vm.TypePromise {
-							vp := value.AsPromise()
-							if vp != nil && vp.State == vm.PromisePending {
-								vmInstance.AddPromiseReaction(value, true, handleValue)
-								vmInstance.AddPromiseReaction(value, false, func(r vm.Value) {
-									rejectWithError(errors.New(r.ToString()))
-								})
-								return
-							} else if vp != nil && vp.State == vm.PromiseFulfilled {
-								value = vp.Result
-							} else if vp != nil && vp.State == vm.PromiseRejected {
-								rejectWithError(errors.New(vp.Result.ToString()))
-								return
-							}
-						}
-						handleValue(value)
-					}
-
-					// If nextResult is a promise (async iterator), wait for it
-					if usingAsyncIterator && nextResult.Type() == vm.TypePromise {
-						np := nextResult.AsPromise()
-						if np != nil && np.State == vm.PromisePending {
-							vmInstance.AddPromiseReaction(nextResult, true, handleNextResult)
-							vmInstance.AddPromiseReaction(nextResult, false, func(r vm.Value) {
-								rejectWithError(errors.New(r.ToString()))
-							})
-							return
-						} else if np != nil && np.State == vm.PromiseFulfilled {
-							nextResult = np.Result
-						} else if np != nil && np.State == vm.PromiseRejected {
-							rejectWithError(errors.New(np.Result.ToString()))
-							return
-						}
-					}
-					handleNextResult(nextResult)
-				}
-
-				iterateNext()
-			} else {
-				// Array-like: use length property
-				var length int = 0
-
-				if asyncItems.IsArray() {
-					length = asyncItems.AsArray().Length()
-				} else if asyncItems.IsObject() {
-					obj := asyncItems.AsPlainObject()
-					if obj != nil {
-						if lenVal, ok := obj.GetOwn("length"); ok {
-							length = int(lenVal.ToFloat())
-						}
-					}
-				} else {
-					// For primitives, treat as empty
-					resolveWithArray(A)
-					return
-				}
-
-				if length == 0 {
-					resolveWithArray(A)
-					return
-				}
-
-				// Process array-like elements
-				k := 0
-				var processNext func()
-				processNext = func() {
-					if k >= length {
-						// Set length and resolve
-						if A.IsArray() {
-							// Length is auto-updated
-						} else if A.IsObject() {
-							A.AsPlainObject().SetOwn("length", vm.NumberValue(float64(k)))
-						}
-						resolveWithArray(A)
-						return
-					}
-
-					// Get element at k
-					var kValue vm.Value = vm.Undefined
-					if asyncItems.IsArray() {
-						kValue = asyncItems.AsArray().Get(k)
-					} else if asyncItems.IsObject() {
-						obj := asyncItems.AsPlainObject()
-						if obj != nil {
-							if v, ok := obj.GetOwn(fmt.Sprintf("%d", k)); ok {
-								kValue = v
-							}
-						}
-					}
-
-					// Handle the value (might be a promise)
-					var handleKValue func(val vm.Value)
-					handleKValue = func(val vm.Value) {
-						// Apply mapfn if present
-						var mappedValue vm.Value = val
-						if mapfn.IsCallable() {
-							result, err := vmInstance.Call(mapfn, thisArg, []vm.Value{val, vm.NumberValue(float64(k))})
-							if err != nil {
-								rejectWithError(err)
-								return
-							}
-							mappedValue = result
-						}
-
-						// If mappedValue is a promise, wait for it
-						if mappedValue.Type() == vm.TypePromise {
-							mp := mappedValue.AsPromise()
-							if mp != nil && mp.State == vm.PromisePending {
-								vmInstance.AddPromiseReaction(mappedValue, true, func(v vm.Value) {
-									// Add to result array
-									if A.IsArray() {
-										A.AsArray().Set(k, v)
-									} else if A.IsObject() {
-										A.AsPlainObject().SetOwn(fmt.Sprintf("%d", k), v)
-									}
-									k++
-									processNext()
-								})
-								vmInstance.AddPromiseReaction(mappedValue, false, func(r vm.Value) {
-									rejectWithError(errors.New(r.ToString()))
-								})
-								return
-							} else if mp != nil && mp.State == vm.PromiseFulfilled {
-								mappedValue = mp.Result
-							} else if mp != nil && mp.State == vm.PromiseRejected {
-								rejectWithError(errors.New(mp.Result.ToString()))
-								return
-							}
-						}
-
-						// Add to result array
-						if A.IsArray() {
-							A.AsArray().Set(k, mappedValue)
-						} else if A.IsObject() {
-							A.AsPlainObject().SetOwn(fmt.Sprintf("%d", k), mappedValue)
-						}
-						k++
-						rt.ScheduleMicrotask(processNext)
-					}
-
-					// If kValue is a promise, wait for it
-					if kValue.Type() == vm.TypePromise {
-						kp := kValue.AsPromise()
-						if kp != nil && kp.State == vm.PromisePending {
-							vmInstance.AddPromiseReaction(kValue, true, handleKValue)
-							vmInstance.AddPromiseReaction(kValue, false, func(r vm.Value) {
-								rejectWithError(errors.New(r.ToString()))
-							})
-							return
-						} else if kp != nil && kp.State == vm.PromiseFulfilled {
-							kValue = kp.Result
-						} else if kp != nil && kp.State == vm.PromiseRejected {
-							rejectWithError(errors.New(kp.Result.ToString()))
-							return
-						}
-					}
-					handleKValue(kValue)
-				}
-
-				processNext()
-			}
-		})
-
-		return promise, nil
+			return vm.Undefined
+		}
+		return arrayFromAsync(vmInstance, vmInstance.GetThis(), argAt(0), argAt(1), argAt(2)), nil
 	}))
 
 	// Array.prototype.values() - returns iterator yielding values
@@ -2879,6 +2383,14 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
+		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 
 		// First check for array type (AsArray() panics on wrong type, so check type first)
@@ -2892,13 +2404,15 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return createArgumentsIterator(vmInstance, argsObj), nil
 		}
 
-		// Handle generic array-like objects with length property
+		// Handle generic array-like objects with length property (Map/Set,
+		// TypedArray, Proxy, boxed primitives, ...) - arrayLikeLength returns
+		// 0 for anything with no "length" property rather than erroring, so
+		// this covers exactly the same "has a length property" test the old
+		// PlainObject-only check did, without panicking on anything that
+		// isn't a plain Object.
 		if thisVal.IsObject() {
-			obj := thisVal.AsPlainObject()
-			if obj != nil {
-				if lenVal, ok := obj.GetOwn("length"); ok && lenVal.IsNumber() {
-					return createArrayLikeIterator(vmInstance, thisVal), nil
-				}
+			if _, err := arrayLikeLength(vmInstance, thisVal); err == nil {
+				return createArrayLikeIterator(vmInstance, thisVal), nil
 			}
 		}
 
@@ -2911,11 +2425,24 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	w, e, c := true, false, true // writable, not enumerable, configurable
 	arrayProto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolIterator), valuesFn, &w, &e, &c)
 
+	// Record the canonical values/[Symbol.iterator] so the compiler's
+	// array-destructuring fast path (OpArrayDestructFastCheck) can identity-check
+	// against it and skip the iterator protocol for pristine arrays.
+	vmInstance.ArrayValuesIterator = valuesFn
+
 	// Array.prototype.keys() - returns iterator yielding indices
 	keysFn := vm.NewNativeFunction(0, false, "keys", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
+		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
 		}
 		return createArrayKeysIterator(vmInstance, thisVal), nil
 	})
@@ -2927,26 +2454,25 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if thisVal.Type() == vm.TypeUndefined || thisVal.Type() == vm.TypeNull {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot convert undefined or null to object")
 		}
+		if !thisVal.IsObject() && !thisVal.IsCallable() {
+			// ToObject(this value): a primitive receiver is boxed.
+			boxed, terr := vmInstance.ToObject(thisVal)
+			if terr != nil {
+				return vm.Undefined, terr
+			}
+			thisVal = boxed
+		}
 		return createArrayEntriesIterator(vmInstance, thisVal), nil
 	})
 	arrayProto.SetOwnNonEnumerable("entries", entriesFn)
 
-	// Add Symbol.asyncIterator implementation for arrays (for await...of support)
-	// This wraps the sync iterator in an async iterator (returns promises)
-	asyncIterFn := vm.NewNativeFunction(0, false, "[Symbol.asyncIterator]", func(args []vm.Value) (vm.Value, error) {
-		thisArray := vmInstance.GetThis().AsArray()
-		if thisArray == nil {
-			return vm.Undefined, nil
-		}
-
-		// Create an async array iterator object (wraps sync iterator)
-		return createAsyncArrayIterator(vmInstance, thisArray), nil
-	})
-	// Make it writable and configurable like standard JavaScript
-	w2, e2, c2 := true, false, true
-	arrayProto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolAsyncIterator), asyncIterFn, &w2, &e2, &c2)
-
 	arrayCtor := ctorWithProps
+	// %Array% of this realm: ArraySpeciesCreate recognises another realm's
+	// %Array% through GetFunctionRealm and this intrinsic slot.
+	vmInstance.ArrayConstructor = arrayCtor
+	if arrayCtor.Type() == vm.TypeNativeFunctionWithProps && vmInstance.CurrentRealm() != nil {
+		arrayCtor.AsNativeFunctionWithProps().HomeRealm = vmInstance.CurrentRealm()
+	}
 
 	// Set constructor property on Array.prototype to point to Array constructor
 	arrayProto.SetOwnNonEnumerable("constructor", arrayCtor)
@@ -2982,6 +2508,8 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Set Array prototype in VM
 	vmInstance.ArrayPrototype = vm.NewValueFromPlainObject(arrayProto)
 
+	defineSpeciesAccessor(vmInstance, arrayCtor.AsNativeFunctionWithProps().Properties)
+
 	// Register Array constructor as global
 	return ctx.DefineGlobal("Array", arrayCtor)
 }
@@ -2993,14 +2521,63 @@ func (a *ArrayInitializer) InitRuntime(ctx *RuntimeContext) error {
 // shared index.
 func makeBuiltinIterNext(vmInstance *vm.VM, state *vm.BuiltinIterState) vm.Value {
 	nextFn := vm.NewNativeFunction(0, false, "next", func(args []vm.Value) (vm.Value, error) {
+		// StepVM (not the plain Step) so an own accessor property on the
+		// source array (IterKindArrayValues/ArrayEntries) has its getter
+		// called instead of reading the raw backing slot - see StepVM's own
+		// comment. A throwing getter propagates as this native call's error,
+		// exactly like a thrown exception from a real accessor read anywhere
+		// else the VM calls into script.
+		var v vm.Value
+		var done bool
+		var err error
+		if state.LikeSrc.Type() != vm.TypeUndefined {
+			v, done, err = stepArrayLike(vmInstance, state)
+		} else {
+			v, done, err = state.StepVM(vmInstance)
+		}
+		if err != nil {
+			return vm.Undefined, err
+		}
 		result := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-		v, done := state.Step()
-		result.SetOwnNonEnumerable("value", v)
-		result.SetOwnNonEnumerable("done", vm.BooleanValue(done))
+		result.SetOwn("value", v)
+		result.SetOwn("done", vm.BooleanValue(done))
 		return vm.NewValueFromPlainObject(result), nil
 	})
 	nextFn.AsNativeFunction().IterState = state
 	return nextFn
+}
+
+// stepArrayLike is %ArrayIteratorPrototype%.next over a non-array source:
+// LengthOfArrayLike and each element are read with full [[Get]] (getters,
+// prototype chain, proxies), re-read on every step.
+func stepArrayLike(vmInstance *vm.VM, st *vm.BuiltinIterState) (vm.Value, bool, error) {
+	if st.Exhausted {
+		return vm.Undefined, true, nil
+	}
+	n, err := arrayLikeLength(vmInstance, st.LikeSrc)
+	if err != nil {
+		return vm.Undefined, false, err
+	}
+	if st.Index >= n {
+		st.Exhausted = true
+		return vm.Undefined, true, nil
+	}
+	idx := st.Index
+	st.Index++
+	if st.Kind == vm.IterKindArrayKeys {
+		return vm.NumberValue(float64(idx)), false, nil
+	}
+	elem, _, err := arrayLikeGet(vmInstance, st.LikeSrc, idx)
+	if err != nil {
+		return vm.Undefined, false, err
+	}
+	if st.Kind == vm.IterKindArrayEntries {
+		pair := vm.NewArray()
+		pair.AsArray().Append(vm.NumberValue(float64(idx)))
+		pair.AsArray().Append(elem)
+		return pair, false, nil
+	}
+	return elem, false, nil
 }
 
 // createArrayIterator creates an iterator object for array iteration
@@ -3047,7 +2624,7 @@ func createArrayLikeIterator(vmInstance *vm.VM, arrayLike vm.Value) vm.Value {
 	iterator := vm.NewObject(vmInstance.ArrayIteratorPrototype).AsPlainObject()
 	iteratorVal := vm.NewValueFromPlainObject(iterator)
 
-	state := &vm.BuiltinIterState{Kind: vm.IterKindLikeValues, Like: arrayLike.AsPlainObject()}
+	state := &vm.BuiltinIterState{Kind: vm.IterKindLikeValues, Like: asPlainObjectOrNil(arrayLike), LikeSrc: arrayLike}
 	iterator.SetOwnNonEnumerable("next", makeBuiltinIterNext(vmInstance, state))
 
 	// Add [Symbol.iterator] that returns the iterator itself
@@ -3069,7 +2646,8 @@ func createArrayKeysIterator(vmInstance *vm.VM, arrayLike vm.Value) vm.Value {
 	if arrayLike.Type() == vm.TypeArray {
 		state.Arr = arrayLike.AsArray()
 	} else {
-		state.Like = arrayLike.AsPlainObject() // nil-safe: nil source iterates as length 0
+		state.Like = asPlainObjectOrNil(arrayLike)
+		state.LikeSrc = arrayLike
 	}
 	iterator.SetOwnNonEnumerable("next", makeBuiltinIterNext(vmInstance, state))
 
@@ -3092,7 +2670,8 @@ func createArrayEntriesIterator(vmInstance *vm.VM, arrayLike vm.Value) vm.Value 
 	if arrayLike.Type() == vm.TypeArray {
 		state.Arr = arrayLike.AsArray()
 	} else {
-		state.Like = arrayLike.AsPlainObject() // nil-safe: nil source iterates as length 0
+		state.Like = asPlainObjectOrNil(arrayLike)
+		state.LikeSrc = arrayLike
 	}
 	iterator.SetOwnNonEnumerable("next", makeBuiltinIterNext(vmInstance, state))
 
@@ -3104,40 +2683,6 @@ func createArrayEntriesIterator(vmInstance *vm.VM, arrayLike vm.Value) vm.Value 
 	iterator.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolIterator), iterSelfFn, &w, &e, &c)
 
 	return iteratorVal
-}
-
-// createAsyncArrayIterator creates an async iterator object for array iteration
-// This wraps array iteration to return promises (for await...of support)
-func createAsyncArrayIterator(vmInstance *vm.VM, array *vm.ArrayObject) vm.Value {
-	// Create iterator object inheriting from Object.prototype
-	iterator := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-
-	// Iterator state: current index
-	currentIndex := 0
-
-	// Add next() method to iterator - returns Promise<{value, done}>
-	iterator.SetOwnNonEnumerable("next", vm.NewNativeFunction(0, false, "next", func(args []vm.Value) (vm.Value, error) {
-		// Create iterator result object {value, done}
-		result := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-
-		if currentIndex >= array.Length() {
-			// Iterator is exhausted
-			result.SetOwnNonEnumerable("value", vm.Undefined)
-			result.SetOwnNonEnumerable("done", vm.BooleanValue(true))
-		} else {
-			// Return current element and advance
-			val := array.Get(currentIndex)
-			result.SetOwnNonEnumerable("value", val)
-			result.SetOwnNonEnumerable("done", vm.BooleanValue(false))
-			currentIndex++
-		}
-
-		// Wrap result in a resolved promise (async iterator protocol)
-		resultVal := vm.NewValueFromPlainObject(result)
-		return vmInstance.NewResolvedPromise(resultVal), nil
-	}))
-
-	return vm.NewValueFromPlainObject(iterator)
 }
 
 // Helper methods for creating generic array method types
@@ -3173,4 +2718,39 @@ func (a *ArrayInitializer) createGenericMapMethod(tParam *types.TypeParameter) t
 		TypeParameters: []*types.TypeParameter{tParam, uParam},
 		Body:           methodType,
 	}
+}
+
+// localeStringOfElements joins Invoke(element, "toLocaleString", «locales,
+// options») with ",", null and undefined elements contributing "".
+func localeStringOfElements(vmInstance *vm.VM, length int, get func(int) (vm.Value, error), locales, options vm.Value) (vm.Value, error) {
+	var sb strings.Builder
+	for i := 0; i < length; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		elem, err := get(i)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if elem.Type() == vm.TypeUndefined || elem.Type() == vm.TypeNull {
+			continue
+		}
+		fn, err := vmInstance.GetProperty(elem, "toLocaleString")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if !fn.IsCallable() {
+			return vm.Undefined, vmInstance.NewTypeError("toLocaleString is not a function")
+		}
+		res, err := vmInstance.Call(fn, elem, []vm.Value{locales, options})
+		if err != nil {
+			return vm.Undefined, err
+		}
+		s, err := getStringValueWithVM(vmInstance, res)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		sb.WriteString(s)
+	}
+	return vm.NewString(sb.String()), nil
 }

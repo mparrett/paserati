@@ -39,16 +39,17 @@ func benchGetOwn(b *testing.B, fieldCount int, accessPattern string) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
 	var sink Value
 	var found bool
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		sink, found = obj.GetOwn(lookup(i))
 	}
-	// (*PlainObject).GetOwn costs 179 against an inline budget of 80, so the
-	// call survives today — but (*ArrayObject).GetOwn crossed that same budget
-	// (73 -> 84) inside the window this corpus measures, which is precisely how
-	// a benchmark silently starts measuring an empty loop. Escape the results.
+	// (*PlainObject).GetOwn costs 179 against an inline budget of 80, so the call
+	// survives today — but (*ArrayObject).GetOwn sits at 84 against that same
+	// budget, having crossed it from 73 while this benchmark was in use. Discarding
+	// both results is what makes the difference load-bearing: once the callee
+	// inlines, nothing observes the work and the loop can be optimised away.
 	runtime.KeepAlive(sink)
 	runtime.KeepAlive(found)
 }

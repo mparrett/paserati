@@ -2,6 +2,31 @@ package vm
 
 import "fmt"
 
+// populateSpreadCallRegisters copies spreadArgs into a newly-created frame's
+// parameter registers and builds any rest-parameter array, mirroring what
+// prepareCallWithGeneratorMode (call.go) already does for every other kind
+// of call (a direct call, and a spread call to an ordinary function).
+// handleOpSpreadNew (super(...)/new Foo(...) with a spread argument) had
+// neither of these (paserati#182):
+//   - without Undefined-padding, a declared parameter beyond argCount but
+//     within the callee's arity kept whatever stale value already happened
+//     to be sitting in that register-stack slot from an earlier frame that
+//     used the same slots (register-stack space is reused across frames,
+//     not zeroed per call) - only reachable, and only observable, once a
+//     spread call passes fewer arguments than the callee declares;
+//   - without rest-parameter handling, a variadic constructor's `...rest`
+//     parameter received whatever got copied positionally into its
+//     register (the first spread argument, or undefined) instead of a real
+//     array - the exact shape of a `super(...arguments)` pass-through
+//     constructor once the "arguments is not iterable" bug this issue is
+//     about stopped masking it.
+// paserati#467: delegates to bindPositionalParams (call.go) so a spread
+// constructor call binds any parameter beyond the callee's register-bound
+// prefix to a spill slot instead of silently truncating it.
+func populateSpreadCallRegisters(vmInstance *VM, calleeFunc *FunctionObject, spreadArgs []Value, registers []Value, spillSlots []Value) {
+	bindPositionalParams(calleeFunc, spreadArgs, registers, spillSlots)
+}
+
 // handleOpSpreadNew handles OpSpreadNew bytecode instruction for constructor calls with spread arguments
 func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, registers []Value) (InterpretResult, Value) {
 	destReg := code[*ip]
@@ -21,6 +46,11 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 	if !constructorVal.IsCallable() {
 		frame.ip = callerIP
 		vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+		if !vm.unwinding {
+			// Exception was caught by a handler; caller reloads its cached
+			// frame/registers from vm.frameCount and continues.
+			return InterpretOK, Undefined
+		}
 		return InterpretRuntimeError, Undefined
 	}
 
@@ -28,16 +58,22 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 	// Arrow functions, async functions (non-generator), and plain generators cannot be constructors
 	if constructorVal.Type() == TypeFunction {
 		fn := AsFunction(constructorVal)
-		if fn.IsArrowFunction || (fn.IsAsync && !fn.IsGenerator) {
+		if !fn.hasConstruct() {
 			frame.ip = callerIP
-			vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+			vm.ThrowTypeError(fn.notConstructorMessage(constructorVal.TypeName()))
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 	} else if constructorVal.Type() == TypeClosure {
 		cl := AsClosure(constructorVal)
-		if cl.Fn.IsArrowFunction || (cl.Fn.IsAsync && !cl.Fn.IsGenerator) {
+		if !cl.Fn.hasConstruct() {
 			frame.ip = callerIP
-			vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+			vm.ThrowTypeError(cl.Fn.notConstructorMessage(constructorVal.TypeName()))
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 	}
@@ -51,6 +87,9 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		// Check if it's a VM exception (TypeError, etc.) and propagate it
 		if ee, ok := err.(ExceptionError); ok {
 			vm.throwException(ee.GetExceptionValue())
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 		// Otherwise wrap as generic runtime error
@@ -68,20 +107,33 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		if constructorFunc.IsArrowFunction {
 			frame.ip = callerIP
 			vm.ThrowTypeError("Arrow functions cannot be used as constructors")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 
 		// Check stack limits
-		if vm.frameCount == MaxFrames {
+		if vm.frameCount >= len(vm.frames) {
 			frame.ip = callerIP
-			status := vm.runtimeError("Stack overflow during constructor call.")
-			return status, Undefined
+			// #135: a catchable RangeError, not an internal runtimeError - deep
+			// constructor recursion is a normal (if buggy) JS program state, not
+			// a VM invariant violation, so it must be try/catch-able like
+			// V8/Node's "Maximum call stack size exceeded".
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
 		}
 		requiredRegs := constructorFunc.RegisterSize
-		if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
+		if !vm.regDir.wouldFit(requiredRegs) {
 			frame.ip = callerIP
-			status := vm.runtimeError("Register stack overflow during constructor call.")
-			return status, Undefined
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
 		}
 
 		// Determine the new.target value for this constructor call
@@ -127,19 +179,39 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		newFrame.ip = 0
 		newFrame.targetRegister = destReg
 		newFrame.thisValue = newInstance
-		newFrame.homeObject = instancePrototype  // Set [[HomeObject]] for super property access in constructors
+		newFrame.thisCell = nil                 // see this_cell.go
+		newFrame.homeObject = instancePrototype // Set [[HomeObject]] for super property access in constructors
 		newFrame.isConstructorCall = true
-		newFrame.isDirectCall = false            // Not a direct call (spread new)
-		newFrame.isSentinelFrame = false         // Clear sentinel flag when reusing frame
+		newFrame.isDirectCall = false    // Not a direct call (spread new)
+		newFrame.isSentinelFrame = false // Clear sentinel flag when reusing frame
+		// Clear any stale open-upvalue chain left by a prior occupant of this
+		// frame slot - every other frame-setup site does this (OpNew at
+		// vm.go, prepareCall's regular path at call.go), and this one didn't.
+		// A still-open chain here could get silently inherited (and, on this
+		// constructor's own normal return, wrongly closed out from under
+		// whatever unrelated suspended generator/async instance it really
+		// belongs to) - the same bug class fixed in executeAsyncFunctionBody.
+		newFrame.openUpvalues = nil
 		newFrame.newTargetValue = newTargetValue // Use propagated new.target
 		newFrame.argCount = argCount             // Store actual argument count for arguments object
 		// Avoid per-call allocation: keep a view of spreadArgs for OpGetArguments.
 		// (If `arguments` is accessed, NewArguments will allocate as needed.)
 		newFrame.args = spreadArgs
 		newFrame.argumentsObject = Undefined // Initialize to Undefined (will be created on first access)
-		newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
+		newWindow, windowStart, pushMark, pushOK := vm.regDir.push(requiredRegs)
+		if !pushOK {
+			// wouldFit already checked this above; see that call's comment.
+			frame.ip = callerIP
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
+		}
+		newFrame.registers = newWindow
 		newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
-		vm.nextRegSlot += requiredRegs
+		newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+		newFrame.regWindowStart = windowStart // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 		// Allocate spill slots if this function needs them (for register overflow)
 		if constructorFunc.Chunk.NumSpillSlots > 0 {
@@ -148,10 +220,12 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 			newFrame.spillSlots = nil
 		}
 
-		// Copy spread arguments to new frame
-		for i := 0; i < argCount && i < len(newFrame.registers); i++ {
-			newFrame.registers[i] = spreadArgs[i]
-		}
+		// Copy spread arguments to new frame, padding any declared parameter
+		// beyond argCount with Undefined and building a real rest-parameter
+		// array if the constructor is variadic - see populateSpreadCallRegisters
+		// (paserati#182).
+		populateSpreadCallRegisters(vm, constructorFunc, spreadArgs, newFrame.registers, newFrame.spillSlots)
+		vm.trimFrameStacks()
 		vm.frameCount++
 
 		// Store instance in caller's destination register
@@ -167,6 +241,9 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		if funcToCall.IsArrowFunction {
 			frame.ip = callerIP
 			vm.ThrowTypeError("Arrow functions cannot be used as constructors")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 
@@ -174,16 +251,26 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		constructorFunc := constructorClosure.Fn
 
 		// Check stack limits
-		if vm.frameCount == MaxFrames {
+		if vm.frameCount >= len(vm.frames) {
 			frame.ip = callerIP
-			status := vm.runtimeError("Stack overflow during constructor call.")
-			return status, Undefined
+			// #135: a catchable RangeError, not an internal runtimeError - deep
+			// constructor recursion is a normal (if buggy) JS program state, not
+			// a VM invariant violation, so it must be try/catch-able like
+			// V8/Node's "Maximum call stack size exceeded".
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
 		}
 		requiredRegs := constructorFunc.RegisterSize
-		if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
+		if !vm.regDir.wouldFit(requiredRegs) {
 			frame.ip = callerIP
-			status := vm.runtimeError("Register stack overflow during constructor call.")
-			return status, Undefined
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
 		}
 
 		// Determine the new.target value for this constructor call
@@ -229,18 +316,38 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		newFrame.ip = 0
 		newFrame.targetRegister = destReg
 		newFrame.thisValue = newInstance
-		newFrame.homeObject = instancePrototype  // Set [[HomeObject]] for super property access in constructors
+		newFrame.thisCell = nil                 // see this_cell.go
+		newFrame.homeObject = instancePrototype // Set [[HomeObject]] for super property access in constructors
 		newFrame.isConstructorCall = true
-		newFrame.isDirectCall = false            // Not a direct call (spread new)
-		newFrame.isSentinelFrame = false         // Clear sentinel flag when reusing frame
+		newFrame.isDirectCall = false    // Not a direct call (spread new)
+		newFrame.isSentinelFrame = false // Clear sentinel flag when reusing frame
+		// Clear any stale open-upvalue chain left by a prior occupant of this
+		// frame slot - every other frame-setup site does this (OpNew at
+		// vm.go, prepareCall's regular path at call.go), and this one didn't.
+		// A still-open chain here could get silently inherited (and, on this
+		// constructor's own normal return, wrongly closed out from under
+		// whatever unrelated suspended generator/async instance it really
+		// belongs to) - the same bug class fixed in executeAsyncFunctionBody.
+		newFrame.openUpvalues = nil
 		newFrame.newTargetValue = newTargetValue // Use propagated new.target
 		newFrame.argCount = argCount             // Store actual argument count for arguments object
 		// Avoid per-call allocation: keep a view of spreadArgs for OpGetArguments.
 		newFrame.args = spreadArgs
 		newFrame.argumentsObject = Undefined // Initialize to Undefined (will be created on first access)
-		newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
+		newWindow, windowStart, pushMark, pushOK := vm.regDir.push(requiredRegs)
+		if !pushOK {
+			// wouldFit already checked this above; see that call's comment.
+			frame.ip = callerIP
+			vm.ThrowRangeError("Maximum call stack size exceeded")
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
+			return InterpretRuntimeError, Undefined
+		}
+		newFrame.registers = newWindow
 		newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
-		vm.nextRegSlot += requiredRegs
+		newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+		newFrame.regWindowStart = windowStart // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 		// Allocate spill slots if this function needs them (for register overflow)
 		if constructorFunc.Chunk.NumSpillSlots > 0 {
@@ -249,10 +356,12 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 			newFrame.spillSlots = nil
 		}
 
-		// Copy spread arguments to new frame
-		for i := 0; i < argCount && i < len(newFrame.registers); i++ {
-			newFrame.registers[i] = spreadArgs[i]
-		}
+		// Copy spread arguments to new frame, padding any declared parameter
+		// beyond argCount with Undefined and building a real rest-parameter
+		// array if the constructor is variadic - see populateSpreadCallRegisters
+		// (paserati#182).
+		populateSpreadCallRegisters(vm, constructorFunc, spreadArgs, newFrame.registers, newFrame.spillSlots)
+		vm.trimFrameStacks()
 		vm.frameCount++
 
 		// Store instance in caller's destination register
@@ -280,6 +389,9 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		if !isCtor {
 			frame.ip = callerIP
 			vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", name))
+			if !vm.unwinding {
+				return InterpretOK, Undefined
+			}
 			return InterpretRuntimeError, Undefined
 		}
 
@@ -298,6 +410,9 @@ func (vm *VM) handleOpSpreadNew(code []byte, ip *int, frame *CallFrame, register
 		if nativeErr != nil {
 			if ee, ok := nativeErr.(ExceptionError); ok {
 				vm.throwException(ee.GetExceptionValue())
+				if !vm.unwinding {
+					return InterpretOK, Undefined
+				}
 				return InterpretRuntimeError, Undefined
 			}
 			status := vm.runtimeError("Native constructor error: %s", nativeErr.Error())

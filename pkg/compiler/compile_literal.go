@@ -47,11 +47,16 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 	// 2. Define parameters in the function's symbol table
 	// Track seen parameter names for duplicate detection in strict mode
 	seenArrowParams := make(map[string]bool)
+	// registerParamCount tracks how many of (named params, then rest param)
+	// ended up register-bound, in order - see FunctionObject.NumRegisterParams
+	// (paserati#467). Equals len(node.Parameters)+1(if rest) unless spilling
+	// was needed.
+	registerParamCount := 0
 
 	for _, p := range node.Parameters {
 		// Strict mode validation: cannot use 'eval' or 'arguments' as parameter names
 		if funcCompiler.chunk.IsStrict && (p.Name.Value == "eval" || p.Name.Value == "arguments") {
-			funcCompiler.addError(p.Name, fmt.Sprintf("SyntaxError: Strict mode function may not have parameter named '%s'", p.Name.Value))
+			funcCompiler.addErrorWithCode(p.Name, errors.TS1100, fmt.Sprintf("Invalid use of '%s' in strict mode.", p.Name.Value))
 			// Continue defining it to avoid cascading errors
 		}
 
@@ -68,11 +73,37 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 			seenArrowParams[p.Name.Value] = true
 		}
 
-		reg := funcCompiler.regAlloc.Alloc()
 		// --- FIX: Access Name field ---
-		funcCompiler.currentSymbolTable.Define(p.Name.Value, reg)
-		// Pin the register since parameters can be captured by inner functions
-		funcCompiler.regAlloc.Pin(reg)
+		// Bind to a register, or (paserati#467) a spill slot once the
+		// register budget reserved for parameters is exhausted.
+		_, usedRegister := funcCompiler.defineParamOrSpill(p.Name.Value)
+		if usedRegister {
+			registerParamCount++
+		}
+	}
+
+	// 2.4. Reserve the rest parameter's slot (if present) right here,
+	// before default-parameter compilation below gets a chance to allocate
+	// and free its own temporary registers. When register-bound, the VM
+	// hard-codes the rest array's destination as register index
+	// `calleeFunc.Arity` (the count of named parameters) rather than
+	// looking up wherever the compiler happened to put it - see the
+	// matching comment on compileFunctionLiteralWithOptions's own step 2.4
+	// for the full explanation (#443 investigation). That is only correct
+	// if this is the very next register handed out after the named
+	// parameters above, with nothing freed in between for the allocator to
+	// recycle instead. A spilled rest parameter has no such positional
+	// requirement (see bindPositionalParams, call.go), but is reserved here
+	// too for symmetry and so registerParamCount stays accurate.
+	var restParamReg Register
+	var restParamSpillIdx uint16
+	var restParamIsSpilled bool
+	haveRestParam := node.RestParameter != nil
+	if haveRestParam {
+		restParamReg, restParamSpillIdx, restParamIsSpilled = funcCompiler.reserveRestParamSlot()
+		if !restParamIsSpilled {
+			registerParamCount++
+		}
 	}
 
 	// 3. Handle default parameters
@@ -84,69 +115,41 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 
 	for paramIdx, param := range node.Parameters {
 		if param.DefaultValue != nil {
-			// Get the parameter's register
+			// Get the parameter's symbol (register- or, paserati#467,
+			// spill-slot-bound)
 			symbol, _, exists := funcCompiler.currentSymbolTable.Resolve(param.Name.Value)
 			if !exists {
 				// This should not happen if parameter definition worked correctly
 				funcCompiler.addError(param.Name, fmt.Sprintf("parameter %s not found in symbol table", param.Name.Value))
 				continue
 			}
-			paramReg := symbol.Register
-
-			// Create temporary registers for comparison
-			undefinedReg := funcCompiler.regAlloc.Alloc()
-			defer funcCompiler.regAlloc.Free(undefinedReg)
-			funcCompiler.emitLoadUndefined(undefinedReg, param.Token.Line)
-
-			compareReg := funcCompiler.regAlloc.Alloc()
-			defer funcCompiler.regAlloc.Free(compareReg)
-			funcCompiler.emitStrictEqual(compareReg, paramReg, undefinedReg, param.Token.Line)
-
-			// Jump if the comparison is false (parameter is not undefined, so keep original value)
-			jumpIfDefinedPos := funcCompiler.emitPlaceholderJump(vm.OpJumpIfFalse, compareReg, param.Token.Line)
-
-			// Compile the default value expression
 			// Set TDZ tracking: parameters at index >= paramIdx are in TDZ
-			defaultValueReg := funcCompiler.regAlloc.Alloc()
-			funcCompiler.currentDefaultParamIndex = paramIdx
-			funcCompiler.inDefaultParamScope = true
-			_, err := funcCompiler.compileNode(param.DefaultValue, defaultValueReg)
-			funcCompiler.inDefaultParamScope = false
-			funcCompiler.currentDefaultParamIndex = -1
-			if err != nil {
-				// Continue with compilation even if default value has errors
-				funcCompiler.addError(param.DefaultValue, fmt.Sprintf("error compiling default value for parameter %s", param.Name.Value))
-			} else {
-				// Move the default value to the parameter register
-				if defaultValueReg != paramReg {
-					funcCompiler.emitMove(paramReg, defaultValueReg, param.Token.Line)
-				}
-			}
-			funcCompiler.regAlloc.Free(defaultValueReg)
-
-			// Patch the jump to come here (end of default value assignment)
-			funcCompiler.patchJump(jumpIfDefinedPos)
+			funcCompiler.emitParamDefault(symbol, param.DefaultValue, paramIdx, param.Token.Line, param.DefaultValue, param.Name.Value)
 		}
 	}
 
 	// 4. Handle rest parameter (if present)
-	if node.RestParameter != nil {
-		// Define the rest parameter in the symbol table
-		restParamReg := funcCompiler.regAlloc.Alloc()
-		// Handle both simple rest parameters (...args) and destructured (...[x, y])
+	// The register itself was already reserved at step 2.4, before default-
+	// value temp registers could get in its way.
+	if haveRestParam {
+		restParamName := "__rest__"
 		if node.RestParameter.Name != nil {
-			funcCompiler.currentSymbolTable.Define(node.RestParameter.Name.Value, restParamReg)
-			debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", node.RestParameter.Name.Value, restParamReg)
-		} else if node.RestParameter.Pattern != nil {
-			// For destructured rest parameters, we'll define a temporary and handle destructuring
-			funcCompiler.currentSymbolTable.Define("__rest__", restParamReg)
-			debugPrintf("// [Compiler] Rest parameter (destructured) defined in R%d\n", restParamReg)
+			restParamName = node.RestParameter.Name.Value
 		}
-		// Pin the register since rest parameters can be captured by inner functions
-		funcCompiler.regAlloc.Pin(restParamReg)
+		// Handle both simple rest parameters (...args) and destructured (...[x, y])
+		if node.RestParameter.Name != nil || node.RestParameter.Pattern != nil {
+			if restParamIsSpilled {
+				funcCompiler.currentSymbolTable.DefineSpilled(restParamName, restParamSpillIdx)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in spill slot %d\n", restParamName, restParamSpillIdx)
+			} else {
+				funcCompiler.currentSymbolTable.Define(restParamName, restParamReg)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", restParamName, restParamReg)
+			}
+		}
 	}
 
 	// 5. Compile the function body
+	funcCompiler.setupEvalEnv(node.Body, node.Token.Line)
 	var returnReg Register
 	var implicitReturnNeeded bool
 	switch bodyNode := node.Body.(type) {
@@ -188,6 +191,9 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 	}
 
 	// Get captured free variables and required register count
+	if funcCompiler.hasDirectEval {
+		c.captureVisibleForEval(funcCompiler)
+	}
 	freeSymbols := funcCompiler.freeSymbols
 	regSize := funcCompiler.regAlloc.MaxRegs()
 	functionChunk := funcCompiler.chunk
@@ -224,9 +230,11 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 			seenDefault = true
 		}
 	}
-	arrowName := "" // Arrow functions have empty name by default (per ECMAScript spec)
-	functionChunk.NumSpillSlots = int(funcCompiler.nextSpillSlot)                                                                                           // Set spill slots needed
+	arrowName := ""                                                                                                                                                                           // Arrow functions have empty name by default (per ECMAScript spec)
+	functionChunk.NumSpillSlots = int(funcCompiler.nextSpillSlot)                                                                                                                             // Set spill slots needed
 	funcValue := vm.NewFunction(arity, length, len(freeSymbols), int(regSize), node.RestParameter != nil, arrowName, functionChunk, false, node.IsAsync, true, funcCompiler.hasLocalCaptures) // isArrowFunction = true
+	funcValue.AsFunction().SourceText = c.sourceTextOf(node)
+	funcValue.AsFunction().NumRegisterParams = registerParamCount                                                                                                                            // paserati#467: how many of Arity(+rest) landed in registers vs spill slots
 	constIdx := c.chunk.AddConstant(funcValue)
 
 	// 8. Emit OpClosure in the *enclosing* compiler (c) - result goes to hint register
@@ -295,7 +303,11 @@ func (c *Compiler) compileArrowFunctionLiteral(node *parser.ArrowFunctionLiteral
 			} else {
 				debugPrintf("// [Closure Loop %s] Free '%s' is in current function's scope chain. Emitting isLocal=1, index=R%d\n", funcCompiler.compilingFuncName, freeSym.Name, enclosingSymbol.Register)
 				c.emitByte(1) // isLocal = true
-				// Capture the value from the enclosing scope's actual register
+				// Capture the value from the enclosing scope's actual register.
+				// PinCapture keeps block-exit reclamation from handing the
+				// register to a later statement while this upvalue still
+				// points at it (paserati#531) - see emitClosureGeneric.
+				c.regAlloc.PinCapture(enclosingSymbol.Register)
 				c.emitByte(byte(enclosingSymbol.Register)) // Index = register index
 			}
 		} else {
@@ -329,11 +341,32 @@ func (c *Compiler) compileArrowFunctionWithName(node *parser.ArrowFunctionLitera
 	funcCompiler.isIndirectEval = c.isIndirectEval
 	funcCompiler.newTargetAvailable = c.newTargetAvailable
 
-	// Define parameters
+	// Define parameters: register-bound, or (paserati#467) spill-slot-bound
+	// once the register budget reserved for parameters is exhausted.
+	registerParamCount := 0
 	for _, p := range node.Parameters {
-		reg := funcCompiler.regAlloc.Alloc()
-		funcCompiler.currentSymbolTable.Define(p.Name.Value, reg)
-		funcCompiler.regAlloc.Pin(reg)
+		if _, usedRegister := funcCompiler.defineParamOrSpill(p.Name.Value); usedRegister {
+			registerParamCount++
+		}
+	}
+
+	// Reserve the rest parameter's slot (if present) right here, before
+	// default-parameter compilation below gets a chance to allocate and
+	// free its own temporary registers - see compileFunctionLiteralWithOptions's
+	// step 2.4 for the full explanation of why this ordering matters (#443
+	// investigation): when register-bound, the VM hard-codes the rest
+	// array's destination as register index `calleeFunc.Arity`, which is
+	// only correct if this is the very next register handed out after the
+	// named parameters above.
+	var restParamReg Register
+	var restParamSpillIdx uint16
+	var restParamIsSpilled bool
+	haveRestParam := node.RestParameter != nil
+	if haveRestParam {
+		restParamReg, restParamSpillIdx, restParamIsSpilled = funcCompiler.reserveRestParamSlot()
+		if !restParamIsSpilled {
+			registerParamCount++
+		}
 	}
 
 	// Handle default parameters (same as original)
@@ -350,50 +383,31 @@ func (c *Compiler) compileArrowFunctionWithName(node *parser.ArrowFunctionLitera
 				funcCompiler.addError(param.Name, fmt.Sprintf("parameter %s not found in symbol table", param.Name.Value))
 				continue
 			}
-			paramReg := symbol.Register
-
-			undefinedReg := funcCompiler.regAlloc.Alloc()
-			defer funcCompiler.regAlloc.Free(undefinedReg)
-			funcCompiler.emitLoadUndefined(undefinedReg, param.Token.Line)
-
-			compareReg := funcCompiler.regAlloc.Alloc()
-			defer funcCompiler.regAlloc.Free(compareReg)
-			funcCompiler.emitStrictEqual(compareReg, paramReg, undefinedReg, param.Token.Line)
-
-			jumpIfDefinedPos := funcCompiler.emitPlaceholderJump(vm.OpJumpIfFalse, compareReg, param.Token.Line)
-
 			// Set TDZ tracking: parameters at index >= paramIdx are in TDZ
-			defaultValueReg := funcCompiler.regAlloc.Alloc()
-			funcCompiler.currentDefaultParamIndex = paramIdx
-			funcCompiler.inDefaultParamScope = true
-			_, err := funcCompiler.compileNode(param.DefaultValue, defaultValueReg)
-			funcCompiler.inDefaultParamScope = false
-			funcCompiler.currentDefaultParamIndex = -1
-			if err != nil {
-				funcCompiler.addError(param.DefaultValue, fmt.Sprintf("error compiling default value for parameter %s", param.Name.Value))
-			} else {
-				if defaultValueReg != paramReg {
-					funcCompiler.emitMove(paramReg, defaultValueReg, param.Token.Line)
-				}
-			}
-			funcCompiler.regAlloc.Free(defaultValueReg)
-			funcCompiler.patchJump(jumpIfDefinedPos)
+			funcCompiler.emitParamDefault(symbol, param.DefaultValue, paramIdx, param.Token.Line, param.DefaultValue, param.Name.Value)
 		}
 	}
 
 	// Handle rest parameter (same as original)
-	if node.RestParameter != nil {
-		restParamReg := funcCompiler.regAlloc.Alloc()
+	// The slot itself was already reserved above, before default-value
+	// temp registers could get in its way.
+	if haveRestParam {
+		restParamName := "__rest__"
 		if node.RestParameter.Name != nil {
-			funcCompiler.currentSymbolTable.Define(node.RestParameter.Name.Value, restParamReg)
-		} else if node.RestParameter.Pattern != nil {
-			funcCompiler.currentSymbolTable.Define("__rest__", restParamReg)
+			restParamName = node.RestParameter.Name.Value
 		}
-		funcCompiler.regAlloc.Pin(restParamReg)
+		if node.RestParameter.Name != nil || node.RestParameter.Pattern != nil {
+			if restParamIsSpilled {
+				funcCompiler.currentSymbolTable.DefineSpilled(restParamName, restParamSpillIdx)
+			} else {
+				funcCompiler.currentSymbolTable.Define(restParamName, restParamReg)
+			}
+		}
 		// Rest parameter collection is handled at runtime during function call
 	}
 
 	// Compile body - handle block vs expression bodies differently
+	funcCompiler.setupEvalEnv(node.Body, node.Token.Line)
 	var returnReg Register
 	var implicitReturnNeeded bool
 	switch bodyNode := node.Body.(type) {
@@ -446,6 +460,9 @@ func (c *Compiler) compileArrowFunctionWithName(node *parser.ArrowFunctionLitera
 	}
 
 	functionChunk := funcCompiler.chunk
+	if funcCompiler.hasDirectEval {
+		c.captureVisibleForEval(funcCompiler)
+	}
 	freeSymbols := funcCompiler.freeSymbols
 	regSize := funcCompiler.regAlloc.MaxRegs()
 	functionChunk.NumSpillSlots = int(funcCompiler.nextSpillSlot) // Set spill slots needed
@@ -458,14 +475,62 @@ func (c *Compiler) compileArrowFunctionWithName(node *parser.ArrowFunctionLitera
 	}
 
 	funcValue := vm.NewFunction(arity, length, len(freeSymbols), int(regSize), node.RestParameter != nil, nameHint, functionChunk, false, node.IsAsync, true, funcCompiler.hasLocalCaptures)
+	funcValue.AsFunction().SourceText = c.sourceTextOf(node)
+	funcValue.AsFunction().NumRegisterParams = registerParamCount // paserati#467
 	constIdx := c.chunk.AddConstant(funcValue)
+
+	// Collect errors from the body compile, as compileArrowFunctionLiteral does.
+	if len(funcCompiler.errors) > 0 {
+		c.errors = append(c.errors, funcCompiler.errors...)
+	}
 
 	return constIdx, freeSymbols, nil
 }
 
+// compileArrayLiteralElement compiles one element of an array literal
+// (identified by its position in node.Elements) into targetReg. A genuine
+// elision - node.Elisions[index] true, e.g. the middle slot of [1,,3] -
+// loads the Hole sentinel instead of compiling the UndefinedLiteral
+// placeholder Elements holds there, so the resulting array has a real
+// sparse hole at that index (paserati#300: HasIndex/hasOwnProperty/`in`/
+// Object.keys etc. all already treat a Hole value as an absent own
+// property) rather than a present element whose value happens to be
+// undefined.
+// isContainerLiteral reports whether e is itself an object or array literal -
+// the two node types whose compilation recurses through THIS SAME function's
+// own register file (a nested function/method literal gets a fresh
+// RegisterAllocator via newFunctionCompiler and never competes for registers
+// here, however deep its own body is). compileObjectLiteral holds its own
+// object reference (hint, and for a computed key, keyReg) live across every
+// property's value compile purely to reuse it afterward for that property's
+// store - if the value is itself a container literal, that reference sits
+// idle-but-allocated for the value's entire, potentially deep/wide recursive
+// compile. Gating the spill-around-the-recursive-compile fix on this check
+// (mirroring #470's "only when the RHS is itself a chained AssignmentExpression"
+// gate) keeps the fix from adding any overhead to the ubiquitous case of a
+// literal whose properties/elements are plain values - see paserati#471.
+func isContainerLiteral(e parser.Expression) bool {
+	switch e.(type) {
+	case *parser.ObjectLiteral, *parser.ArrayLiteral:
+		return true
+	}
+	return false
+}
+
+func (c *Compiler) compileArrayLiteralElement(node *parser.ArrayLiteral, index int, targetReg Register, line int) (Register, errors.PaseratiError) {
+	if index < len(node.Elisions) && node.Elisions[index] {
+		c.emitLoadNewConstant(targetReg, vm.Hole, line)
+		return targetReg, nil
+	}
+	return c.compileNode(node.Elements[index], targetReg)
+}
+
 func (c *Compiler) compileArrayLiteral(node *parser.ArrayLiteral, hint Register) (Register, errors.PaseratiError) {
 	elementCount := len(node.Elements)
-	// Normalize elisions (holes) to explicit undefined literals so runtime sees correct length and values
+	// Normalize elisions (holes) to explicit undefined literals so runtime sees correct length and values.
+	// This is now purely a safety net - the parser always fills Elements with
+	// an UndefinedLiteral at an elided position (see ArrayLiteral.Elisions) -
+	// but keep it in case some other AST construction path still leaves a nil.
 	for i, elem := range node.Elements {
 		if elem == nil {
 			node.Elements[i] = &parser.UndefinedLiteral{Token: parser.GetTokenFromNode(node)}
@@ -504,19 +569,6 @@ func (c *Compiler) compileArrayLiteral(node *parser.ArrayLiteral, hint Register)
 // Original implementation for arrays without spread
 func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Register, tempRegs []Register) (Register, errors.PaseratiError) {
 	elementCount := len(node.Elements)
-	// debug disabled
-
-	// Dynamic chunking based on available registers.
-	// We reserve half of available registers for element computation and other temps.
-	available := c.regAlloc.AvailableTotal()
-	if available < 0 {
-		available = 0
-	}
-	maxChunkByAvail := available / 2
-	// Cap chunk size to 32 for good locality.
-	// Determine if we should use chunking path (large literal or tight registers)
-	useChunking := elementCount > 32 || elementCount > maxChunkByAvail
-
 	line := node.Token.Line
 
 	if elementCount == 0 {
@@ -528,17 +580,44 @@ func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Reg
 		return hint, nil
 	}
 
+	// `hint` doesn't hold a real value yet at this point: the fast path
+	// below only writes into it once every element has already been
+	// compiled elsewhere (OpMakeArray, at the very end), and the chunking
+	// path's own OpAllocArray hasn't run yet either. Give its register back
+	// to the pool for the duration of element/chunk compilation - each of
+	// which may itself recurse into an arbitrarily deep/wide nested
+	// container literal (paserati#471) and would otherwise have to compete
+	// with an idle-but-reserved `hint` for the register file - and reclaim
+	// it (preferably the exact same register, via AllocHinted, so the
+	// caller-visible register-identity contract holds: whatever function
+	// receives our returned register is trusted to have gotten the finished
+	// array back in the very register it originally handed us) only once
+	// we're actually about to write the array's value into it. Unlike the
+	// chunking path and compileObjectLiteral below, this needs no spill
+	// slot at all - there's no value here to preserve, only a register
+	// number to temporarily lend out.
+	originalHint := hint
+	c.regAlloc.Free(hint)
+
+	// Dynamic chunking based on available registers, now that hint's own
+	// register is back in the pool and counted.
+	available := c.regAlloc.AvailableTotal()
+	if available < 0 {
+		available = 0
+	}
+	maxChunkByAvail := available / 2
+	// Cap chunk size to 32 for good locality.
+	// Determine if we should use chunking path (large literal or tight registers)
+	useChunking := elementCount > 32 || elementCount > maxChunkByAvail
+
 	if !useChunking {
 		// Fast path: try to allocate contiguous block for OpMakeArray
 		firstTargetReg, ok := c.regAlloc.TryAllocContiguous(elementCount)
-		if !ok {
-			// Fall back to chunking if we can't get a contiguous block
-			// (control flows to the chunking path below)
-		} else {
+		if ok {
 			// Compile elements directly into contiguous positions
-			for i, elem := range node.Elements {
+			for i := range node.Elements {
 				targetReg := firstTargetReg + Register(i)
-				if _, err := c.compileNode(elem, targetReg); err != nil {
+				if _, err := c.compileArrayLiteralElement(node, i, targetReg, line); err != nil {
 					// Free already allocated registers on error
 					for j := 0; j < elementCount; j++ {
 						c.regAlloc.Free(firstTargetReg + Register(j))
@@ -546,28 +625,79 @@ func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Reg
 					return BadRegister, err
 				}
 			}
+			// Free the contiguous block BEFORE asking for originalHint back:
+			// if originalHint's own register number happens to fall inside
+			// this block (quite likely - it was the most-recently-freed
+			// register right before TryAllocContiguous ran above, and the
+			// free list is consulted last-freed-first), AllocHinted would
+			// otherwise see it as still allocated (to this about-to-be-
+			// freed block) and needlessly fall back to a substitute -
+			// exactly the ordering bug this comment is here to prevent a
+			// future edit from reintroducing (paserati#471 post-fix
+			// regression: got a substitute here, then treated the move to
+			// originalHint as though it fully reconciled the situation
+			// without ever telling the allocator originalHint was live
+			// again - leaving it dangling in the free list for the very
+			// next allocation, e.g. this array's own caller fetching
+			// `.join` off of it, to silently clobber). Freeing the block
+			// first means the common case reclaims the *exact* register we
+			// started with, and OpMakeArray reading from firstTargetReg
+			// after the free is safe regardless - freeing only updates
+			// compile-time bookkeeping, never the registers' actual runtime
+			// contents, and nothing else runs in between to reuse them.
+			for i := 0; i < elementCount; i++ {
+				c.regAlloc.Free(firstTargetReg + Register(i))
+			}
+			hint = c.regAlloc.AllocHinted(originalHint)
 			c.emitOpCode(vm.OpMakeArray, line)
 			c.emitByte(byte(hint))
 			c.emitByte(byte(firstTargetReg))
 			c.emitByte(byte(elementCount))
-			// Free the contiguous block
-			for i := 0; i < elementCount; i++ {
-				c.regAlloc.Free(firstTargetReg + Register(i))
+			if hint != originalHint {
+				c.emitMove(originalHint, hint, line)
+				c.regAlloc.Free(hint) // don't leak the substitute AllocHinted fell back to
+				hint = originalHint
 			}
 			return hint, nil
 		}
+		// Fall back to chunking if we can't get a contiguous block
+		// (control flows to the chunking path below, hint remains freed).
 	}
 
-	// Large literal path: allocate and copy in chunks to avoid register blowup
+	// Large literal path: allocate and copy in chunks to avoid register blowup.
+	// This is the first point in this path where `hint` actually needs to
+	// hold a real, must-survive value, so reclaim its register now.
+	hint = c.regAlloc.AllocHinted(originalHint)
+
 	// 1) Pre-allocate array to full length
 	c.emitOpCode(vm.OpAllocArray, line)
 	c.emitByte(byte(hint))
 	c.emitUint16(uint16(elementCount))
 
+	// hint now holds the real (still-empty) array. Park it in a spill slot
+	// between uses instead of leaving it live for the whole chunking loop:
+	// it's only actually needed, briefly, once per chunk's own OpArrayCopy
+	// call - the rest of the time it would just sit there idle-but-
+	// allocated while that chunk's own elements (which may themselves be
+	// deeply/widely nested container literals) compile. Unconditional
+	// (not gated per-element like compileObjectLiteral below) because
+	// chunking is already array-literal compilation's own cold,
+	// register-constrained path - entered only for >32 elements or under
+	// real register pressure - so the extra store/load pair per chunk is
+	// negligible next to the chunk-copy work already happening there, and
+	// gating it per element would need the same bookkeeping for no
+	// measurable benefit.
+	hintSpill := c.AllocSpillSlot()
+	c.emitStoreSpill(hintSpill, hint, line)
+	c.regAlloc.Free(hint)
+
 	// 2) Emit in chunks
 	offset := 0
 	for offset < elementCount {
-		// Recompute availability for each chunk
+		// Recompute availability for each chunk - hint's register is
+		// currently free (parked in hintSpill), so this correctly counts
+		// it as available headroom for this chunk's own size choice and
+		// for whatever its elements need to compile.
 		available = c.regAlloc.AvailableTotal()
 		maxChunkByAvail = available / 2
 		if maxChunkByAvail < 1 {
@@ -596,29 +726,35 @@ func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Reg
 		// Try to allocate a contiguous block for this chunk
 		startReg, ok := c.regAlloc.TryAllocContiguous(n)
 		if !ok {
-			// If contiguous allocation fails, fall back to one-by-one insertion
+			// If contiguous allocation fails, fall back to one-by-one
+			// insertion via OpArrayCopy (count=1): a raw slice write into
+			// arrObj.elements, same as the chunk-copy path below - unlike
+			// OpSetIndex (a full property-set with prototype/setter/proxy
+			// semantics meant for real `arr[i] = v` assignments), this can't
+			// mishandle a Hole value from an elision (paserati#300).
 			for i := 0; i < n; i++ {
 				elemReg := c.regAlloc.Alloc()
-				if _, err := c.compileNode(node.Elements[offset+i], elemReg); err != nil {
+				if _, err := c.compileArrayLiteralElement(node, offset+i, elemReg, line); err != nil {
 					c.regAlloc.Free(elemReg)
 					return BadRegister, err
 				}
-				// Emit OpSetIndex to set array[offset+i] = element
-				indexReg := c.regAlloc.Alloc()
-				c.emitLoadNewConstant(indexReg, vm.Number(float64(offset+i)), line)
-				c.emitOpCode(vm.OpSetIndex, line)
-				c.emitByte(byte(hint))     // array
-				c.emitByte(byte(indexReg)) // index
-				c.emitByte(byte(elemReg))  // value
-				c.regAlloc.Free(indexReg)
+				hint = c.regAlloc.AllocHinted(hint)
+				c.emitLoadSpill(hint, hintSpill, line)
+				c.emitOpCode(vm.OpArrayCopy, line)
+				c.emitByte(byte(hint))
+				c.emitUint16(uint16(offset + i))
+				c.emitByte(byte(elemReg))
+				c.emitByte(1)
 				c.regAlloc.Free(elemReg)
+				c.emitStoreSpill(hintSpill, hint, line)
+				c.regAlloc.Free(hint)
 			}
 			offset += n
 			continue
 		}
 		// Compile chunk elements into the allocated registers
 		for i := 0; i < n; i++ {
-			if _, err := c.compileNode(node.Elements[offset+i], startReg+Register(i)); err != nil {
+			if _, err := c.compileArrayLiteralElement(node, offset+i, startReg+Register(i), line); err != nil {
 				// Free already allocated regs before returning
 				for j := 0; j <= i; j++ {
 					c.regAlloc.Free(startReg + Register(j))
@@ -627,6 +763,8 @@ func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Reg
 			}
 		}
 		// Copy chunk into array at current offset
+		hint = c.regAlloc.AllocHinted(hint)
+		c.emitLoadSpill(hint, hintSpill, line)
 		c.emitOpCode(vm.OpArrayCopy, line)
 		c.emitByte(byte(hint))
 		c.emitUint16(uint16(offset))
@@ -636,7 +774,19 @@ func (c *Compiler) compileArrayLiteralSimple(node *parser.ArrayLiteral, hint Reg
 		for i := 0; i < n; i++ {
 			c.regAlloc.Free(startReg + Register(i))
 		}
+		c.emitStoreSpill(hintSpill, hint, line)
+		c.regAlloc.Free(hint)
 		offset += n
+	}
+
+	// Final reload: bring the finished array back into a live register -
+	// preferably the exact one the caller originally gave us.
+	hint = c.regAlloc.AllocHinted(originalHint)
+	c.emitLoadSpill(hint, hintSpill, line)
+	if hint != originalHint {
+		c.emitMove(originalHint, hint, line)
+		c.regAlloc.Free(hint) // don't leak the substitute AllocHinted fell back to
+		hint = originalHint
 	}
 
 	return hint, nil
@@ -655,18 +805,21 @@ func (c *Compiler) compileArrayLiteralWithSpread(node *parser.ArrayLiteral, hint
 
 	// Process each element, adding to the result array
 	// Free registers eagerly to avoid exhaustion with large arrays
-	for _, elem := range node.Elements {
-		switch e := elem.(type) {
-		case *parser.SpreadElement:
+	for i, elem := range node.Elements {
+		if spreadElem, isSpread := elem.(*parser.SpreadElement); isSpread {
 			// Compile the spread expression (should be an array)
 			spreadReg := c.regAlloc.Alloc()
-			_, err := c.compileNode(e.Argument, spreadReg)
+			_, err := c.compileNode(spreadElem.Argument, spreadReg)
 			if err != nil {
 				c.regAlloc.Free(spreadReg)
 				return BadRegister, err
 			}
 
-			// Use OpArraySpread to append all elements from spreadReg to hint
+			// Use OpArraySpread to append all elements from spreadReg to
+			// hint - a real spread must read its source through the
+			// iterator protocol (which resolves a hole in the SOURCE array
+			// to a present Undefined, per spec), so this is deliberately
+			// NOT OpArrayAppendRaw.
 			c.emitOpCode(vm.OpArraySpread, line)
 			c.emitByte(byte(hint))      // DestReg: result array (modified in place)
 			c.emitByte(byte(spreadReg)) // SrcReg: array to spread
@@ -674,32 +827,30 @@ func (c *Compiler) compileArrayLiteralWithSpread(node *parser.ArrayLiteral, hint
 			// Free spreadReg immediately
 			c.regAlloc.Free(spreadReg)
 
-		default:
-			// Regular element: compile and add to array
+		} else {
+			// Regular element (or an elision - see ArrayLiteral.Elisions):
+			// compile it (or load the Hole sentinel for an elision) and
+			// append the raw register value directly. This used to wrap
+			// the element in a synthetic 1-element array and OpArraySpread
+			// that in, which - for an elision - would have resolved the
+			// Hole to Undefined via OpArraySpread's iterator-based read
+			// before it ever reached the destination, silently turning
+			// `[1,,...xs,,2]`'s holes into present undefined values
+			// (paserati#300 follow-up). OpArrayAppendRaw is a plain slice
+			// append (ArrayObject.Append), so a Hole - or any other value -
+			// survives unchanged.
 			elemReg := c.regAlloc.Alloc()
-			_, err := c.compileNode(elem, elemReg)
+			_, err := c.compileArrayLiteralElement(node, i, elemReg, line)
 			if err != nil {
 				c.regAlloc.Free(elemReg)
 				return BadRegister, err
 			}
 
-			// Create a temporary single-element array and spread it
-			singleElemArrayReg := c.regAlloc.Alloc()
-			c.emitOpCode(vm.OpMakeArray, line)
-			c.emitByte(byte(singleElemArrayReg)) // DestReg: temporary array
-			c.emitByte(byte(elemReg))            // StartReg: single element
-			c.emitByte(1)                        // Count: 1 element
+			c.emitOpCode(vm.OpArrayAppendRaw, line)
+			c.emitByte(byte(hint))    // DestReg: result array (modified in place)
+			c.emitByte(byte(elemReg)) // ValueReg: value to append as-is
 
-			// Free elemReg - no longer needed after MakeArray
 			c.regAlloc.Free(elemReg)
-
-			// Spread the single-element array into the result
-			c.emitOpCode(vm.OpArraySpread, line)
-			c.emitByte(byte(hint))               // DestReg: result array (modified in place)
-			c.emitByte(byte(singleElemArrayReg)) // SrcReg: single-element array
-
-			// Free singleElemArrayReg - no longer needed after spread
-			c.regAlloc.Free(singleElemArrayReg)
 		}
 	}
 
@@ -712,6 +863,14 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 		debugPrintf("Compiling Object Literal (One-by-One): %s\n", node.String())
 	}
 	line := parser.GetTokenFromNode(node).Line
+
+	// originalHint is the register the caller expects the finished object
+	// back in; hint may be locally reassigned below (see the spill/reload
+	// around a nested container literal's value compile) whenever the
+	// register it started in isn't available again by the time it's next
+	// needed - keep it as a defensive fallback so that contract still holds
+	// even in that rare case (see the final reconciliation before return).
+	originalHint := hint
 
 	// 1. Create an empty object in hint register
 	c.emitMakeEmptyObject(hint, line)
@@ -830,14 +989,18 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 				}
 			}
 
-			// Compile the function value
+			// Compile the function value. Use compileFunctionLiteralAsObjectMethod (not the
+			// generic compileNode dispatch) so this method is compiled with isMethod=true -
+			// otherwise its synthesized display Name (set above) gets checked as if it were
+			// a real named-function-expression binding identifier (#204).
 			valueReg := c.regAlloc.Alloc()
 			regsToFree = append(regsToFree, valueReg)
-			_, err := c.compileNode(methodDef.Value, valueReg)
+			funcConstIndex, freeSymbols, err := c.compileFunctionLiteralAsObjectMethod(methodDef.Value, "")
 			if err != nil {
 				freePropertyRegs()
 				return BadRegister, err
 			}
+			c.emitClosure(valueReg, funcConstIndex, methodDef.Value, freeSymbols)
 
 			// Handle accessor properties (getters/setters)
 			if methodDef.Kind == "getter" || methodDef.Kind == "setter" {
@@ -930,7 +1093,9 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 				case *parser.NumberLiteral:
 					propName = keyNode.TokenLiteral()
 				}
-				if propName != "" {
+				// `__proto__: v` sets the prototype (isProtoSetter), so v is not
+				// named after the key.
+				if propName != "" && propName != "__proto__" {
 					// Set function name for anonymous functions
 					if arrowFunc, ok := prop.Value.(*parser.ArrowFunctionLiteral); ok {
 						// Arrow function - compile with name hint
@@ -939,12 +1104,21 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 							freePropertyRegs()
 							return BadRegister, compileErr
 						}
-						c.emitClosureGeneric(valueReg, funcConstIndex, arrowFunc.Token.Line, &parser.Identifier{Token: arrowFunc.Token, Value: propName}, freeSymbols)
+						c.emitClosureGeneric(valueReg, funcConstIndex, arrowFunc.Token.Line, &parser.Identifier{Token: arrowFunc.Token, Value: propName}, freeSymbols, true)
 						valueCompiled = true
-					} else if funcLit, ok := prop.Value.(*parser.FunctionLiteral); ok {
-						if funcLit.Name == nil || funcLit.Name.Value == "" {
-							funcLit.Name = &parser.Identifier{Token: funcLit.Token, Value: propName}
+					} else if funcLit, ok := prop.Value.(*parser.FunctionLiteral); ok && (funcLit.Name == nil || funcLit.Name.Value == "") {
+						// Anonymous function expression - pass the property key as a name
+						// hint so the function's .name is inferred WITHOUT creating a
+						// named-function-expression self-binding inside its body. Mutating
+						// funcLit.Name here would make `{ sync: function() { sync() } }`
+						// resolve `sync` to itself instead of the closed-over outer `sync` (#265).
+						funcConstIndex, freeSymbols, compileErr := c.compileFunctionLiteral(funcLit, propName)
+						if compileErr != nil {
+							freePropertyRegs()
+							return BadRegister, compileErr
 						}
+						c.emitClosure(valueReg, funcConstIndex, funcLit, freeSymbols)
+						valueCompiled = true
 					} else if classExpr, ok := prop.Value.(*parser.ClassExpression); ok {
 						// Inferred name from property - use prefix so no inner binding is created
 						if classExpr.Name == nil {
@@ -955,10 +1129,65 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 			}
 
 			if !valueCompiled {
+				// hint (this object's own reference) - and, for a computed
+				// key, keyReg - aren't needed again until this property's
+				// own store call just below, but would otherwise sit idle,
+				// live, and unusable by anything else for the ENTIRE
+				// duration of compiling prop.Value if it's itself a nested
+				// object/array literal: that recursive compile shares this
+				// same register file (unlike a method/function body, which
+				// gets its own), so depth costs one (or two, with a
+				// computed key) real registers per level for nothing more
+				// than moving a reference back into a register moments
+				// later - see paserati#471, the literal-nesting counterpart
+				// to #470's chained-assignment fix. Gated narrowly (only
+				// when the value is itself a container literal) so a
+				// literal whose properties are plain values - the
+				// overwhelming common case - pays nothing extra.
+				spillHint := isContainerLiteral(prop.Value)
+				var hintSpillSlot, keySpillSlot uint16
+				var spilledKey bool
+				if spillHint {
+					hintSpillSlot = c.AllocSpillSlot()
+					c.emitStoreSpill(hintSpillSlot, hint, line)
+					c.regAlloc.Free(hint)
+					if isComputedKey {
+						keySpillSlot = c.AllocSpillSlot()
+						c.emitStoreSpill(keySpillSlot, keyReg, line)
+						c.regAlloc.Free(keyReg)
+						spilledKey = true
+					}
+				}
+
 				_, err := c.compileNode(prop.Value, valueReg)
 				if err != nil {
 					freePropertyRegs()
 					return BadRegister, err
+				}
+
+				if spillHint {
+					hint = c.regAlloc.AllocHinted(hint)
+					c.emitLoadSpill(hint, hintSpillSlot, line)
+					if spilledKey {
+						oldKeyReg := keyReg
+						keyReg = c.regAlloc.AllocHinted(keyReg)
+						c.emitLoadSpill(keyReg, keySpillSlot, line)
+						if keyReg != oldKeyReg {
+							// regsToFree already holds keyReg's old identity
+							// (pushed when the key was first computed,
+							// above) - repoint it at wherever the reload
+							// actually landed so freePropertyRegs() below
+							// frees the right register instead of leaking
+							// this one and double-freeing (a silent no-op,
+							// per the allocator's own guard) the stale one.
+							for idx, r := range regsToFree {
+								if r == oldKeyReg {
+									regsToFree[idx] = keyReg
+									break
+								}
+							}
+						}
+					}
 				}
 			}
 			debugPrintf("--- OL Value Compiled. valueReg: R%d\n", valueReg)
@@ -1021,7 +1250,19 @@ func (c *Compiler) compileObjectLiteral(node *parser.ObjectLiteral, hint Registe
 		}
 	}
 
-	// The object is fully constructed in hint register
+	// The object is fully constructed in hint register - reconcile back to
+	// the caller's originally-supplied register in case a reload above
+	// landed somewhere else (routine, not just a defensive edge case: once
+	// a property's own recursive value compile has run, its own freed
+	// registers - including whatever this object's hint was relocated out
+	// of - are exactly what a *sibling* property's own temp allocations
+	// reach for first, so by the time a later reload wants it back it may
+	// well be in active use again).
+	if hint != originalHint {
+		c.emitMove(originalHint, hint, line)
+		c.regAlloc.Free(hint) // don't leak the substitute AllocHinted fell back to
+		hint = originalHint
+	}
 	return hint, nil
 }
 
@@ -1131,6 +1372,18 @@ func (c *Compiler) compileFunctionLiteralAsMethod(node *parser.FunctionLiteral, 
 	return c.compileFunctionLiteralWithOptions(node, nameHint, true, true)
 }
 
+// compileFunctionLiteralAsObjectMethod compiles a function literal as an object-literal
+// method (regular method, getter, or setter). Like class methods it has [[HomeObject]] for
+// super property access (isMethod=true), but unlike class methods it is NOT unconditionally
+// strict - object literals only become strict if the enclosing scope already is (#204: a
+// method's Name is a display name synthesized from its PropertyName for the function's own
+// .name property, not a real BindingIdentifier, so isMethod=true also exempts it from the
+// eval/arguments/FutureReservedWord binding-identifier checks that only apply to genuine
+// named function expressions).
+func (c *Compiler) compileFunctionLiteralAsObjectMethod(node *parser.FunctionLiteral, nameHint string) (uint16, []*Symbol, errors.PaseratiError) {
+	return c.compileFunctionLiteralWithOptions(node, nameHint, false, true)
+}
+
 // compileFunctionLiteralAsFieldInitializer compiles a function literal as a class field initializer.
 // Field initializers are strict mode (class bodies are strict) and forbid 'arguments' access in eval.
 // This is used when wrapping class field initializer expressions in functions.
@@ -1157,7 +1410,10 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	// 1.5. Set method compilation flag if this is a method (has [[HomeObject]])
 	functionCompiler.isMethodCompilation = isMethod
 
-	// 1.5a. Set class field initializer flag if specified via parameter or AST node
+	// 1.5a. Set class field initializer flag if specified via parameter or AST node.
+	// A non-arrow function nested in an initializer has its own 'arguments', so
+	// the flag inherited by newFunctionCompiler does not apply to it.
+	functionCompiler.isClassFieldInitializer = false
 	if len(isFieldInitializer) > 0 && isFieldInitializer[0] {
 		functionCompiler.isClassFieldInitializer = true
 	}
@@ -1178,8 +1434,12 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 		debugPrintf("// [compileFunctionLiteral] Detected 'use strict' directive in function body\n")
 	}
 
-	// 1.6. Strict mode validation: cannot use 'eval' or 'arguments' as function names
-	if functionCompiler.chunk.IsStrict && node.Name != nil {
+	// 1.6. Strict mode validation: cannot use 'eval' or 'arguments' as function names.
+	// This only applies to a genuine named-function-expression binding identifier,
+	// not a method's Name - for a method, node.Name is a display name synthesized
+	// from its PropertyName (an IdentifierName, which explicitly allows every
+	// reserved word) purely so the function's own .name property is correct (#204).
+	if functionCompiler.chunk.IsStrict && node.Name != nil && !isMethod {
 		if node.Name.Value == "eval" || node.Name.Value == "arguments" {
 			functionCompiler.addError(node.Name, fmt.Sprintf("SyntaxError: Function name '%s' is not allowed in strict mode", node.Name.Value))
 		}
@@ -1220,7 +1480,12 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	// If node.Name differs from nameHint or nameHint is empty, it's a named expression
 	var funcNameForInnerBinding string
 	var needsInnerNameBinding bool
-	if node.Name != nil {
+	// Methods (isMethod=true) never get an inner self-binding: node.Name for a method
+	// is a display name synthesized from its PropertyName for the function's own .name
+	// property, not a real BindingIdentifier (#204, #389). Only genuine named function
+	// expressions create the "the name refers to the function itself inside its body"
+	// binding.
+	if node.Name != nil && !isMethod {
 		// Check if this is a named function expression (not a declaration)
 		if nameHint == "" || nameHint != node.Name.Value {
 			// This is a named function expression - create inner binding
@@ -1238,6 +1503,12 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	// 2. Define parameters in the function compiler's *enclosed* scope
 	// Track seen parameter names for duplicate detection in strict mode
 	seenParams := make(map[string]bool)
+	// registerParamCount tracks how many of (named params, then rest param)
+	// ended up register-bound, in order - see FunctionObject.NumRegisterParams
+	// (paserati#467). Equals the full parameter count unless spilling was
+	// needed. Destructuring parameters (step 3.5 below) aren't counted here
+	// and remain register-only for now - see that step's own comment.
+	registerParamCount := 0
 
 	for _, param := range node.Parameters {
 		// Skip 'this' parameters - they don't have names and don't get compiled as regular parameters
@@ -1261,7 +1532,7 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 
 		// Strict mode validation: cannot use 'eval' or 'arguments' as parameter names
 		if functionCompiler.chunk.IsStrict && (param.Name.Value == "eval" || param.Name.Value == "arguments") {
-			functionCompiler.addError(param.Name, fmt.Sprintf("SyntaxError: Strict mode function may not have parameter named '%s'", param.Name.Value))
+			functionCompiler.addErrorWithCode(param.Name, errors.TS1100, fmt.Sprintf("Invalid use of '%s' in strict mode.", param.Name.Value))
 			// Continue defining it to avoid cascading errors
 		}
 
@@ -1278,13 +1549,105 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 			seenParams[param.Name.Value] = true
 		}
 
-		reg := functionCompiler.regAlloc.Alloc()
-		functionCompiler.currentSymbolTable.Define(param.Name.Value, reg)
+		// Bind to a register, or (paserati#467) a spill slot once the
+		// register budget reserved for parameters is exhausted.
+		_, usedRegister := functionCompiler.defineParamOrSpill(param.Name.Value)
+		if usedRegister {
+			registerParamCount++
+		}
 		// Track parameter names for var hoisting (var x; should not reset parameter x)
 		functionCompiler.parameterNames[param.Name.Value] = true
-		// Pin the register since parameters can be captured by inner functions
-		functionCompiler.regAlloc.Pin(reg)
-		debugPrintf("// [Compiling Function Literal] %s: Parameter %s defined in R%d\n", determinedFuncName, param.Name.Value, reg)
+		debugPrintf("// [Compiling Function Literal] %s: Parameter %s defined (register=%v)\n", determinedFuncName, param.Name.Value, usedRegister)
+	}
+
+	// 2.4. Reserve the rest parameter's register, if present, right here -
+	// before ANY default-value/destructuring-parameter compilation gets a
+	// chance to allocate and free its own temporary registers (step 3
+	// below). The VM does not look up the rest parameter's register by
+	// name at call time: it hard-codes the rest array's destination as
+	// register index `calleeFunc.Arity` (see call.go's prepareCall,
+	// several inlined fast paths in vm.go, and async.go), where Arity is
+	// simply the count of named (non-rest) parameters. That is only the
+	// correct register number if parameter registers were handed out
+	// gaplessly, in order, starting at 0 - true right after this loop
+	// (nothing has been freed yet, so the allocator's free list is empty
+	// and a fresh Alloc() must return the very next sequential register,
+	// i.e. exactly Arity). If the rest parameter's register were allocated
+	// later instead (as it used to be, at step 4), a default-parameter
+	// temp register freed in between could get recycled into that later
+	// Alloc() call, landing the rest parameter one or more registers past
+	// where the VM actually writes its array - so reading the rest
+	// parameter by name read whatever stale value (or a live temporary)
+	// happened to be sitting in the WRONG register, e.g.
+	// `function f(n, {step=1}={}, ...rest) { Array.isArray(rest) }` -
+	// `{step=1}={}` a plain, non-destructured, default-valued parameter
+	// hits this too, no destructuring required - reading false for an
+	// array that was actually passed (#443 investigation).
+	var restParamReg Register
+	var restParamSpillIdx uint16
+	var restParamIsSpilled bool
+	var restParamPattern parser.Expression // Save pattern for later destructuring
+	haveRestParam := node.RestParameter != nil
+	if haveRestParam {
+		if node.RestParameter.Pattern != nil {
+			// A destructured rest parameter (`...[x, y]` / `...{a, b}`) is
+			// destructured below (step 4.6) by compileNestedArrayParameter
+			// Pattern/compileNestedObjectParameterPattern, which read
+			// straight out of restParamReg as a register - they have no
+			// spill-slot-aware counterpart yet, so this case stays
+			// register-only (paserati#467 leaves it, like other
+			// destructuring parameters, as a documented gap: it still fails
+			// as a clean register-exhaustion compile error rather than
+			// miscompiling).
+			restParamReg = functionCompiler.regAlloc.Alloc()
+			functionCompiler.regAlloc.Pin(restParamReg)
+			registerParamCount++
+		} else {
+			restParamReg, restParamSpillIdx, restParamIsSpilled = functionCompiler.reserveRestParamSlot()
+			if !restParamIsSpilled {
+				registerParamCount++
+			}
+		}
+	}
+
+	// 2.5. Handle named function expression binding
+	// For named function expressions like: function g() { g(); }
+	// The name 'g' should be accessible inside and refer to the closure itself.
+	//
+	// This MUST happen before default-parameter/destructuring-parameter compilation
+	// (steps 3 and 3.5 below), which allocate and free temporary registers for things
+	// like the "is this param undefined?" check. If the name binding's register were
+	// allocated afterwards (as it used to be), the allocator could hand it the exact
+	// register number a temp register had just been freed from - and the VM writes
+	// the self-reference into that register number at call setup (see
+	// call.go prepareCall), before any bytecode runs. Default-parameter bytecode
+	// (which runs at function entry, ahead of the rest of the body) would then
+	// clobber the self-reference with its own temporary value before the recursive
+	// call ever executed, e.g. `function fact(n, {step=1}={}) { ...; fact(n-1, {step}); }`
+	// nested inside another function (#443).
+	if needsInnerNameBinding {
+		// Per ECMAScript spec: if a parameter has the same name as the function name,
+		// the parameter shadows the function name binding. Skip creating the inner
+		// binding in this case to avoid overriding the parameter register.
+		shadowedByParam := functionCompiler.parameterNames[funcNameForInnerBinding]
+		if !shadowedByParam && node.RestParameter != nil && node.RestParameter.Name != nil &&
+			node.RestParameter.Name.Value == funcNameForInnerBinding {
+			shadowedByParam = true
+		}
+		if shadowedByParam {
+			needsInnerNameBinding = false
+		} else {
+			// Allocate a register for the function name binding
+			nameBindingReg := functionCompiler.regAlloc.Alloc()
+			// Use DefineImmutable so assignments to the NFE name are silently ignored in non-strict mode
+			functionCompiler.currentSymbolTable.DefineImmutable(funcNameForInnerBinding, nameBindingReg)
+			functionCompiler.regAlloc.Pin(nameBindingReg) // Pin since it can be captured
+
+			// No bytecode needs to be emitted here - the VM will initialize this register
+			// when the function is called (see call.go prepareCall)
+			debugPrintf("// [Compiler] Function name binding '%s' allocated in R%d (will be initialized by VM)\n",
+				funcNameForInnerBinding, nameBindingReg)
+		}
 	}
 
 	// 3. Handle default parameters
@@ -1315,7 +1678,8 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 				paramIdx++
 				continue
 			}
-			// Get the parameter's register
+			// Get the parameter's symbol (register- or, paserati#467,
+			// spill-slot-bound)
 			symbol, _, exists := functionCompiler.currentSymbolTable.Resolve(param.Name.Value)
 			if !exists {
 				// This should not happen if parameter definition worked correctly
@@ -1323,54 +1687,8 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 				paramIdx++
 				continue
 			}
-			paramReg := symbol.Register
-
-			// Create a temporary register to hold undefined for comparison
-			undefinedReg := functionCompiler.regAlloc.Alloc()
-			functionCompiler.emitLoadUndefined(undefinedReg, param.Token.Line)
-
-			// Create another temporary register for the comparison result
-			compareReg := functionCompiler.regAlloc.Alloc()
-			functionCompiler.emitStrictEqual(compareReg, paramReg, undefinedReg, param.Token.Line)
-
-			// Jump if the comparison is false (parameter is not undefined, so keep original value)
-			jumpIfDefinedPos := functionCompiler.emitPlaceholderJump(vm.OpJumpIfFalse, compareReg, param.Token.Line)
-
-			// Free temporary registers
-			functionCompiler.regAlloc.Free(undefinedReg)
-			functionCompiler.regAlloc.Free(compareReg)
-
-			// Compile the default value expression
 			// Set TDZ tracking: parameters at index >= paramIdx are in TDZ
-			defaultValueReg := functionCompiler.regAlloc.Alloc()
-			var beforeMaxReg Register
-			if debugRegAlloc {
-				beforeMaxReg = functionCompiler.regAlloc.maxReg
-				fmt.Printf("// [PARAM_DEBUG] Before compileNode for param %s: maxReg=%d\\n", param.Name.Value, beforeMaxReg)
-			}
-			functionCompiler.currentDefaultParamIndex = paramIdx
-			functionCompiler.inDefaultParamScope = true
-			_, err := functionCompiler.compileNode(param.DefaultValue, defaultValueReg)
-			functionCompiler.inDefaultParamScope = false
-			functionCompiler.currentDefaultParamIndex = -1
-			if debugRegAlloc {
-				afterMaxReg := functionCompiler.regAlloc.maxReg
-				fmt.Printf("// [PARAM_DEBUG] After compileNode for param %s: maxReg was %d, now %d\\n", param.Name.Value, beforeMaxReg, afterMaxReg)
-			}
-			if err != nil {
-				// Continue with compilation even if default value has errors
-				functionCompiler.addError(param.DefaultValue, fmt.Sprintf("error compiling default value for parameter %s", param.Name.Value))
-			} else {
-				// Move the default value to the parameter register
-				if defaultValueReg != paramReg {
-					functionCompiler.emitMove(paramReg, defaultValueReg, param.Token.Line)
-					// Free the temporary default value register after moving
-					functionCompiler.regAlloc.Free(defaultValueReg)
-				}
-			}
-
-			// Patch the jump to come here (end of default value assignment)
-			functionCompiler.patchJump(jumpIfDefinedPos)
+			functionCompiler.emitParamDefault(symbol, param.DefaultValue, paramIdx, param.Token.Line, param.DefaultValue, param.Name.Value)
 		}
 		paramIdx++ // Increment for all non-skipped parameters
 	}
@@ -1388,9 +1706,13 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 			continue
 		}
 
-		// Allocate a register for this destructuring parameter
+		// Allocate a register for this destructuring parameter (always
+		// register-bound, never spilled - see the comment on this loop's
+		// declaration-order/positional assumptions; paserati#467 leaves this
+		// path as-is).
 		// The VM will place the argument value in this register during function call
 		paramReg := functionCompiler.regAlloc.Alloc()
+		registerParamCount++
 		debugPrintf("// [Compiler] Destructuring parameter %d allocated R%d\n", i, paramReg)
 
 		// Handle default value for destructuring parameter
@@ -1444,12 +1766,12 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 		// The destructuring will extract values from paramReg and bind them to local variables
 		switch pattern := param.Pattern.(type) {
 		case *parser.ArrayParameterPattern:
-			err := functionCompiler.compileNestedArrayParameterPattern(pattern, paramReg, false, param.Token.Line)
+			err := functionCompiler.compileNestedArrayParameterPattern(pattern, paramReg, false, false, param.Token.Line)
 			if err != nil {
 				functionCompiler.addError(param, fmt.Sprintf("error compiling parameter destructuring: %v", err))
 			}
 		case *parser.ObjectParameterPattern:
-			err := functionCompiler.compileNestedObjectParameterPattern(pattern, paramReg, false, param.Token.Line)
+			err := functionCompiler.compileNestedObjectParameterPattern(pattern, paramReg, false, false, param.Token.Line)
 			if err != nil {
 				functionCompiler.addError(param, fmt.Sprintf("error compiling parameter destructuring: %v", err))
 			}
@@ -1459,50 +1781,27 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	}
 
 	// 4. Handle rest parameter (if present)
-	var restParamReg Register
-	var restParamPattern parser.Expression // Save pattern for later destructuring
-	if node.RestParameter != nil {
-		// Allocate register for the rest parameter array
-		// The VM will populate this register with the rest arguments array
-		restParamReg = functionCompiler.regAlloc.Alloc()
-
+	// The register itself was already reserved at step 2.4, before default-
+	// value/destructuring temp registers could get in its way - here we
+	// just bind the name (or stash the pattern for step 4.6).
+	if haveRestParam {
 		// Check if it's a simple identifier or destructuring pattern
 		if node.RestParameter.Name != nil {
 			// Simple rest parameter like ...args
-			functionCompiler.currentSymbolTable.Define(node.RestParameter.Name.Value, restParamReg)
+			if restParamIsSpilled {
+				functionCompiler.currentSymbolTable.DefineSpilled(node.RestParameter.Name.Value, restParamSpillIdx)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in spill slot %d\n", node.RestParameter.Name.Value, restParamSpillIdx)
+			} else {
+				functionCompiler.currentSymbolTable.Define(node.RestParameter.Name.Value, restParamReg)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", node.RestParameter.Name.Value, restParamReg)
+			}
 			// Track rest parameter name for var hoisting
 			functionCompiler.parameterNames[node.RestParameter.Name.Value] = true
-			// Pin the register since rest parameters can be captured by inner functions
-			functionCompiler.regAlloc.Pin(restParamReg)
-			debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", node.RestParameter.Name.Value, restParamReg)
 		} else if node.RestParameter.Pattern != nil {
 			// Destructuring rest parameter like ...[x, y] or ...{a, b}
 			// Save the pattern for generating destructuring code after function prologue
 			restParamPattern = node.RestParameter.Pattern
 			debugPrintf("// [Compiler] Rest parameter with destructuring pattern in R%d\n", restParamReg)
-		}
-	}
-
-	// 4.5. Handle named function expression binding
-	// For named function expressions like: function g() { g(); }
-	// The name 'g' should be accessible inside and refer to the closure itself
-	if needsInnerNameBinding {
-		// Per ECMAScript spec: if a parameter has the same name as the function name,
-		// the parameter shadows the function name binding. Skip creating the inner
-		// binding in this case to avoid overriding the parameter register.
-		if functionCompiler.parameterNames[funcNameForInnerBinding] {
-			needsInnerNameBinding = false
-		} else {
-			// Allocate a register for the function name binding
-			nameBindingReg := functionCompiler.regAlloc.Alloc()
-			// Use DefineImmutable so assignments to the NFE name are silently ignored in non-strict mode
-			functionCompiler.currentSymbolTable.DefineImmutable(funcNameForInnerBinding, nameBindingReg)
-			functionCompiler.regAlloc.Pin(nameBindingReg) // Pin since it can be captured
-
-			// No bytecode needs to be emitted here - the VM will initialize this register
-			// when the function is called (see call.go prepareCall)
-			debugPrintf("// [Compiler] Function name binding '%s' allocated in R%d (will be initialized by VM)\n",
-				funcNameForInnerBinding, nameBindingReg)
 		}
 	}
 
@@ -1513,13 +1812,13 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 		switch pattern := restParamPattern.(type) {
 		case *parser.ArrayParameterPattern:
 			// Convert to destructuring and compile it
-			err := functionCompiler.compileNestedArrayParameterPattern(pattern, restParamReg, false, node.Token.Line)
+			err := functionCompiler.compileNestedArrayParameterPattern(pattern, restParamReg, false, false, node.Token.Line)
 			if err != nil {
 				functionCompiler.addError(node.RestParameter, fmt.Sprintf("error compiling rest parameter destructuring: %v", err))
 			}
 		case *parser.ObjectParameterPattern:
 			// Convert to destructuring and compile it
-			err := functionCompiler.compileNestedObjectParameterPattern(pattern, restParamReg, false, node.Token.Line)
+			err := functionCompiler.compileNestedObjectParameterPattern(pattern, restParamReg, false, false, node.Token.Line)
 			if err != nil {
 				functionCompiler.addError(node.RestParameter, fmt.Sprintf("error compiling rest parameter destructuring: %v", err))
 			}
@@ -1527,6 +1826,8 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 			functionCompiler.addError(node.RestParameter, "unsupported rest parameter pattern type")
 		}
 	}
+
+	functionCompiler.setupEvalEnv(node.Body, node.Token.Line)
 
 	// 4.5. For generators, emit OpInitYield AFTER compiling desugared parameter declarations
 	// The parser desugars destructuring parameters into const declarations at the start of the body
@@ -1536,7 +1837,19 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 
 		// Compile the body specially for generators to insert OpInitYield at the right place
 		bodyReg := functionCompiler.regAlloc.Alloc()
-		functionCompiler.isCompilingFunctionBody = true
+		// Note: deliberately NOT setting isCompilingFunctionBody=true here. That flag
+		// tells the *next* BlockStatement compileNode call "you are the function's own
+		// top-level body, don't create an enclosed scope for yourself" - it's consumed
+		// (and cleared) by the very first BlockStatement dispatch it sees. A generator's
+		// top-level body is never itself passed through compileNode (its statements are
+		// walked by hand below, to splice in OpInitYield at the right place), so setting
+		// this flag true here doesn't do anything at that level - it just survives to be
+		// wrongly consumed by the first NESTED block statement instead (e.g. an `if`'s
+		// consequence), telling it to skip creating its own enclosed scope. That made a
+		// block-scoped `let`/`const` inside the first nested block get predefined
+		// directly into the generator's own top-level symbol table (and never freed on
+		// block exit) rather than a scoped child table - leaking past the block and
+		// shadowing/clobbering any enclosing binding of the same name (#271).
 
 		// Get the body as a block statement (it's always a BlockStatement for function literals)
 		blockBody := node.Body
@@ -1578,9 +1891,15 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 					break // Stop when we hit a non-desugared statement
 				}
 
-				// Compile this desugared parameter declaration
+				// Compile this desugared parameter declaration. A compile
+				// error here must not be discarded - see the identical
+				// handling on the non-generator body path below (the
+				// carve-out that used to live here, for the `yield *\n expr`
+				// parser bug, was removed once that bug was fixed - #464).
 				stmtReg := functionCompiler.regAlloc.Alloc()
-				_, _ = functionCompiler.compileNode(stmt, stmtReg)
+				if _, err := functionCompiler.compileNode(stmt, stmtReg); err != nil {
+					functionCompiler.errors = append(functionCompiler.errors, err)
+				}
 				functionCompiler.regAlloc.Free(stmtReg)
 				desugarCount++
 
@@ -1619,29 +1938,102 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 				}
 			}
 
+			// Predefine top-level let/const bindings from remaining statements BEFORE
+			// OpInitYield too (#262). Regular (non-generator) function bodies get this
+			// via the general BlockStatement "pass 0" predefine step in compileNode,
+			// but a generator's body is compiled statement-by-statement here instead
+			// (to splice in OpInitYield at the right point), which skipped that pass
+			// entirely for let/const. Left unhandled, a body-local `const`/`let` had no
+			// entry in the generator's own symbol table until its declaration statement
+			// was compiled - so an *enclosing function's* same-named parameter or outer
+			// binding was found instead by the Resolve() calls compileConstStatement/
+			// compileLetStatement use to detect an already-predefined binding, and the
+			// body-local declaration silently wrote into (what it thought was) that
+			// existing register instead of ever defining its own local, leaving every
+			// read of the name resolve as a captured upvalue of the outer binding.
+			for _, stmt := range remainingStmts {
+				switch s := stmt.(type) {
+				case *parser.LetStatement:
+					for _, name := range parser.DeclaredNames(s) {
+						functionCompiler.predefineLexicalName(name, false, s.Token.Line)
+					}
+				case *parser.ConstStatement:
+					for _, name := range parser.DeclaredNames(s) {
+						functionCompiler.predefineLexicalName(name, true, s.Token.Line)
+					}
+				case *parser.ObjectDestructuringDeclaration:
+					if s.Token.Literal == "let" || s.Token.Literal == "const" {
+						for _, name := range extractDestructuringVarNames(s) {
+							functionCompiler.predefineLexicalName(name, s.Token.Literal == "const", s.Token.Line)
+						}
+					}
+				case *parser.ArrayDestructuringDeclaration:
+					if s.Token.Literal == "let" || s.Token.Literal == "const" {
+						for _, name := range extractArrayDestructuringVarNames(s) {
+							functionCompiler.predefineLexicalName(name, s.Token.Literal == "const", s.Token.Line)
+						}
+					}
+				}
+			}
+
+			// Function declarations are instantiated before the generator
+			// starts, with every sibling bound first, as the BlockStatement
+			// path does for an ordinary body. Compiling them one statement at a
+			// time instead left a forward reference to a later sibling
+			// resolving as a global (#755).
+			if len(blockBody.HoistedDeclarations) > 0 {
+				spillTemp := functionCompiler.regAlloc.Alloc()
+				if _, err := functionCompiler.emitHoistedFunctionDeclarations(blockBody.HoistedDeclarations, spillTemp); err != nil {
+					functionCompiler.errors = append(functionCompiler.errors, err)
+				}
+				functionCompiler.regAlloc.Free(spillTemp)
+			}
+
 			// NOW emit OpInitYield after desugared parameters and var hoisting
 			functionCompiler.emitOpCode(vm.OpInitYield, node.Body.Token.Line)
 			debugPrintf("// [Generator] Emitted OpInitYield after %d desugared parameter declarations\n", desugarCount)
 
-			// Compile remaining statements (the actual body)
+			// Compile remaining statements (the actual body). See the
+			// identical error handling on the desugared-parameter loop above.
 			for i := desugarCount; i < len(blockBody.Statements); i++ {
 				stmtReg := functionCompiler.regAlloc.Alloc()
-				_, _ = functionCompiler.compileNode(blockBody.Statements[i], stmtReg)
+				if _, err := functionCompiler.compileNode(blockBody.Statements[i], stmtReg); err != nil {
+					functionCompiler.errors = append(functionCompiler.errors, err)
+				}
 				functionCompiler.regAlloc.Free(stmtReg)
 			}
 		} else {
 			// Non-block body (arrow function expression) - just emit OpInitYield first
 			functionCompiler.emitOpCode(vm.OpInitYield, node.Body.Token.Line)
-			_, _ = functionCompiler.compileNode(node.Body, bodyReg)
+			if _, err := functionCompiler.compileNode(node.Body, bodyReg); err != nil {
+				functionCompiler.errors = append(functionCompiler.errors, err)
+			}
 		}
 
+		// Defensive reset only - this branch never sets isCompilingFunctionBody true
+		// (see the comment above), so this is normally a no-op. Left in case some
+		// nested compileNode call above ever sets it and fails to clear it itself.
 		functionCompiler.isCompilingFunctionBody = false
 		functionCompiler.regAlloc.Free(bodyReg)
 	} else {
 		// Non-generator: compile body normally
 		bodyReg := functionCompiler.regAlloc.Alloc()
 		functionCompiler.isCompilingFunctionBody = true
-		_, _ = functionCompiler.compileNode(node.Body, bodyReg)
+		if _, err := functionCompiler.compileNode(node.Body, bodyReg); err != nil {
+			// A compile error from the function body must not be discarded:
+			// this used to be a bare `_, _ =`, which let a statement that
+			// failed to compile (e.g. an array literal over the 65535-
+			// element limit, or any other compileNode error) silently
+			// produce truncated/wrong bytecode for the whole function -
+			// no error reported, process exits 0 - instead of failing the
+			// compile the way the identical construct at the top level of
+			// a script already correctly does. See the "Collect any
+			// additional errors from the sub-compilation" merge below,
+			// which only ever picked up errors added via functionCompiler's
+			// own addError/addErrorWithCode side-channel - never one
+			// returned directly from compileNode and dropped here.
+			functionCompiler.errors = append(functionCompiler.errors, err)
+		}
 		functionCompiler.isCompilingFunctionBody = false
 		functionCompiler.regAlloc.Free(bodyReg)
 	}
@@ -1659,6 +2051,9 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	// <<< END ADDED >>>
 
 	// <<< Get freeSymbols from the functionCompiler instance >>>
+	if functionCompiler.hasDirectEval {
+		c.captureVisibleForEval(functionCompiler)
+	}
 	freeSymbols := functionCompiler.freeSymbols
 	// Collect any additional errors from the sub-compilation
 	if len(functionCompiler.errors) > 0 {
@@ -1725,6 +2120,11 @@ func (c *Compiler) compileFunctionLiteralWithOptions(node *parser.FunctionLitera
 	}
 	functionChunk.HasSimpleParameterList = hasSimpleParams
 	funcValue := vm.NewFunction(arity, length, len(freeSymbols), int(regSize), node.RestParameter != nil, funcName, functionChunk, node.IsGenerator, node.IsAsync, false, functionCompiler.hasLocalCaptures) // isArrowFunction = false for regular functions
+	// MethodDefinition functions (object/class methods, accessors) have no
+	// [[Construct]] and no own "prototype".
+	funcValue.AsFunction().IsMethod = isMethod
+	funcValue.AsFunction().SourceText = c.sourceTextOf(node)
+	funcValue.AsFunction().NumRegisterParams = registerParamCount                                                                                                                                          // paserati#467
 
 	// Set the name binding register if this is a named function expression
 	if needsInnerNameBinding {
@@ -1766,8 +2166,10 @@ func hasStrictDirective(body *parser.BlockStatement) bool {
 			// ExpressionStatement but not a string literal - directive prologue ends
 			break
 		}
-		// This is a directive - check if it's "use strict"
-		if strLit.Value == "use strict" {
+		// This is a directive - check if it's "use strict". Directive Prologue
+		// matching is on raw source text, so a literal containing an escape
+		// sequence or line continuation (e.g. 'use str\ict') must not count.
+		if strLit.Value == "use strict" && !strLit.HasEscape {
 			return true
 		}
 		// Otherwise it's another directive (like "another directive"), continue checking

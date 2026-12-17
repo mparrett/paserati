@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -218,41 +219,73 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 
 	// 1. Pre-define the class name in the OUTER scope so the constructor can reference it
 	// This is needed for cases like: constructor() { Counter.increment(); }
-	// We temporarily define it with nilRegister, then update it later
 	// For eval code (isIndirectEval=true), class declarations should be local
 	// to the eval's lexical environment, not global.
-	isGlobalClassScope := c.enclosing == nil && !c.isIndirectEval
+	// Only a class at the top level of a Script/Module is a global binding;
+	// one in a block or a switch's case block is block-scoped.
+	isGlobalClassScope := c.enclosing == nil && !c.isIndirectEval && c.currentSymbolTable.Outer == nil
+	var classGlobalIdx uint16 // only meaningful when isGlobalClassScope
+	var classSpillSlot uint16 // only meaningful when !isGlobalClassScope
 	if isGlobalClassScope {
-		// Top-level class declaration
-		globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
-		c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
-		debugPrintf("// DEBUG compileClassDeclaration: Pre-defined global class '%s' at index %d\n", node.Name.Value, globalIdx)
+		// Top-level class declaration. The symbol table always binds the
+		// plain name (so intra-module references, including recursive
+		// self-reference and re-derivation by exports, resolve normally);
+		// only the underlying heap slot's key may be namespaced.
+		classGlobalIdx = c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
+		c.currentSymbolTable.DefineGlobal(node.Name.Value, classGlobalIdx)
+		debugPrintf("// DEBUG compileClassDeclaration: Pre-defined global class '%s' at index %d\n", node.Name.Value, classGlobalIdx)
 	} else {
-		// Local class declaration (or eval-scoped class)
-		c.currentSymbolTable.Define(node.Name.Value, nilRegister)
-		debugPrintf("// DEBUG compileClassDeclaration: Pre-defined local class '%s'\n", node.Name.Value)
+		// Local class declaration (or eval-scoped class).
+		// Pre-allocate a stable spill slot for the binding right now, before the
+		// constructor/methods compile, so any closure compiled while the class body
+		// compiles (the constructor's own self-reference, other methods, or nested
+		// functions inside them) captures the real, final storage location via
+		// CaptureFromSpill. The old approach defined this with a nilRegister
+		// placeholder that wasn't updated to the real register until after the
+		// whole class body - including all its methods - had already compiled, so
+		// any closure captured as an upvalue baked in a dangling nilRegister that
+		// never got fixed up (#128, same root-cause shape as #117/#119 but for
+		// function-scoped classes captured by upvalue instead of module-level
+		// ones). A spill slot is index-based like the global slot above, so it's
+		// stable across the whole compile - mirrors what compileClassExpression
+		// already does for named class expressions.
+		//
+		// A sibling hoisted function declared earlier in the same block may
+		// already have forced this class's spill slot into existence (see
+		// #141: the block-level pre-registration step that runs before hoisted
+		// function bodies compile) so that its own body - compiled ahead of
+		// this class's sequential position - could capture the real, final
+		// storage location too. Reuse that slot instead of allocating a
+		// second one, or the hoisted function's early capture and this
+		// declaration's own constructor store would end up in different
+		// slots.
+		if existing, ok := c.currentSymbolTable.store[node.Name.Value]; ok && existing.IsSpilled {
+			classSpillSlot = existing.SpillIndex
+			debugPrintf("// DEBUG compileClassDeclaration: Reusing pre-registered spill slot %d for local class '%s'\n", classSpillSlot, node.Name.Value)
+		} else {
+			classSpillSlot = c.AllocSpillSlot()
+			debugPrintf("// DEBUG compileClassDeclaration: Pre-defined local class '%s' in spill slot %d\n", node.Name.Value, classSpillSlot)
+		}
+		c.currentSymbolTable.DefineSpilled(node.Name.Value, classSpillSlot)
 	}
 
 	// Per ECMAScript spec (sec-runtime-semantics-classdefinitionevaluation):
 	// Create an inner scope with an immutable binding of the class name.
 	// This ensures methods inside the class see the immutable binding.
-	// NOTE: We don't allocate a separate register for the inner binding - that would
-	// cause register leaks when closures capture it. Instead, the inner binding shares
-	// storage with the outer binding (global or outer register). The TDZ case
-	// (class x extends x {}) is handled specially in heritage resolution.
+	// The inner binding shares storage with the outer binding (global index or
+	// spill slot). The TDZ case (class x extends x {}) is handled specially in
+	// heritage resolution.
 	var prevSymbolTable *SymbolTable
+	var innerSlot uint16 // the inner binding's own storage
 	if node.Name.Value != "" {
 		prevSymbolTable = c.currentSymbolTable
 		c.currentSymbolTable = NewEnclosedSymbolTable(c.currentSymbolTable)
-		// The inner binding shares storage with the outer binding but has IsStrictImmutable set.
-		// For globals, we use the same global index. For locals, we use nilRegister for now
-		// (will be updated to constructorReg later when the outer binding is updated).
-		if isGlobalClassScope {
-			globalIdx := c.GetGlobalIndex(node.Name.Value)
-			c.currentSymbolTable.DefineGlobalStrictImmutable(node.Name.Value, uint16(globalIdx))
-		} else {
-			c.currentSymbolTable.DefineStrictImmutable(node.Name.Value, nilRegister)
-		}
+		// The inner binding is a separate immutable binding: reassigning the
+		// outer class name (C = null) must not change what the class's own
+		// methods see through C. It gets its own spill slot, initialized
+		// with the constructor before static elements are evaluated.
+		innerSlot = c.AllocSpillSlot()
+		c.currentSymbolTable.DefineSpilledStrictImmutable(node.Name.Value, innerSlot)
 		debugPrintf("// DEBUG compileClassDeclaration: Created inner immutable binding for class '%s'\n", node.Name.Value)
 	}
 
@@ -320,10 +353,23 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 							superConstructorReg = symbol.Register
 							needToFreeSuperReg = false
 						}
+					} else if c.IsModuleMode() && c.moduleBindings != nil && c.moduleBindings.IsImported(superClassName) {
+						// Imported names are tracked in moduleBindings, never in the
+						// symbol table (see syncImportsFromTypeChecker), so an import
+						// always reaches this branch. Resolve it as an import rather
+						// than falling through to the builtin/global guess below: a
+						// module-scope class's global slot may not even be plain-keyed
+						// (see moduleGlobalKey, #103/#106), so guessing wrong here would
+						// silently read an unrelated, never-written slot.
+						superConstructorReg = c.regAlloc.Alloc()
+						needToFreeSuperReg = true
+						c.emitImportResolve(superConstructorReg, superClassName, node.Token.Line)
 					} else {
-						// Not in symbol table - might be a built-in class (Object, Array, etc.)
-						// Emit code to look up the global variable at runtime
-						globalIdx := c.GetOrAssignGlobalIndex(superClassName)
+						// Not in symbol table and not an import - might be a built-in
+						// class (Object, Array, etc.) or one of this module's own classes
+						// declared further down (#192). Emit code to look up the global
+						// variable at runtime.
+						globalIdx := c.GetOrAssignGlobalIndex(c.unresolvedGlobalKey(superClassName))
 						superConstructorReg = c.regAlloc.Alloc()
 						needToFreeSuperReg = true
 						c.emitGetGlobal(superConstructorReg, globalIdx, node.Token.Line)
@@ -358,8 +404,11 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 
 	// 1.5. Enter class brand context for private field tracking
 	// Each class gets a unique brand ID to distinguish its private fields from other classes
-	c.enterClassBrand()
+	brandID := c.enterClassBrand()
 	defer c.exitClassBrand()
+	// This evaluation of the class declares its own private names.
+	c.emitPushPrivateEnv(brandID, node.Token.Line)
+	defer c.emitOpCode(vm.OpPopPrivateEnv, node.Token.Line)
 
 	// 1.6. Declare all private fields this class has
 	// This must happen BEFORE compiling any methods so nested classes can distinguish
@@ -399,6 +448,23 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 
 	// Store decorators for use by setupClassPrototype
 	c.currentClassDecorators = classDecorators
+
+	// Initializers added by non-static method decorators run for each new
+	// instance, before its fields (#617). Collect them in a hidden binding in
+	// the class scope that the constructor's field initialization reads.
+	prevInstanceInits := c.currentInstanceInitializers
+	c.currentInstanceInitializers = ""
+	defer func() { c.currentInstanceInitializers = prevInstanceInits }()
+	if classDecorators != nil && hasInstanceMethodDecorators(node) {
+		name := "%instanceInitializers"
+		slot := c.AllocSpillSlot()
+		arrReg := c.regAlloc.Alloc()
+		c.emitMakeEmptyArray(arrReg, node.Token.Line)
+		c.emitStoreSpill(slot, arrReg, node.Token.Line)
+		c.regAlloc.Free(arrReg)
+		c.currentSymbolTable.DefineSpilled(name, slot)
+		c.currentInstanceInitializers = name
+	}
 
 	// 2. Create constructor function
 	constructorReg, err := c.compileConstructor(node, superConstructorReg)
@@ -440,8 +506,24 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 		c.regAlloc.Free(cachedProtoReg)
 	}
 
+	// Static fields and blocks see the class through its name (the inner
+	// binding is initialized before static elements are evaluated), so
+	// store the constructor now; step 5 stores it again in case a class
+	// decorator replaced it (#608).
+	if node.Name.Value != "" {
+		c.emitStoreSpill(innerSlot, constructorReg, node.Token.Line)
+		if isGlobalClassScope {
+			c.emitSetGlobalInit(classGlobalIdx, constructorReg, node.Token.Line)
+		} else {
+			c.emitStoreSpill(classSpillSlot, constructorReg, node.Token.Line)
+		}
+	}
+
 	// 4. Set up static members on the constructor
+	prevStaticThis, prevInStatic := c.currentStaticInitializerThis, c.inStaticMemberSetup
+	c.currentStaticInitializerThis, c.inStaticMemberSetup = constructorReg, true
 	err = c.setupStaticMembers(node, constructorReg)
+	c.currentStaticInitializerThis, c.inStaticMemberSetup = prevStaticThis, prevInStatic
 	if err != nil {
 		if prevSymbolTable != nil {
 			c.currentSymbolTable = prevSymbolTable
@@ -460,28 +542,49 @@ func (c *Compiler) compileClassDeclaration(node *parser.ClassDeclaration, hint R
 	}
 	c.currentClassDecorators = nil
 
-	// 5. Update the class constructor register/global
-	// For local classes, update BOTH the inner and outer bindings before restoring the outer scope
+	// 5. Store the finished constructor into the class bindings (a class
+	// decorator may have replaced it).
+	if node.Name.Value != "" && classDecorators != nil {
+		c.emitStoreSpill(innerSlot, constructorReg, node.Token.Line)
+	}
+	// 5. Store the finished constructor into the class binding.
+	// For local classes, the inner and outer bindings already share the same
+	// spill slot (defined up front in step 1), so a single store satisfies both.
 	if isGlobalClassScope {
 		// Top-level class declaration - set the global value
-		globalIdx := c.GetGlobalIndex(node.Name.Value)
-		c.emitSetGlobal(uint16(globalIdx), constructorReg, node.Token.Line)
+		c.emitSetGlobalInit(classGlobalIdx, constructorReg, node.Token.Line)
 		debugPrintf("// DEBUG compileClassDeclaration: Set global class '%s' to R%d\n", node.Name.Value, constructorReg)
 	} else {
-		// Local class declaration - update the inner binding's register first (while inner scope is active)
-		c.currentSymbolTable.UpdateRegister(node.Name.Value, constructorReg)
-		debugPrintf("// DEBUG compileClassDeclaration: Updated inner binding for class '%s' to R%d\n", node.Name.Value, constructorReg)
+		c.emitStoreSpill(classSpillSlot, constructorReg, node.Token.Line)
+		debugPrintf("// DEBUG compileClassDeclaration: Stored local class '%s' constructor into spill slot %d\n", node.Name.Value, classSpillSlot)
+		// #132: a class declared directly in a loop body needs the same
+		// per-iteration treatment as a let/const there - each iteration's
+		// closures over the class name should see that iteration's class,
+		// not whichever one the loop ends on.
+		c.declareLoopBodyLocalSpill(classSpillSlot)
 	}
+	if node.Name.Value != "" {
+		// Likewise each iteration's class keeps its own inner binding.
+		c.declareLoopBodyLocalSpill(innerSlot)
+	}
+	// constructorReg's value now lives in the global slot or spill slot above
+	// (the class's own binding was already predefined as global/spilled back
+	// in step 1, so every reference to this class name resolves there, never
+	// through this register again) - free it instead of leaking it for the
+	// rest of the enclosing function/module's compilation. This is the same
+	// missing-free bug already found and fixed for let/const/var
+	// declarations: a source file with many sequential top-level class
+	// declarations (a common bundler/codegen output shape - e.g.
+	// @aws-sdk/client-s3's dist-cjs/index.js declares ~150 `class XCommand
+	// extends ... {}` API command classes back to back inside its CJS
+	// wrapper function) would otherwise exhaust the 255-register budget at
+	// exactly 1 register held per class declaration, regardless of whether
+	// it has a superclass. See paserati#426.
+	c.regAlloc.Free(constructorReg)
 
 	// Restore outer scope
 	if prevSymbolTable != nil {
 		c.currentSymbolTable = prevSymbolTable
-	}
-
-	// For local classes, also update the outer binding
-	if !isGlobalClassScope {
-		c.currentSymbolTable.UpdateRegister(node.Name.Value, constructorReg)
-		debugPrintf("// DEBUG compileClassDeclaration: Updated outer binding for class '%s' to R%d\n", node.Name.Value, constructorReg)
 	}
 
 	// Class declarations don't produce a value for the hint register
@@ -509,8 +612,12 @@ func (c *Compiler) compileConstructor(node *parser.ClassDeclaration, superConstr
 		functionLiteral = c.createDefaultConstructor(node)
 	}
 
-	// Inject field initializers into the constructor body
-	functionLiteral = c.injectFieldInitializers(node, functionLiteral)
+	// Inject field initializers into the constructor body. For a derived
+	// class, pendingFieldInits comes back non-nil instead: it must run at
+	// each super() call site rather than at a fixed position in the body
+	// (see injectFieldInitializers).
+	var pendingFieldInits []parser.Statement
+	functionLiteral, pendingFieldInits = c.injectFieldInitializers(node, functionLiteral)
 
 	// Store the super class name in the compiler context so compileSuperConstructorCall can use it
 	// This is a simple approach that avoids complex free variable handling
@@ -526,6 +633,12 @@ func (c *Compiler) compileConstructor(node *parser.ClassDeclaration, superConstr
 	}
 	defer func() {
 		c.compilingSuperClassName = oldSuperClassName
+	}()
+
+	oldPendingFieldInits := c.pendingFieldInitStatements
+	c.pendingFieldInitStatements = pendingFieldInits
+	defer func() {
+		c.pendingFieldInitStatements = oldPendingFieldInits
 	}()
 
 	// Compile the constructor function
@@ -550,6 +663,8 @@ func (c *Compiler) compileConstructor(node *parser.ClassDeclaration, superConstr
 		funcObj := vm.AsFunction(funcConst)
 		// All class constructors must be called with 'new', per ECMAScript spec
 		funcObj.IsClassConstructor = true
+		// A class's toString is the whole class, not its constructor method.
+		funcObj.SourceText = c.sourceTextOf(node)
 		// Mark as derived constructor if this class extends another class
 		if node.SuperClass != nil {
 			funcObj.IsDerivedConstructor = true
@@ -930,16 +1045,52 @@ func (c *Compiler) addSetterToPrototype(method *parser.MethodDefinition, prototy
 	return nil
 }
 
-// injectFieldInitializers creates a new function literal with field initializers prepended to the constructor body
-func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functionLiteral *parser.FunctionLiteral) *parser.FunctionLiteral {
+// flattenCommaExpression returns expr's comma-joined ("," InfixExpression)
+// sub-expressions in left-to-right evaluation order. Comma chains parse
+// left-associatively (`a,b,c` is `((a,b),c)`), so this recurses down the
+// Left spine, collecting terms as it unwinds. Anything that isn't a comma
+// InfixExpression is returned as a single-element result unchanged - in
+// particular, a "," inside a call's argument list or an object/array
+// literal is part of a *different* Expression node entirely (arguments,
+// elements, ...), never seen here, so this can't misfire on those.
+func flattenCommaExpression(expr parser.Expression) []parser.Expression {
+	infix, ok := expr.(*parser.InfixExpression)
+	if !ok || infix.Operator != "," {
+		return []parser.Expression{expr}
+	}
+	return append(flattenCommaExpression(infix.Left), infix.Right)
+}
+
+// injectFieldInitializers prepares a class's field/private-method/accessor
+// initializers for its constructor. For a regular (non-derived) class they
+// are spliced directly into the returned function literal's body. For a
+// derived class they cannot be safely spliced at a fixed AST position (see
+// the comment below), so the returned function literal's body is left
+// unchanged and the initializer statements are returned separately, for the
+// caller to run at each super() call site instead.
+func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functionLiteral *parser.FunctionLiteral) (*parser.FunctionLiteral, []parser.Statement) {
 	// Collect field initializer statements
 	var fieldInitializers []parser.Statement
 
+	// Method decorators' instance initializers come first (#617).
+	if c.currentInstanceInitializers != "" {
+		fieldInitializers = append(fieldInitializers, &parser.RunInitializersStatement{
+			Token:        node.Token,
+			Initializers: &parser.Identifier{Token: node.Token, Value: c.currentInstanceInitializers},
+		})
+	}
+
 	// Extract field initializers from class properties
 	// Only include instance (non-static) fields - static fields are initialized separately
+	fieldsStart := len(fieldInitializers)
 	for i, property := range node.Body.Properties {
 		// Skip static fields - they're handled by setupStaticMembers, not the constructor
 		if property.IsStatic {
+			continue
+		}
+		// A `declare` field (including the ones a JS class gets for its
+		// `this.name = value` assignments) is type-only: it defines nothing.
+		if property.IsDeclare {
 			continue
 		}
 
@@ -988,6 +1139,8 @@ func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functi
 		fieldInitializers = append(fieldInitializers, fieldInitStatement)
 		debugPrintf("// DEBUG injectFieldInitializers: Added field initializer for '%s'\n", c.extractPropertyName(property.Key))
 	}
+
+	privateStart := len(fieldInitializers)
 
 	// Add private methods as field initializers
 	// Private methods are stored via OpSetPrivateMethod (not writable)
@@ -1069,7 +1222,13 @@ func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functi
 	// Now emit the accessor setup code
 	// We need to call: obj.SetPrivateAccessor(name, getter, setter)
 	// Since we're in bytecode, we'll emit this as a special private accessor initialization
-	for fieldName, accessor := range privateAccessors {
+	accessorNames := make([]string, 0, len(privateAccessors))
+	for fieldName := range privateAccessors {
+		accessorNames = append(accessorNames, fieldName)
+	}
+	sort.Strings(accessorNames)
+	for _, fieldName := range accessorNames {
+		accessor := privateAccessors[fieldName]
 		// For now, store these as special field initializers that will be handled
 		// during compilation. We'll create a synthetic call to SetPrivateAccessor.
 		// This is a bit of a hack, but it works within the current architecture.
@@ -1111,6 +1270,14 @@ func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functi
 		debugPrintf("// DEBUG injectFieldInitializers: Added private accessor initializer for '%s'\n", fieldName)
 	}
 
+	// InitializeInstanceElements adds every private method and accessor
+	// before running any field initializer, so initializers can use them.
+	reordered := make([]parser.Statement, 0, len(fieldInitializers))
+	reordered = append(reordered, fieldInitializers[:fieldsStart]...)
+	reordered = append(reordered, fieldInitializers[privateStart:]...)
+	reordered = append(reordered, fieldInitializers[fieldsStart:privateStart]...)
+	fieldInitializers = reordered
+
 	// ADDED: Extract parameter property assignments from constructor parameters
 	if functionLiteral.Parameters != nil {
 		for _, param := range functionLiteral.Parameters {
@@ -1142,49 +1309,36 @@ func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functi
 
 	// If no field initializers, return original function literal
 	if len(fieldInitializers) == 0 {
-		return functionLiteral
+		return functionLiteral, nil
 	}
-
-	// Create new body with field initializers at the correct position
-	// For derived classes, field initializers must come AFTER super() call
-	// For regular classes, they come at the beginning
-	newStatements := make([]parser.Statement, 0, len(fieldInitializers)+len(functionLiteral.Body.Statements))
 
 	isDerivedClass := node.SuperClass != nil
 	if isDerivedClass {
-		// Find the super() call and insert field initializers after it
-		insertPos := 0
-		foundSuper := false
-		for i, stmt := range functionLiteral.Body.Statements {
-			// Check if this statement contains a super() call
-			if exprStmt, ok := stmt.(*parser.ExpressionStatement); ok {
-				if callExpr, ok := exprStmt.Expression.(*parser.CallExpression); ok {
-					if _, isSuper := callExpr.Function.(*parser.SuperExpression); isSuper {
-						insertPos = i + 1 // Insert after this statement
-						foundSuper = true
-						break
-					}
-				}
-			}
-		}
-
-		if foundSuper {
-			// Insert field initializers after super() call
-			newStatements = append(newStatements, functionLiteral.Body.Statements[:insertPos]...)
-			newStatements = append(newStatements, fieldInitializers...)
-			newStatements = append(newStatements, functionLiteral.Body.Statements[insertPos:]...)
-		} else {
-			// No explicit super() call found - this is an error in real code,
-			// but for now prepend (will fail at runtime when fields try to access this)
-			debugPrintf("// WARNING: Derived class constructor without explicit super() call\n")
-			newStatements = append(newStatements, fieldInitializers...)
-			newStatements = append(newStatements, functionLiteral.Body.Statements...)
-		}
-	} else {
-		// Regular class - prepend field initializers
-		newStatements = append(newStatements, fieldInitializers...)
-		newStatements = append(newStatements, functionLiteral.Body.Statements...)
+		// For a derived class, field initializers must run immediately after
+		// `this` is bound by super() - which the spec ties to evaluating the
+		// SuperCall itself, not to whatever statement happens to contain it.
+		// Trying to find and splice them into the AST next to a super() call
+		// only worked when super() was its own top-level statement or comma
+		// chain (paserati#180: minifiers commonly merge `super(...);` with
+		// the statement after it into `super(...), <next>;`) - it silently
+		// missed a super() call nested any deeper, e.g. folded into an `if`
+		// condition's comma expression (paserati#504, a real shape produced
+		// by minifiers: `if (super(), this.x = t, cond) { ... }`).
+		//
+		// So leave the constructor body untouched here and instead hand the
+		// field initializers back to compileConstructor, which compiles them
+		// inline at every super()/super(...) call site
+		// (compileSuperConstructorCall / compileSpreadSuperCall), wherever
+		// in the body that site actually is.
+		debugPrintf("// DEBUG injectFieldInitializers: Deferring %d field initializers to super() call site(s)\n", len(fieldInitializers))
+		return functionLiteral, fieldInitializers
 	}
+
+	// Regular (non-derived) class - prepend field initializers, there's no
+	// super() call to tie them to.
+	newStatements := make([]parser.Statement, 0, len(fieldInitializers)+len(functionLiteral.Body.Statements))
+	newStatements = append(newStatements, fieldInitializers...)
+	newStatements = append(newStatements, functionLiteral.Body.Statements...)
 
 	// Create new function literal with modified body
 	newFunctionLiteral := &parser.FunctionLiteral{
@@ -1201,7 +1355,7 @@ func (c *Compiler) injectFieldInitializers(node *parser.ClassDeclaration, functi
 	}
 
 	debugPrintf("// DEBUG injectFieldInitializers: Created constructor with %d field initializers\n", len(fieldInitializers))
-	return newFunctionLiteral
+	return newFunctionLiteral, nil
 }
 
 // setupStaticMembers sets up static properties and methods on the constructor function
@@ -1211,7 +1365,7 @@ func (c *Compiler) setupStaticMembers(node *parser.ClassDeclaration, constructor
 	// Add static properties
 	// Note: We pass the property index so we can use pre-computed keys from computedFieldKeyVars
 	for i, property := range node.Body.Properties {
-		if property.IsStatic {
+		if property.IsStatic && !property.IsDeclare {
 			err := c.addStaticProperty(property, constructorReg, i)
 			if err != nil {
 				return err
@@ -1459,12 +1613,12 @@ func (c *Compiler) addStaticProperty(property *parser.PropertyDefinition, constr
 
 	// Check if this is a private field (ECMAScript # field)
 	if len(propertyName) > 0 && propertyName[0] == '#' {
-		// Private static field - strip the # and use OpSetPrivateField
+		// Private static field - strip the # and use OpDefinePrivateField
 		fieldName := propertyName[1:]
 		// Use branded key to distinguish private fields with same name in different classes
 		brandedKey := c.getPrivateFieldKey(fieldName)
 		propertyNameIdx := c.chunk.AddConstant(vm.String(brandedKey))
-		c.emitSetPrivateField(constructorReg, valueReg, propertyNameIdx, property.Token.Line)
+		c.emitDefinePrivateField(constructorReg, valueReg, propertyNameIdx, property.Token.Line)
 		debugPrintf("// DEBUG addStaticProperty: Static private field '%s' added to constructor\n", propertyName)
 	} else if _, isComputed := property.Key.(*parser.ComputedPropertyName); isComputed {
 		// Computed property key - use the pre-computed key from preEvaluateComputedFieldKeys
@@ -1891,84 +2045,6 @@ func (c *Compiler) createInheritedPrototypeFromCachedProto(cachedProtoReg Regist
 	c.emitCall(prototypeReg, callRegs, 1, line)
 }
 
-// getParentConstructorArity determines the number of parameters for a parent class constructor
-func (c *Compiler) getParentConstructorArity(superClassName string) int {
-	debugPrintf("// DEBUG getParentConstructorArity: Looking up constructor arity for '%s'\n", superClassName)
-
-	// For the inheritance tests, we know the specific class signatures:
-	// - Animal in class_inheritance.ts has 2 parameters (name, species)
-	// - Animal in class_FIXME_inheritance.ts has 1 parameter (name)
-	//
-	// As a temporary solution for the current WIP inheritance support,
-	// we'll inspect the actual test files we know exist
-
-	if c.typeChecker == nil || c.typeChecker.GetProgram() == nil {
-		debugPrintf("// DEBUG getParentConstructorArity: No type checker or program AST available, using hardcoded fallback\n")
-		// If we can't access the AST, use a heuristic approach
-		// The current tests use Animal class, so we'll provide reasonable defaults
-		if superClassName == "Animal" {
-			return 2 // Most common case for inheritance tests
-		}
-		return 0
-	}
-
-	// Search through ALL statements in the program for the parent class declaration
-	program := c.typeChecker.GetProgram()
-	debugPrintf("// DEBUG getParentConstructorArity: Searching through %d program statements\n", len(program.Statements))
-
-	for i, stmt := range program.Statements {
-		debugPrintf("// DEBUG getParentConstructorArity: Statement %d: %T\n", i, stmt)
-
-		// Check both ClassDeclaration and ExpressionStatement containing ClassExpression
-		if classDecl, ok := stmt.(*parser.ClassDeclaration); ok {
-			if classDecl.Name.Value == superClassName {
-				return c.extractConstructorArity(classDecl, superClassName)
-			}
-		} else if exprStmt, ok := stmt.(*parser.ExpressionStatement); ok {
-			if classExpr, ok := exprStmt.Expression.(*parser.ClassExpression); ok {
-				if classExpr.Name != nil && classExpr.Name.Value == superClassName {
-					// Convert ClassExpression to ClassDeclaration for processing
-					classDecl := &parser.ClassDeclaration{
-						Token:      classExpr.Token,
-						Name:       classExpr.Name,
-						SuperClass: classExpr.SuperClass,
-						Body:       classExpr.Body,
-					}
-					return c.extractConstructorArity(classDecl, superClassName)
-				}
-			}
-		}
-	}
-
-	// Parent class not found in current program
-	debugPrintf("// DEBUG getParentConstructorArity: Parent class '%s' not found in AST, using hardcoded fallback\n", superClassName)
-
-	// Hardcoded fallback for known test cases
-	if superClassName == "Animal" {
-		return 2 // Default to 2 for most inheritance tests
-	}
-	return 0
-}
-
-// extractConstructorArity extracts the parameter count from a class declaration's constructor
-func (c *Compiler) extractConstructorArity(classDecl *parser.ClassDeclaration, className string) int {
-	debugPrintf("// DEBUG extractConstructorArity: Found parent class '%s'\n", className)
-
-	// Find the constructor method in the class body
-	for _, method := range classDecl.Body.Methods {
-		if method.Kind == "constructor" {
-			// Extract parameter count from constructor function
-			paramCount := len(method.Value.Parameters)
-			debugPrintf("// DEBUG extractConstructorArity: Constructor has %d parameters\n", paramCount)
-			return paramCount
-		}
-	}
-
-	// No explicit constructor found, so it's a default constructor with 0 parameters
-	debugPrintf("// DEBUG extractConstructorArity: No explicit constructor found, defaulting to 0 args\n")
-	return 0
-}
-
 // compileFunctionLiteralWithThisClass compiles a function literal in a specific class context with `this` type information
 // Class methods are always compiled in strict mode per ECMAScript spec
 func (c *Compiler) compileFunctionLiteralWithThisClass(node *parser.FunctionLiteral, nameHint string, className string) (uint16, []*Symbol, errors.PaseratiError) {
@@ -1996,32 +2072,6 @@ func (c *Compiler) compileFunctionLiteralWithThisClass(node *parser.FunctionLite
 	// Fall back to strict compilation if no class context (class methods are always strict)
 	debugPrintf("// DEBUG compileFunctionLiteralWithThisClass: No class instance type found for '%s', falling back to strict compilation\n", className)
 	return c.compileFunctionLiteralStrict(node, nameHint)
-}
-
-// getCurrentClassInstanceType attempts to determine the current class instance type being compiled
-func (c *Compiler) getCurrentClassInstanceType() *types.ObjectType {
-	// Look for class context in the compilation stack
-	// For now, we'll use a simpler approach: check if there's a program with classes
-	if c.typeChecker == nil || c.typeChecker.GetProgram() == nil {
-		return nil
-	}
-
-	program := c.typeChecker.GetProgram()
-	// Find the most recent class declaration being compiled
-	// This is a simplified approach - in a full implementation we'd track compilation context
-	for _, stmt := range program.Statements {
-		if classDecl, ok := stmt.(*parser.ClassDeclaration); ok {
-			// Try to get the class instance type from the type checker
-			if classType, exists := c.typeChecker.GetEnvironment().ResolveType(classDecl.Name.Value); exists {
-				if objType, ok := classType.(*types.ObjectType); ok && objType.IsClassInstance() {
-					debugPrintf("// DEBUG getCurrentClassInstanceType: Found class instance type '%s'\n", classDecl.Name.Value)
-					return objType
-				}
-			}
-		}
-	}
-
-	return nil
 }
 
 // compileFunctionLiteralWithThisType compiles a function literal with a specific `this` type

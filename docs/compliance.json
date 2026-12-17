@@ -2,8 +2,8 @@
   "test262_language": {
     "name": "Test262 language",
     "total": 23523,
-    "passed": 23141,
-    "failed": 382,
+    "passed": 23261,
+    "failed": 262,
     "skipped": 0,
     "timeout": 0,
     "version": ""
@@ -11,19 +11,28 @@
   "test262_builtins": {
     "name": "Test262 built-ins",
     "total": 23294,
-    "passed": 16862,
-    "failed": 6432,
+    "passed": 21477,
+    "failed": 1817,
     "skipped": 0,
     "timeout": 0,
     "version": ""
   },
-  "typescript": {
-    "name": "TypeScript 6.0.0",
-    "total": 4928,
-    "passed": 3341,
-    "failed": 1114,
-    "skipped": 473,
+  "typescript_loose": {
+    "name": "TypeScript 6.0.3 (loose)",
+    "total": 7127,
+    "passed": 5442,
+    "failed": 277,
+    "skipped": 1408,
     "timeout": 0,
-    "version": "6.0.0"
+    "version": "6.0.3"
+  },
+  "typescript_exact": {
+    "name": "TypeScript 6.0.3 (exact)",
+    "total": 7127,
+    "passed": 4700,
+    "failed": 1019,
+    "skipped": 1408,
+    "timeout": 0,
+    "version": "6.0.3"
   }
 }

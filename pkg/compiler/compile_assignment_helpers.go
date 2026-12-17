@@ -21,6 +21,13 @@ type DestructuringTargetRef struct {
 	SymbolName string
 	IsGlobal   bool
 	GlobalIdx  uint16
+	// IsUpvalue is true when Symbol was resolved from an ENCLOSING function's
+	// scope rather than this one (#276): Symbol.Register is then a register
+	// index in that other function's frame, meaningless as a register number
+	// here, so the assignment must go through UpvalueIndex/OpSetUpvalue
+	// instead of a raw move into Symbol.Register.
+	IsUpvalue    bool
+	UpvalueIndex uint16
 
 	// For MemberExpression targets (obj.prop)
 	ObjReg  Register // Pre-evaluated object
@@ -64,21 +71,38 @@ func (c *Compiler) compileDestructuringTargetRef(target parser.Expression, line 
 			}
 		}
 
-		symbol, _, found := c.currentSymbolTable.Resolve(targetNode.Value)
+		symbol, definingTable, found := c.currentSymbolTable.Resolve(targetNode.Value)
 		if !found {
-			// In strict mode, this is a ReferenceError
-			// In non-strict mode, it's an implicit global
-			if c.chunk.IsStrict {
+			// In strict mode an unresolvable reference is a ReferenceError; in
+			// non-strict mode it's an implicit global. A name that already has a
+			// global slot - including this module's own not-yet-compiled top-level
+			// declaration, see unresolvedGlobalKey - is resolvable either way (#192).
+			globalKey := c.unresolvedGlobalKey(targetNode.Value)
+			if c.chunk.IsStrict && !c.GlobalExists(globalKey) {
 				ref.IsGlobal = false // Will emit error at assignment time
 			} else {
 				ref.IsGlobal = true
-				ref.GlobalIdx = c.GetOrAssignGlobalIndex(targetNode.Value)
+				ref.GlobalIdx = c.GetOrAssignGlobalIndex(globalKey)
 			}
 		} else {
 			ref.Symbol = &symbol
 			ref.IsGlobal = symbol.IsGlobal
 			if symbol.IsGlobal {
 				ref.GlobalIdx = symbol.GlobalIndex
+			} else if !symbol.IsSpilled && definingTable != c.currentSymbolTable &&
+				c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
+				// The variable is a free variable captured from an enclosing
+				// function (#276). symbol.Register is a register index in
+				// THAT function's own frame - using it as a register number
+				// in this one (as the plain-local branch below would) either
+				// corrupts an unrelated local sharing that number here, or,
+				// if the number exceeds this function's own RegisterSize,
+				// panics the VM with a raw "index out of range" the moment
+				// it's written. Route through the same upvalue machinery
+				// compileAssignmentExpression uses for `x = value` against a
+				// captured variable.
+				ref.IsUpvalue = true
+				ref.UpvalueIndex = c.addFreeSymbol(targetNode, &symbol)
 			}
 		}
 		return ref, nil
@@ -176,11 +200,18 @@ func (c *Compiler) assignToDestructuringTargetRef(ref *DestructuringTargetRef, v
 				c.emitSetGlobal(ref.Symbol.GlobalIndex, valueReg, line)
 			} else if ref.Symbol.IsSpilled {
 				c.emitStoreSpill(ref.Symbol.SpillIndex, valueReg, line)
+			} else if ref.IsUpvalue {
+				// Captured from an enclosing function - see the identical
+				// comment in compileDestructuringTargetRef (#276).
+				c.emitSetUpvalue(ref.UpvalueIndex, valueReg, line)
 			} else {
 				if valueReg != ref.Symbol.Register {
 					c.emitMove(ref.Symbol.Register, valueReg, line)
 				}
 			}
+		} else if c.isImportBinding(ref.SymbolName) {
+			// Import bindings are immutable.
+			c.emitConstAssignmentError(ref.SymbolName, line)
 		} else if ref.IsGlobal {
 			c.emitSetGlobal(ref.GlobalIdx, valueReg, line)
 		} else {
@@ -358,13 +389,14 @@ func (c *Compiler) emitDestructuringNullCheck(valueReg Register, line int) {
 	notNullJump := c.emitPlaceholderJump(vm.OpJumpIfFalse, checkReg, line)
 
 	// Throw TypeError: Cannot destructure null
-	errorReg := c.regAlloc.Alloc()
+	// OpCall reads its argument from errorReg+1: allocate the pair contiguously.
+	errorReg := c.regAlloc.AllocContiguous(2)
+	msgReg := errorReg + 1
 	defer c.regAlloc.Free(errorReg)
+	defer c.regAlloc.Free(msgReg)
 	typeErrorGlobalIdx := c.GetOrAssignGlobalIndex("TypeError")
 	c.emitGetGlobal(errorReg, typeErrorGlobalIdx, line)
 
-	msgReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(msgReg)
 	msgConstIdx := c.chunk.AddConstant(vm.String("Cannot destructure 'null'"))
 	c.emitLoadConstant(msgReg, msgConstIdx, line)
 

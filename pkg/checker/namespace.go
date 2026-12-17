@@ -2,6 +2,7 @@ package checker
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
@@ -20,17 +21,89 @@ import (
 //     namespace's exports; non-exported declarations are local to the body env.
 //   - `declare namespace` is type-only (no runtime effect), but contributes the
 //     same bindings.
+type pendingNamespace struct {
+	decl     *parser.NamespaceDeclaration
+	exported bool
+}
+
+// checkPendingNamespace checks a top-level namespace declaration in Pass 1,
+// unless a qualified type name met earlier already checked it on demand.
+func (c *Checker) checkPendingNamespace(node *parser.NamespaceDeclaration, exported bool) {
+	if c.earlyNamespaces[node] {
+		return
+	}
+	c.earlyNamespaces[node] = true
+	if node.Name != nil {
+		if rest := c.pendingNamespaces[node.Name.Value]; len(rest) > 0 && rest[0].decl == node {
+			c.pendingNamespaces[node.Name.Value] = rest[1:]
+		}
+	}
+	c.checkNamespaceDeclaration(node)
+	if exported {
+		c.processExportDeclaration(node)
+	}
+}
+
+// resolvePendingNamespace checks the top-level declarations of namespace name
+// that Pass 1 has not reached yet, so a qualified type name in an earlier
+// declaration (`interface S { p: S.P }` before `namespace S`) sees its members.
+func (c *Checker) resolvePendingNamespace(name string) {
+	decls := c.pendingNamespaces[name]
+	if len(decls) == 0 {
+		return
+	}
+	delete(c.pendingNamespaces, name)
+	outerEnv := c.env
+	c.env = c.pendingAliasEnv
+	defer func() { c.env = outerEnv }()
+	for _, p := range decls {
+		c.checkPendingNamespace(p.decl, p.exported)
+	}
+}
+
 func (c *Checker) checkNamespaceDeclaration(node *parser.NamespaceDeclaration) {
 	if node == nil || node.Name == nil {
 		return
 	}
 	name := node.Name.Value
+	exportedDecl := c.nsDeclExported || node.IsExported
+	c.nsDeclExported = false
 
 	// 1. Get-or-create the NamespaceType in the current scope. We look in the
 	//    type env: a NamespaceType always lives there.
 	var nsType *types.NamespaceType
-	if existing, found := c.env.ResolveTypeLocal(name); found {
-		if ns, ok := existing.(*types.NamespaceType); ok {
+	var ambientMod *ambientModule
+	if node.AmbientModule {
+		// `declare module "m"` / `declare global`: check the body, bind no name.
+		switch {
+		case c.isModuleAugmentation(node):
+			nsType = types.NewNamespaceType(name)
+			nsType.Declare = true
+			c.augmentations = append(c.augmentations, moduleAugmentation{specifier: name, ns: nsType})
+		case name != "global" && c.sharedGlobals != nil && c.namespaceBodyDepth == 0:
+			// An ambient module declaration in a script file declares the
+			// module "m", merged with its other declarations.
+			ambientMod = c.sharedGlobals.ambientModuleFor(name)
+			nsType = ambientMod.ns
+			c.sharedGlobals.mu.Lock()
+			ambientMod.shorthand = node.Shorthand && (!ambientMod.declared || ambientMod.shorthand)
+			ambientMod.declared = true
+			c.sharedGlobals.mu.Unlock()
+		default:
+			nsType = types.NewNamespaceType(name)
+			nsType.Declare = true
+		}
+	} else if existing, found := c.env.ResolveTypeLocal(name); found {
+		if c.env.seededNamespaces[name] && !exportedDecl {
+			// A non-exported namespace does not merge with the exported
+			// namespace of the same name an earlier body of the parent
+			// declared: it is a separate local declaration.
+			delete(c.env.typeAliases, name)
+			delete(c.env.symbols, name)
+			delete(c.env.seededNamespaces, name)
+		} else if ns, ok := existing.(*types.NamespaceType); ok {
+			nsType = ns
+		} else if ns := c.env.mergedNamespaces[name]; ns != nil {
 			nsType = ns
 		}
 	}
@@ -38,16 +111,76 @@ func (c *Checker) checkNamespaceDeclaration(node *parser.NamespaceDeclaration) {
 		nsType = types.NewNamespaceType(name)
 		nsType.Declare = node.Declare
 		// Bind in type env (for namespace-qualified type names like N.X).
-		c.env.DefineTypeAlias(name, nsType)
+		if !c.env.DefineTypeAlias(name, nsType) {
+			// A class (or other type) of the name has the type: the
+			// namespace merged with it is found through mergedNamespaces.
+			c.env.recordMergedNamespace(name, nsType)
+		}
+		// A function or class of the same name merges with the namespace
+		// (`declare function e(): e.App; declare namespace e { ... }`, as
+		// @types/express declares): the value is callable or constructible
+		// and has the namespace's members, so the namespace's values are
+		// that value's own members.
+		if prev, ok := c.env.symbols[name]; ok && !node.AmbientModule {
+			if fn, ok := prev.Type.(*types.ObjectType); ok && (len(fn.CallSigs()) > 0 || len(fn.ConstructSigs()) > 0) {
+				nsType.ValueShape = fn
+				nsType.Instantiated = true
+			}
+		}
+		// The namespace object prints as `typeof N`, as tsc does.
+		if !node.AmbientModule && nsType.ValueShape.DisplayName == "" && nsType.ValueShape.GenericName == "" {
+			nsType.ValueShape.DisplayName = "typeof " + c.qualifiedDeclName(name)
+		}
 		// Bind ValueShape in value env so `N.x` member access resolves through
 		// ordinary ObjectType property lookup.
 		c.env.Define(name, nsType.ValueShape, false)
+		c.env.MarkBindingKind(name, BindingNamespace)
+	}
+
+	if parser.IsInstantiatedNamespace(node.Body) {
+		nsType.Instantiated = true
+	}
+	if meta := nsType.ValueShape.ClassMeta; meta != nil {
+		// Merged with a class: its exported values are public static
+		// members of the class.
+		defer func() {
+			for _, member := range nsType.ValueShape.PropertyNames() {
+				if meta.MemberAccess[member] == nil {
+					meta.AddMember(member, types.AccessPublic, true, false)
+				}
+			}
+		}()
 	}
 
 	// 2. Create an enclosed environment for the body.
 	outerEnv := c.env
-	bodyEnv := NewEnclosedEnvironment(outerEnv)
+	// A namespace body is a var scope of its own, like a function body.
+	bodyEnv := NewFunctionEnvironment(outerEnv)
+	if node.AmbientModule && name == "global" && c.globalScope != nil {
+		// `declare global { ... }` declares in the global scope, but its
+		// names resolve lexically: the module's own imports and aliases
+		// (`type _Request = ...; declare global { interface Request extends
+		// _Request {} }`, as @types/node writes) are visible in it.
+		bodyEnv = newGlobalAugmentationEnvironment(c.globalScope, outerEnv)
+	}
 	c.env = bodyEnv
+
+	// Members of an ambient namespace are exported with or without the
+	// `export` keyword.
+	outerAmbient := c.inAmbientNamespace
+	c.inAmbientNamespace = outerAmbient || node.Declare
+	c.namespaceBodyDepth++
+	outerNames := c.namespaceNames
+	bodyNames := append(outerNames[:len(outerNames):len(outerNames)], name)
+	if node.AmbientModule {
+		bodyNames = outerNames
+	}
+	c.namespaceNames = bodyNames
+	defer func() {
+		c.inAmbientNamespace = outerAmbient
+		c.namespaceBodyDepth--
+		c.namespaceNames = outerNames
+	}()
 
 	// Seed bodyEnv with existing NAMESPACE children from nsType so that merge passes
 	// find and reuse child namespaces. Only seed NamespaceType members — other types
@@ -56,45 +189,130 @@ func (c *Checker) checkNamespaceDeclaration(node *parser.NamespaceDeclaration) {
 		if nsChild, ok := childT.(*types.NamespaceType); ok {
 			bodyEnv.DefineTypeAlias(childName, nsChild)
 			bodyEnv.Define(childName, nsChild.ValueShape, false)
+			if bodyEnv.seededNamespaces == nil {
+				bodyEnv.seededNamespaces = make(map[string]bool)
+			}
+			bodyEnv.seededNamespaces[childName] = true
 		}
 	}
 
 	// 3. Walk each body statement and dispatch. We deliberately use a single-
 	//    pass walk inside namespaces (good enough for our smoke tests; can be
 	//    upgraded to multi-pass if needed later).
+	if ambientMod != nil && node.Body != nil {
+		// The module's other declarations' types are visible by bare name
+		// (and an interface declared again merges with them), and the
+		// body's imports are bound before its declarations resolve.
+		for typeName, t := range nsType.TypeMembers {
+			if _, isNs := t.(*types.NamespaceType); !isNs {
+				bodyEnv.DefineTypeAlias(typeName, t)
+			}
+		}
+		c.bindAmbientModuleImports(node.Body, bodyEnv)
+	}
 	if node.Body != nil {
 		// Mirror the top-level checker passes:
 		//   Pass A: interfaces, type aliases, classes, nested namespaces (types).
 		//   Pass B: hoist function signatures (so interfaces are available for
 		//           parameter type resolution).
 		//   Pass C: visit remaining body statements.
-		c.preprocessNamespaceTypes(node.Body, nsType)
-		c.hoistNamespaceFunctions(node.Body, bodyEnv)
-
-		for _, stmt := range node.Body.Statements {
-			if stmt == nil {
-				continue
-			}
-			c.checkNamespaceBodyStatement(stmt, nsType)
+		// While the top-level passes run, the body's value statements wait
+		// until Pass 2.5: they may reference top-level functions, variables and
+		// classes that are only declared by Pass 2. The queue slot is reserved
+		// first so an enclosing namespace's body runs before its nested ones.
+		slot := -1
+		if c.deferMethodBodies && c.blockDepth == 0 && c.functionNestingDepth == 0 {
+			slot = len(c.deferredMethodBodies)
+			c.deferredMethodBodies = append(c.deferredMethodBodies, deferredMethodBodyCheck{})
 		}
-	}
+		c.preprocessNamespaceTypes(node.Body, nsType)
+		if slot >= 0 {
+			slot = c.moveClassBodiesBeforeSlot(slot)
+		}
+		// Names the body's var statements declare must exist while the
+		// function signatures are hoisted (`typeof a` in a parameter type).
+		c.hoistAnnotatedNamespaceVars(node.Body, bodyEnv)
+		c.hoistVarNames(bodyEnv, node.Body.Statements)
+		c.hoistNamespaceFunctions(node.Body, bodyEnv, nsType)
 
-	// 4. Report pending overload signatures with no implementation (TS2391),
-	// matching how checkBlockStatement validates block scopes. Skipped in
-	// `declare namespace` bodies, where bodiless function declarations are
-	// the norm in ambient contexts.
-	if !node.Declare {
-		for _, sigs := range bodyEnv.GetAllPendingOverloads() {
-			for _, sig := range sigs {
-				if sig.Name != nil {
-					c.addError(sig.Name, "Function implementation is missing or not immediately following the declaration.")
+		ambientBody := c.inAmbientNamespace
+		runBody := func() {
+			// The body may run after checkNamespaceDeclaration returned (it is
+			// deferred to Pass 2.5), so its ambient/namespace context is
+			// re-established here.
+			prevEnv := c.env
+			prevAmbient := c.inAmbientNamespace
+			prevModule := c.currentAmbientModule
+			c.env = bodyEnv
+			c.inAmbientNamespace = ambientBody
+			c.currentAmbientModule = ambientMod
+			c.namespaceBodyDepth++
+			prevNames := c.namespaceNames
+			c.namespaceNames = bodyNames
+			defer func() {
+				c.inAmbientNamespace = prevAmbient
+				c.currentAmbientModule = prevModule
+				c.namespaceBodyDepth--
+				c.namespaceNames = prevNames
+			}()
+			// Exported values of earlier declarations of this namespace are
+			// visible by bare name in a merged body. (Done here, not before
+			// the body is queued: earlier bodies publish their exports when
+			// they run.)
+			for valueName, valueType := range nsType.ValueShape.Props() {
+				if _, isNs := nsType.TypeMembers[valueName].(*types.NamespaceType); isNs {
+					continue
 				}
+				bodyEnv.Define(valueName, valueType, false)
 			}
+			c.hoistVarNames(bodyEnv, node.Body.Statements)
+			c.preRegisterBlockScoped(node.Body.Statements)
+			for _, stmt := range node.Body.Statements {
+				if stmt == nil {
+					continue
+				}
+				c.checkNamespaceBodyStatement(stmt, nsType)
+			}
+			c.checkNamespaceOverloads(node, bodyEnv)
+			c.env = prevEnv
+		}
+		if slot >= 0 {
+			c.deferredMethodBodies[slot] = deferredMethodBodyCheck{env: bodyEnv, run: runBody}
+		} else {
+			runBody()
 		}
 	}
 
 	// 5. Restore env.
 	c.env = outerEnv
+}
+
+// moveClassBodiesBeforeSlot reorders the deferred queue so the method bodies of
+// the classes declared in a namespace body (queued while its types were
+// preprocessed, after the body's reserved slot) run before the body's own
+// statements. A statement such as `var c = new C(); c.get()` then sees the
+// return types inferred for C's accessors and methods, as tsc's lazy inference
+// gives it. It returns the slot's new index.
+func (c *Checker) moveClassBodiesBeforeSlot(slot int) int {
+	queue := c.deferredMethodBodies
+	var classes, rest []deferredMethodBodyCheck
+	for _, d := range queue[slot+1:] {
+		if d.run == nil && d.body != nil {
+			classes = append(classes, d)
+		} else {
+			rest = append(rest, d)
+		}
+	}
+	if len(classes) == 0 {
+		return slot
+	}
+	moved := append([]deferredMethodBodyCheck{}, queue[:slot]...)
+	moved = append(moved, classes...)
+	newSlot := len(moved)
+	moved = append(moved, queue[slot])
+	moved = append(moved, rest...)
+	c.deferredMethodBodies = moved
+	return newSlot
 }
 
 // preprocessNamespaceTypes does an early pass over the body that processes
@@ -104,7 +322,31 @@ func (c *Checker) checkNamespaceDeclaration(node *parser.NamespaceDeclaration) {
 func (c *Checker) preprocessNamespaceTypes(body *parser.BlockStatement, nsType *types.NamespaceType) {
 	process := func(inner parser.Statement, exported bool) {
 		switch n := inner.(type) {
+		case *parser.ImportEqualsDeclaration:
+			typeSide, valueSide := c.checkImportEqualsDeclaration(n)
+			if n.IsExported && n.Name != nil {
+				if typeSide != nil {
+					nsType.TypeMembers[n.Name.Value] = typeSide
+				}
+				if valueSide != nil {
+					nsType.ValueShape.SetProperty(n.Name.Value, valueSide)
+				}
+			}
 		case *parser.InterfaceDeclaration:
+			if exported && n.Name != nil {
+				// An exported interface merges with the same-named exported
+				// interface of an earlier body of this namespace.
+				if _, local := c.env.typeAliases[n.Name.Value]; !local {
+					switch prev := nsType.TypeMembers[n.Name.Value].(type) {
+					case *types.GenericType:
+						c.env.DefineTypeAlias(n.Name.Value, prev)
+					case *types.ObjectType:
+						if prev.IsInterface {
+							c.env.DefineTypeAlias(n.Name.Value, prev)
+						}
+					}
+				}
+			}
 			c.checkInterfaceDeclaration(n)
 			if exported && n.Name != nil {
 				if t, found := c.env.ResolveType(n.Name.Value); found {
@@ -122,19 +364,44 @@ func (c *Checker) preprocessNamespaceTypes(body *parser.BlockStatement, nsType *
 			c.checkClassDeclaration(n)
 			if exported && n.Name != nil {
 				if t, _, found := c.env.Resolve(n.Name.Value); found {
-					nsType.ValueShape.Properties[n.Name.Value] = t
+					nsType.ValueShape.SetProperty(n.Name.Value, t)
 				}
 				if t, found := c.env.ResolveType(n.Name.Value); found {
 					nsType.TypeMembers[n.Name.Value] = t
 				}
 			}
+		case *parser.ExpressionStatement:
+			// Enums are declarations too: they must be known before the
+			// namespace's value statements (and outside type annotations like
+			// `A.Color`) are checked.
+			if enum, ok := n.Expression.(*parser.EnumDeclaration); ok && enum != nil && enum.Name != nil {
+				if exported {
+					// An exported enum merges with the same-named exported enum
+					// of an earlier body of this namespace.
+					if prev, ok := nsType.ValueShape.Props()[enum.Name.Value].(*types.EnumType); ok {
+						if _, local := c.env.symbols[enum.Name.Value]; !local {
+							c.env.Define(enum.Name.Value, prev, false)
+						}
+					}
+				}
+				c.checkEnumDeclaration(enum)
+				if exported {
+					if t, _, found := c.env.Resolve(enum.Name.Value); found {
+						nsType.ValueShape.SetProperty(enum.Name.Value, t)
+					}
+					if t, found := c.env.ResolveType(enum.Name.Value); found {
+						nsType.TypeMembers[enum.Name.Value] = t
+					}
+				}
+			}
 		case *parser.NamespaceDeclaration:
+			c.nsDeclExported = exported
 			c.checkNamespaceDeclaration(n)
 			if (exported || n.IsExported) && n.Name != nil {
 				if childType, found := c.env.ResolveType(n.Name.Value); found {
 					nsType.TypeMembers[n.Name.Value] = childType
 					if childNs, ok := childType.(*types.NamespaceType); ok {
-						nsType.ValueShape.Properties[n.Name.Value] = childNs.ValueShape
+						nsType.ValueShape.SetProperty(n.Name.Value, childNs.ValueShape)
 					}
 				}
 			}
@@ -142,8 +409,9 @@ func (c *Checker) preprocessNamespaceTypes(body *parser.BlockStatement, nsType *
 	}
 	for _, stmt := range body.Statements {
 		switch s := stmt.(type) {
-		case *parser.InterfaceDeclaration, *parser.TypeAliasStatement, *parser.ClassDeclaration, *parser.NamespaceDeclaration:
-			process(s, false)
+		case *parser.InterfaceDeclaration, *parser.TypeAliasStatement, *parser.ClassDeclaration, *parser.NamespaceDeclaration, *parser.ExpressionStatement,
+			*parser.ImportEqualsDeclaration:
+			process(s, c.inAmbientNamespace)
 		case *parser.ExportNamedDeclaration:
 			if s.Declaration != nil {
 				process(s.Declaration, true)
@@ -157,11 +425,12 @@ func (c *Checker) preprocessNamespaceTypes(body *parser.BlockStatement, nsType *
 // declarations. Unlike block hoisting, we also pick up `export function f(){}`
 // (which the parser wraps in ExportNamedDeclaration and therefore does not
 // place into HoistedDeclarations).
-func (c *Checker) hoistNamespaceFunctions(body *parser.BlockStatement, env *Environment) {
-	hoistFunc := func(funcLit *parser.FunctionLiteral) {
+func (c *Checker) hoistNamespaceFunctions(body *parser.BlockStatement, env *Environment, nsType *types.NamespaceType) {
+	hoistFunc := func(funcLit *parser.FunctionLiteral, exported bool) {
 		if funcLit == nil || funcLit.Name == nil {
 			return
 		}
+		c.markVoidOnly(funcLit)
 		fname := funcLit.Name.Value
 		funcSig := c.resolveFunctionLiteralSignature(funcLit, env)
 		if funcSig == nil {
@@ -171,12 +440,18 @@ func (c *Checker) hoistNamespaceFunctions(body *parser.BlockStatement, env *Envi
 		funcObjectType := types.NewFunctionType(funcSig)
 		env.Define(fname, funcObjectType, false)
 		funcLit.SetComputedType(funcObjectType)
+		// Exported functions are visible through the namespace right away, even
+		// while the body's value statements are still waiting to be checked.
+		if exported && nsType != nil {
+			nsType.ValueShape.SetProperty(fname, funcObjectType)
+		}
 	}
 
 	if body.HoistedDeclarations != nil {
-		for _, hoistedNode := range body.HoistedDeclarations {
+		for _, hoisted := range hoistedInSourceOrder(body.HoistedDeclarations) {
+			hoistedNode := hoisted.node
 			if funcLit, ok := hoistedNode.(*parser.FunctionLiteral); ok {
-				hoistFunc(funcLit)
+				hoistFunc(funcLit, false)
 			}
 		}
 	}
@@ -192,7 +467,7 @@ func (c *Checker) hoistNamespaceFunctions(body *parser.BlockStatement, env *Envi
 			continue
 		}
 		if funcLit, ok := exprStmt.Expression.(*parser.FunctionLiteral); ok {
-			hoistFunc(funcLit)
+			hoistFunc(funcLit, true)
 		}
 	}
 }
@@ -202,7 +477,10 @@ func (c *Checker) hoistNamespaceFunctions(body *parser.BlockStatement, env *Envi
 // a nested namespace declaration with IsExported=true), its bindings are copied
 // into nsType.
 func (c *Checker) checkNamespaceBodyStatement(stmt parser.Statement, nsType *types.NamespaceType) {
-	exported := false
+	if m := c.currentAmbientModule; m != nil && m.ns == nsType && c.checkAmbientModuleStatement(stmt, m) {
+		return
+	}
+	exported := c.inAmbientNamespace
 	inner := stmt
 	if exp, ok := stmt.(*parser.ExportNamedDeclaration); ok && exp.Declaration != nil {
 		exported = true
@@ -210,50 +488,61 @@ func (c *Checker) checkNamespaceBodyStatement(stmt parser.Statement, nsType *typ
 	}
 
 	switch n := inner.(type) {
-	case *parser.NamespaceDeclaration, *parser.InterfaceDeclaration, *parser.TypeAliasStatement, *parser.ClassDeclaration:
+	case *parser.NamespaceDeclaration, *parser.InterfaceDeclaration, *parser.TypeAliasStatement, *parser.ClassDeclaration,
+		*parser.ImportEqualsDeclaration:
 		// Already processed in preprocessNamespaceTypes.
 		_ = n
 		return
 
-	case *parser.LetStatement:
-		c.visit(n)
+	case *parser.LetStatement, *parser.ConstStatement, *parser.VarStatement,
+		*parser.ObjectDestructuringDeclaration, *parser.ArrayDestructuringDeclaration:
+		c.visit(inner)
 		if exported {
-			c.copyVarBindings(n.Declarations, nsType)
+			// Every declarator of the clause, and every name a destructuring
+			// pattern binds - `export const {a} = obj` had no case here at all,
+			// so a was missing from the namespace type (TS2339 on N.a) even
+			// though it existed as a binding inside the body.
+			c.copyBindingTypes(parser.DeclaredNames(inner), nsType)
 		}
-	case *parser.ConstStatement:
-		c.visit(n)
-		if exported {
-			c.copyVarBindings(n.Declarations, nsType)
+
+	case *parser.FunctionSignature:
+		// `declare function f(...)` inside an ambient namespace.
+		if c.inAmbientNamespace {
+			n.Declare = true
 		}
-	case *parser.VarStatement:
-		c.visit(n)
-		if exported {
-			c.copyVarBindings(n.Declarations, nsType)
+		c.visit(inner)
+		if exported && n.Name != nil {
+			if t, _, found := c.env.Resolve(n.Name.Value); found {
+				nsType.ValueShape.SetProperty(n.Name.Value, t)
+			}
 		}
 
 	case *parser.ExpressionStatement:
+		if sig, ok := n.Expression.(*parser.FunctionSignature); ok && sig.Name != nil {
+			if c.inAmbientNamespace {
+				sig.Declare = true
+			}
+			c.visit(n)
+			if exported {
+				if t, _, found := c.env.Resolve(sig.Name.Value); found {
+					nsType.ValueShape.SetProperty(sig.Name.Value, t)
+				}
+			}
+			return
+		}
 		// Function declaration or enum declaration may show up here.
 		if fn, ok := n.Expression.(*parser.FunctionLiteral); ok && fn.Name != nil {
 			// Body checking — hoisting already defined the signature.
 			c.visit(n)
 			if exported {
 				if t, _, found := c.env.Resolve(fn.Name.Value); found {
-					nsType.ValueShape.Properties[fn.Name.Value] = t
+					nsType.ValueShape.SetProperty(fn.Name.Value, t)
 				}
 			}
 			return
 		}
 		if enum, ok := n.Expression.(*parser.EnumDeclaration); ok && enum.Name != nil {
-			c.checkEnumDeclaration(enum)
-			if exported {
-				if t, _, found := c.env.Resolve(enum.Name.Value); found {
-					nsType.ValueShape.Properties[enum.Name.Value] = t
-				}
-				if t, found := c.env.ResolveType(enum.Name.Value); found {
-					nsType.TypeMembers[enum.Name.Value] = t
-				}
-			}
-			return
+			return // already processed in preprocessNamespaceTypes
 		}
 		c.visit(n)
 
@@ -267,15 +556,98 @@ func (c *Checker) checkNamespaceBodyStatement(stmt parser.Statement, nsType *typ
 	}
 }
 
-// copyVarBindings copies the resolved types of var/let/const declarators from
-// the current body env into the namespace's ValueShape.
-func (c *Checker) copyVarBindings(decls []*parser.VarDeclarator, nsType *types.NamespaceType) {
-	for _, d := range decls {
-		if d == nil || d.Name == nil {
-			continue
-		}
-		if t, _, found := c.env.Resolve(d.Name.Value); found {
-			nsType.ValueShape.Properties[d.Name.Value] = t
+// copyBindingTypes copies the resolved types of the named bindings from the
+// current body env into the namespace's ValueShape.
+func (c *Checker) copyBindingTypes(names []string, nsType *types.NamespaceType) {
+	for _, name := range names {
+		if t, _, found := c.env.Resolve(name); found {
+			nsType.ValueShape.SetProperty(name, t)
 		}
 	}
+}
+
+// checkNamespaceOverloads reports pending overload signatures with no
+// implementation (TS2391), matching how checkBlockStatement validates block
+// scopes. Skipped in `declare namespace` bodies, where bodiless function
+// declarations are the norm in ambient contexts.
+func (c *Checker) checkNamespaceOverloads(node *parser.NamespaceDeclaration, bodyEnv *Environment) {
+	if node.Declare {
+		return
+	}
+	var stmts []parser.Statement
+	if node.Body != nil {
+		stmts = node.Body.Statements
+	}
+	for _, sigs := range bodyEnv.GetAllPendingOverloads() {
+		for _, sig := range sigs {
+			c.reportMissingImplementation(stmts, sig)
+		}
+	}
+}
+
+// hoistAnnotatedNamespaceVars declares the annotated top-level `var`s of a
+// namespace body with their declared types before function signatures are
+// hoisted, so `typeof a` in a parameter type sees `a`'s annotation.
+func (c *Checker) hoistAnnotatedNamespaceVars(body *parser.BlockStatement, env *Environment) {
+	for _, stmt := range body.Statements {
+		if exp, ok := stmt.(*parser.ExportNamedDeclaration); ok && exp.Declaration != nil {
+			stmt = exp.Declaration
+		}
+		var decls []*parser.VarDeclarator
+		switch vs := stmt.(type) {
+		case *parser.VarStatement:
+			decls = vs.Declarations
+		case *parser.ConstStatement, *parser.LetStatement:
+			// Not hoisted, but a namespace's value side gives way to them
+			// as to a var (see below), so their declaration defines the
+			// name.
+			if cs, ok := vs.(*parser.ConstStatement); ok {
+				decls = cs.Declarations
+			} else {
+				decls = vs.(*parser.LetStatement).Declarations
+			}
+			for _, d := range decls {
+				if d != nil && d.Name != nil && d.TypeAnnotation != nil && namespaceValueOnly(env, d.Name.Value) {
+					delete(env.symbols, d.Name.Value)
+				}
+			}
+			continue
+		default:
+			continue
+		}
+		for _, d := range decls {
+			if d == nil || d.Name == nil || d.TypeAnnotation == nil {
+				continue
+			}
+			if _, found := env.symbols[d.Name.Value]; found {
+				if !namespaceValueOnly(env, d.Name.Value) {
+					continue
+				}
+				delete(env.symbols, d.Name.Value)
+			}
+			if t := c.resolveTypeAnnotation(d.TypeAnnotation); t != nil {
+				env.Define(d.Name.Value, t, false)
+			}
+		}
+	}
+}
+
+// namespaceValueOnly reports whether name's value binding in env is just the
+// value side of a non-instantiated namespace of that name, which a variable
+// of the same name replaces: `namespace path {...} const path:
+// path.PlatformPath` (@types/node) is one entity whose value is the variable.
+func namespaceValueOnly(env *Environment, name string) bool {
+	sym, found := env.symbols[name]
+	ns, isNs := env.typeAliases[name].(*types.NamespaceType)
+	return found && isNs && !ns.Instantiated && sym.Type == ns.ValueShape
+}
+
+// qualifiedDeclName is how a name declared in the current scope prints in a
+// type: qualified by the enclosing namespaces (`A.B.C`), as tsc prints a
+// symbol with no enclosing declaration to be relative to.
+func (c *Checker) qualifiedDeclName(name string) string {
+	if c.namespaceBodyDepth == 0 || len(c.namespaceNames) == 0 {
+		return name
+	}
+	return strings.Join(c.namespaceNames, ".") + "." + name
 }

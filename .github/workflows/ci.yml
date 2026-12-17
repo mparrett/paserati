@@ -28,6 +28,19 @@ jobs:
       - name: Test
         run: go test ./...
 
+      # Benchmarks are not run by `go test ./...` - it needs -bench - so a
+      # benchmark that stops working is invisible to every other check here.
+      # BenchmarkSetIndex was broken on main from 2026-08-30 while CI stayed
+      # green (#149).
+      #
+      # -benchtime 1x is deliberate: one iteration each, so this asks "does every
+      # benchmark still run?" and takes seconds. It is NOT a performance gate.
+      # Shared runners are far too noisy to gate timings on (#21), and pretending
+      # otherwise is how a perf check becomes a flaky check people learn to
+      # ignore.
+      - name: Benchmark smoke
+        run: go test -run '^$' -bench . -benchtime 1x ./pkg/compiler ./pkg/modules ./pkg/vm ./tests
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -40,9 +53,13 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v9
         with:
-          # Build from source to match the Go version in go.mod
-          install-mode: goinstall
-          version: v1.64.8
+          # v2's prebuilt binary release is already built with a recent Go,
+          # so (unlike v1's goinstall-from-source setup this replaced) it
+          # isn't tied to whatever Go version this repo currently pins -
+          # avoids repeating the "export data version N is greater than
+          # maximum supported version" failure a future Go bump would
+          # otherwise cause again.
+          version: v2.13.2
           args: --timeout=5m

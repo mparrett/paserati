@@ -3,12 +3,10 @@ package builtins
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"math"
+	"github.com/nooga/paserati/pkg/wtf8"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/nooga/paserati/pkg/types"
@@ -66,7 +64,7 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 	}
 
 	// Add parse method - Per ECMAScript spec, JSON.parse.length = 2 (text, reviver)
-	jsonObj.SetOwnNonEnumerable("parse", vm.NewNativeFunction(2, false, "parse", func(args []vm.Value) (vm.Value, error) {
+	jsonObj.SetOwnNonEnumerable("parse", vm.NewNativeFunction(2, false, "parse", unwindSafe(func(args []vm.Value) (vm.Value, error) {
 		if len(args) == 0 {
 			// Throw SyntaxError for missing argument
 			return vm.Undefined, ctx.VM.NewSyntaxError("Unexpected end of JSON input")
@@ -74,11 +72,13 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// Per spec: Let JText be ? ToString(text)
 		// This calls ToPrimitive with string hint for objects
-		textArg := args[0]
-		if textArg.IsObject() || textArg.IsCallable() {
-			textArg = vmInstance.ToPrimitive(textArg, "string")
+		text, err := getStringValueWithVM(vmInstance, args[0])
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
 		}
-		text := textArg.ToString()
 
 		// If reviver is provided and callable, use source-tracking parser
 		if len(args) >= 2 && args[1].IsCallable() {
@@ -103,24 +103,12 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return internalizeJSONProperty(vmInstance, rootVal, "", reviver, sourceMap, "")
 		}
 
-		// No reviver - use standard parser (faster)
-		val, err := parseJSONToValueWithPrototypes(vmInstance, text)
-		if err != nil {
-			// Wrap parse error as SyntaxError exception
-			ctor, _ := ctx.VM.GetGlobal("SyntaxError")
-			if ctor != vm.Undefined {
-				errObj, _ := ctx.VM.Call(ctor, vm.Undefined, []vm.Value{vm.NewString(err.Error())})
-				return vm.Undefined, ctx.VM.NewExceptionError(errObj)
-			}
-			return vm.Undefined, err
-		}
-
-		return val, nil
-	}))
+		return jsonParseText(vmInstance, text)
+	})))
 
 	// Add stringify method (supports optional replacer and space parameters)
 	// Per ECMAScript spec, JSON.stringify.length = 3 (value, replacer, space)
-	jsonObj.SetOwnNonEnumerable("stringify", vm.NewNativeFunction(3, true, "stringify", func(args []vm.Value) (vm.Value, error) {
+	jsonObj.SetOwnNonEnumerable("stringify", vm.NewNativeFunction(3, true, "stringify", unwindSafe(func(args []vm.Value) (vm.Value, error) {
 		if len(args) == 0 {
 			return vm.Undefined, nil
 		}
@@ -136,46 +124,55 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 			if replacer.IsCallable() {
 				// Replacer is a function
 				replacerFunc = replacer
-			} else if replacer.Type() == vm.TypeArray {
-				// Replacer is an array - build property whitelist (even if empty)
-				propertyList = []string{} // Initialize as empty slice, not nil
-				arr := replacer.AsArray()
+			} else if isArr, err := isArraySpec(vmInstance, replacer); err != nil {
+				return vm.Undefined, err
+			} else if isArr {
+				// SerializeJSONProperty's PropertyList (25.5.2 step 4.b):
+				// every element through [[Get]], strings and numbers (and their
+				// wrappers, via ToString) kept once each, in order.
+				propertyList = []string{}
+				n, err := arrayLikeLength(vmInstance, replacer)
+				if err != nil {
+					return vm.Undefined, err
+				}
 				seen := make(map[string]bool)
-				for i := 0; i < arr.Length(); i++ {
-					elem := arr.Get(i)
-					var item string
-
-					// Per ECMAScript spec: If v is String or Number primitive, use as-is
-					// If v is Object with [[StringData]] or [[NumberData]], call ToString(v)
-					if elem.Type() == vm.TypeString {
-						item = elem.ToString()
-					} else if elem.Type() == vm.TypeFloatNumber || elem.Type() == vm.TypeIntegerNumber {
-						num := elem.ToFloat()
-						if math.IsNaN(num) {
-							item = "NaN"
-						} else if math.IsInf(num, 1) {
-							item = "Infinity"
-						} else if math.IsInf(num, -1) {
-							item = "-Infinity"
-						} else if num == 0 && math.Signbit(num) {
-							// Negative zero should be "0" not "-0"
-							item = "0"
-						} else {
-							item = strconv.FormatFloat(num, 'f', -1, 64)
-						}
-					} else if elem.Type() == vm.TypeObject {
-						// Check if it's a String or Number wrapper object
-						if obj := elem.AsPlainObject(); obj != nil {
-							if _, ok := obj.GetOwn("[[PrimitiveValue]]"); ok {
-								// Has [[PrimitiveValue]] - it's a wrapper, call ToString via ToPrimitive
-								primVal := vmInstance.ToPrimitive(elem, "string")
-								item = primVal.ToString()
-							}
+				for k := 0; k < n; k++ {
+					elem, err := vmInstance.GetProperty(replacer, strconv.Itoa(k))
+					if err != nil {
+						return vm.Undefined, err
+					}
+					isItem := false
+					switch {
+					case elem.Type() == vm.TypeString, elem.IsNumber():
+						isItem = true
+					case elem.Type() == vm.TypeObject:
+						if pv, ok := elem.AsPlainObject().GetInternal("[[PrimitiveValue]]"); ok && (pv.Type() == vm.TypeString || pv.IsNumber()) {
+							isItem = true
 						}
 					}
-
-					// Only add if not already in list (deduplication)
-					if item != "" && !seen[item] {
+					if !isItem {
+						continue
+					}
+					// ToString(v): a String/Number wrapper goes through
+					// ToPrimitive, so its own toString/valueOf are observed.
+					var item string
+					if elem.IsObject() {
+						vmInstance.EnterHelperCall()
+						prim := vmInstance.ToPrimitive(elem, "string")
+						vmInstance.ExitHelperCall()
+						if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
+							return vm.Undefined, nil
+						}
+						elem = prim
+					}
+					item, err = getStringValueWithVM(vmInstance, elem)
+					if err != nil {
+						if err == ErrVMUnwinding {
+							return vm.Undefined, nil
+						}
+						return vm.Undefined, err
+					}
+					if !seen[item] {
 						propertyList = append(propertyList, item)
 						seen[item] = true
 					}
@@ -194,7 +191,7 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 			if space.Type() == vm.TypeObject {
 				obj := space.AsPlainObject()
 				// Check if it has [[PrimitiveValue]] property (our representation of boxed primitives)
-				if pv, ok := obj.GetOwn("[[PrimitiveValue]]"); ok {
+				if pv, ok := obj.GetInternal("[[PrimitiveValue]]"); ok {
 					// Determine if it's a Number or String object based on primitive type
 					if pv.Type() == vm.TypeFloatNumber || pv.Type() == vm.TypeIntegerNumber {
 						// Number object - call ToNumber via ToPrimitive with number hint
@@ -233,15 +230,16 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 		wrapper.AsPlainObject().SetOwn("", value) // Enumerable, writable, configurable
 
 		visited := make(map[uintptr]bool)
-		result, err := stringifyValueToJSONWithVisited(ctx.VM, value, visited, gap, "", "", wrapper, replacerFunc, propertyList)
+		var out []byte
+		ok, err := jsonAppendValue(ctx.VM, value, visited, gap, "", "", wrapper, replacerFunc, propertyList, &out)
 		if err != nil {
 			return vm.Undefined, err
 		}
-		if result == "" {
+		if !ok {
 			return vm.Undefined, nil
 		}
-		return vm.NewString(result), nil
-	}))
+		return vm.NewString(string(out)), nil
+	})))
 
 	// Add rawJSON method (ES2024)
 	// JSON.rawJSON(text) creates a frozen object with rawJSON property containing the text
@@ -332,17 +330,33 @@ func (j *JSONInitializer) InitRuntime(ctx *RuntimeContext) error {
 	return ctx.DefineGlobal("JSON", vm.NewValueFromPlainObject(jsonObj))
 }
 
-// parseJSONToValue converts a JSON string to a VM Value, preserving object key order
-func parseJSONToValue(text string) (vm.Value, error) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber() // Use json.Number to preserve number precision
-	val, err := parseJSONValueFromDecoder(dec, nil)
-	if err != nil {
-		return vm.Undefined, err
+// jsonParseText is JSON.parse(text) with no reviver: source key order,
+// Object.prototype on every object, a "__proto__" key kept as an own data
+// property, lone surrogate escapes preserved, and a parse failure returned as
+// a thrown SyntaxError. Anything that turns JSON text into JS values
+// (Response.json(), Request.json()) goes through this rather than its own
+// decoder, so it can't drift from JSON.parse (paserati#522).
+func jsonParseText(vmInstance *vm.VM, text string) (vm.Value, error) {
+	// The standard parser is faster, but Go's decoder turns a lone surrogate
+	// escape into U+FFFD, so text that may hold one goes through the
+	// WTF-8-preserving manual parser instead.
+	var val vm.Value
+	var err error
+	if jsonMayContainSurrogateEscape(text) || wtf8.HasSurrogate(text) {
+		val, _, err = parseJSONWithSource(vmInstance, text)
+	} else {
+		val, err = parseJSONToValueWithPrototypes(vmInstance, text)
 	}
-	// Check for trailing content (JSON should have exactly one value)
-	if dec.More() {
-		return vm.Undefined, errors.New("unexpected token after JSON")
+	if err != nil {
+		if cerr := vmInstance.CheckCancelled(); cerr != nil {
+			return vm.Undefined, cerr // not a parse error
+		}
+		// Wrap parse error as SyntaxError exception
+		if ctor, _ := vmInstance.GetGlobal("SyntaxError"); ctor != vm.Undefined {
+			errObj, _ := vmInstance.Call(ctor, vm.Undefined, []vm.Value{vm.NewString(err.Error())})
+			return vm.Undefined, vmInstance.NewExceptionError(errObj)
+		}
+		return vm.Undefined, err
 	}
 	return val, nil
 }
@@ -379,6 +393,11 @@ func parseJSONWithSource(vmInstance *vm.VM, text string) (vm.Value, jsonSourceMa
 
 // parseJSONWithSourceRecursive parses JSON while tracking source positions
 func parseJSONWithSourceRecursive(vmInstance *vm.VM, text string, path string, sourceMap jsonSourceMap) (vm.Value, error) {
+	if vmInstance != nil {
+		if err := vmInstance.CheckCancelled(); err != nil {
+			return vm.Undefined, err
+		}
+	}
 	text = strings.TrimLeft(text, " \t\r\n")
 	if len(text) == 0 {
 		return vm.Undefined, errors.New("unexpected end of JSON input")
@@ -617,7 +636,7 @@ func parseJSONString(text string) (string, int, error) {
 	i := 1 // Skip opening quote
 	for i < len(text) {
 		if text[i] == '"' {
-			return result.String(), i + 1, nil
+			return wtf8.JoinSurrogatePairs(result.String()), i + 1, nil
 		}
 		if text[i] == '\\' {
 			if i+1 >= len(text) {
@@ -645,7 +664,9 @@ func parseJSONString(text string) (string, int, error) {
 				if err != nil {
 					return "", 0, errors.New("invalid unicode escape")
 				}
-				result.WriteRune(rune(code))
+				// \uXXXX names a UTF-16 code unit: surrogates must survive as WTF-8
+				// (WriteRune would emit U+FFFD) and pairs are joined on return.
+				wtf8.WriteCodeUnit(&result, uint16(code))
 				i += 4
 			default:
 				return "", 0, errors.New("invalid escape sequence")
@@ -752,46 +773,49 @@ func internalizeJSONProperty(vmInstance *vm.VM, holder vm.Value, name string, re
 		return vm.Undefined, err
 	}
 
-	// If val is an object, recursively process its properties
-	if val.Type() == vm.TypeObject || val.Type() == vm.TypeDictObject {
-		obj := val.AsPlainObject()
-		if obj != nil {
-			keys := obj.OwnKeys()
-			for _, key := range keys {
-				childPath := path + "/" + key
-				newElement, err := internalizeJSONProperty(vmInstance, val, key, reviver, sourceMap, childPath)
-				if err != nil {
-					return vm.Undefined, err
-				}
-				if newElement == vm.Undefined {
-					// Delete the property if reviver returns undefined (silently fail if non-configurable)
-					obj.DeleteOwn(key)
-				} else {
-					// CreateDataProperty semantics: silently fail if property is non-configurable
-					exists, nonConfigurable := obj.IsOwnPropertyNonConfigurable(key)
-					if !exists || !nonConfigurable {
-						obj.SetOwn(key, newElement)
-					}
-					// If non-configurable, silently skip the update per spec
+	// InternalizeJSONProperty step 2 (25.5.1.1): walk an Object value's
+	// elements or enumerable own keys through the generic, Proxy-aware
+	// operations - IsArray, LengthOfArrayLike, EnumerableOwnProperties,
+	// [[Delete]] and CreateDataProperty - so traps and abrupt completions
+	// are observed in the spec's order.
+	if isObjectValue(val) {
+		isArr, err := isArraySpec(vmInstance, val)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		var keys []string
+		if isArr {
+			n, err := arrayLikeLength(vmInstance, val)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			keys = make([]string, n)
+			for i := range keys {
+				keys[i] = strconv.Itoa(i)
+			}
+		} else {
+			kv, err := objectKeysWithVM(vmInstance, []vm.Value{val})
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if kv.Type() == vm.TypeArray {
+				ka := kv.AsArray()
+				for i := 0; i < ka.Length(); i++ {
+					keys = append(keys, ka.Get(i).ToString())
 				}
 			}
 		}
-	} else if val.Type() == vm.TypeArray {
-		arr := val.AsArray()
-		if arr != nil {
-			for i := 0; i < arr.Length(); i++ {
-				key := strconv.Itoa(i)
-				childPath := path + "/" + key
-				newElement, err := internalizeJSONProperty(vmInstance, val, key, reviver, sourceMap, childPath)
-				if err != nil {
+		for _, key := range keys {
+			newElement, err := internalizeJSONProperty(vmInstance, val, key, reviver, sourceMap, path+"/"+key)
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if newElement.Type() == vm.TypeUndefined {
+				if _, err := reflectDeleteProperty(vmInstance, val, vm.NewString(key)); err != nil {
 					return vm.Undefined, err
 				}
-				if newElement == vm.Undefined {
-					// For arrays, set to undefined rather than deleting (keeps sparse array)
-					arr.Set(i, vm.Undefined)
-				} else {
-					arr.Set(i, newElement)
-				}
+			} else if err := jsonCreateDataProperty(vmInstance, val, key, newElement); err != nil {
+				return vm.Undefined, err
 			}
 		}
 	}
@@ -811,12 +835,17 @@ func internalizeJSONProperty(vmInstance *vm.VM, holder vm.Value, name string, re
 	}
 
 	// Call the reviver function with (holder, name, val, context)
-	return vmInstance.Call(reviver, holder, []vm.Value{vm.NewString(name), val, vm.NewValueFromPlainObject(context)})
+	return vmInstance.CallArgs3(reviver, holder, vm.NewString(name), val, vm.NewValueFromPlainObject(context))
 }
 
 // parseJSONValueFromDecoder reads a JSON value from a decoder, preserving object key order
 // If vmInstance is provided, objects will use Object.prototype and arrays will use Array.prototype
 func parseJSONValueFromDecoder(dec *json.Decoder, vmInstance *vm.VM) (vm.Value, error) {
+	if vmInstance != nil {
+		if err := vmInstance.CheckCancelled(); err != nil {
+			return vm.Undefined, err
+		}
+	}
 	token, err := dec.Token()
 	if err != nil {
 		return vm.Undefined, err
@@ -923,6 +952,19 @@ func convertJSONValue(value interface{}) vm.Value {
 
 // sortJSONKeys sorts keys per ECMAScript spec: array indices first (sorted numerically), then strings (original order)
 func sortJSONKeys(keys []string) []string {
+	// OwnKeys already lists index-like keys first, in order; the only keys this
+	// has to move are canonical array indices, which all start with a digit.
+	// Most objects have none, so skip the partition (and its allocations).
+	hasDigitKey := false
+	for _, k := range keys {
+		if len(k) > 0 && k[0] >= '0' && k[0] <= '9' {
+			hasDigitKey = true
+			break
+		}
+	}
+	if !hasDigitKey {
+		return keys
+	}
 	var numericKeys []string
 	var stringKeys []string
 
@@ -972,28 +1014,32 @@ func getProxyOwnKeys(vmInstance *vm.VM, proxy *vm.ProxyObject) ([]string, error)
 	}
 
 	handler := proxy.Handler()
-	if handler.Type() == vm.TypeObject {
-		handlerObj := handler.AsPlainObject()
-		ownKeysTrap, hasOwnKeysTrap := handlerObj.GetOwn("ownKeys")
-		if hasOwnKeysTrap && ownKeysTrap.IsCallable() {
-			// Call ownKeys trap: handler.ownKeys(target)
-			keysResult, err := vmInstance.Call(ownKeysTrap, handler, []vm.Value{proxy.Target()})
-			if err != nil {
-				return nil, err
-			}
-			// Extract keys from result array
-			var keys []string
-			if keysResult.Type() == vm.TypeArray {
-				arr := keysResult.AsArray()
-				for i := 0; i < arr.Length(); i++ {
-					keyVal := arr.Get(i)
-					if keyVal.Type() == vm.TypeString {
-						keys = append(keys, keyVal.ToString())
-					}
+	// GetMethod(handler, "ownKeys") per spec: an inherited trap counts, not
+	// just an own one, and a TypeDictObject handler (a TS enum or module
+	// namespace value at runtime) must still be checked for the trap
+	// instead of being treated as trap-less outright -
+	// vmInstance.ProxyGetTrap, not the previous
+	// `if handler.Type() == vm.TypeObject { ...GetOwn... }` which silently
+	// answered "no trap" for any other handler kind.
+	ownKeysTrap, hasOwnKeysTrap := vmInstance.ProxyGetTrap(handler, "ownKeys")
+	if hasOwnKeysTrap && ownKeysTrap.IsCallable() {
+		// Call ownKeys trap: handler.ownKeys(target)
+		keysResult, err := vmInstance.Call(ownKeysTrap, handler, []vm.Value{proxy.Target()})
+		if err != nil {
+			return nil, err
+		}
+		// Extract keys from result array
+		var keys []string
+		if keysResult.Type() == vm.TypeArray {
+			arr := keysResult.AsArray()
+			for i := 0; i < arr.Length(); i++ {
+				keyVal := arr.Get(i)
+				if keyVal.Type() == vm.TypeString {
+					keys = append(keys, keyVal.ToString())
 				}
 			}
-			return keys, nil
 		}
+		return keys, nil
 	}
 
 	// No ownKeys trap - recurse into target
@@ -1017,110 +1063,6 @@ func getProxyOwnKeys(vmInstance *vm.VM, proxy *vm.ProxyObject) ([]string, error)
 	default:
 		return nil, nil
 	}
-}
-
-// escapeJSONString escapes a string for JSON output, preserving lone surrogates
-// Go's json.Marshal replaces invalid UTF-8 (including lone surrogates) with replacement chars,
-// but ECMAScript requires preserving surrogates as \uXXXX escapes
-func escapeJSONString(s string) string {
-	var buf strings.Builder
-	buf.WriteByte('"')
-
-	for i := 0; i < len(s); {
-		b := s[i]
-		// Check for characters that need escaping
-		switch b {
-		case '"':
-			buf.WriteString("\\\"")
-			i++
-		case '\\':
-			buf.WriteString("\\\\")
-			i++
-		case '\b':
-			buf.WriteString("\\b")
-			i++
-		case '\f':
-			buf.WriteString("\\f")
-			i++
-		case '\n':
-			buf.WriteString("\\n")
-			i++
-		case '\r':
-			buf.WriteString("\\r")
-			i++
-		case '\t':
-			buf.WriteString("\\t")
-			i++
-		default:
-			if b < 0x20 {
-				// Control characters need \uXXXX escaping
-				buf.WriteString(fmt.Sprintf("\\u%04x", b))
-				i++
-			} else if b < 0x80 {
-				// Regular ASCII
-				buf.WriteByte(b)
-				i++
-			} else {
-				// UTF-8 sequence - decode it
-				// Note: Surrogates (U+D800-U+DFFF) are encoded as UTF-8 in JS strings
-				// even though they're technically invalid UTF-8. We need to detect them
-				// and handle them specially.
-				r, size := utf8.DecodeRuneInString(s[i:])
-				if r == utf8.RuneError && size == 1 {
-					// Invalid UTF-8 byte - check if it's part of a surrogate sequence
-					// UTF-8 encoding of surrogates (U+D800-U+DFFF) uses bytes ED A0-BF 80-BF
-					if b == 0xED && i+2 < len(s) {
-						b2 := s[i+1]
-						b3 := s[i+2]
-						// Check if this forms a surrogate code point (U+D800-U+DFFF)
-						if b2 >= 0xA0 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF {
-							// Decode the surrogate value
-							highSurr := rune(b&0x0F)<<12 | rune(b2&0x3F)<<6 | rune(b3&0x3F)
-
-							// Check if this is a high surrogate (D800-DBFF) followed by a low surrogate
-							if highSurr >= 0xD800 && highSurr <= 0xDBFF && i+5 < len(s) {
-								// Check for following low surrogate
-								if s[i+3] == 0xED {
-									b5 := s[i+4]
-									b6 := s[i+5]
-									if b5 >= 0xB0 && b5 <= 0xBF && b6 >= 0x80 && b6 <= 0xBF {
-										// Low surrogate found - decode it
-										lowSurr := rune(s[i+3]&0x0F)<<12 | rune(b5&0x3F)<<6 | rune(b6&0x3F)
-										if lowSurr >= 0xDC00 && lowSurr <= 0xDFFF {
-											// Valid surrogate pair - combine into single character
-											codepoint := 0x10000 + ((highSurr - 0xD800) << 10) + (lowSurr - 0xDC00)
-											buf.WriteRune(codepoint)
-											i += 6
-											continue
-										}
-									}
-								}
-							}
-
-							// Lone surrogate - escape as \uXXXX
-							buf.WriteString(fmt.Sprintf("\\u%04x", highSurr))
-							i += 3
-							continue
-						}
-					}
-					// Not a surrogate - escape as \u00XX
-					buf.WriteString(fmt.Sprintf("\\u%04x", b))
-					i++
-				} else if r >= 0xD800 && r <= 0xDFFF {
-					// Surrogate code point decoded successfully (shouldn't happen, but handle it)
-					buf.WriteString(fmt.Sprintf("\\u%04x", r))
-					i += size
-				} else {
-					// Valid Unicode - write as-is (it's valid UTF-8)
-					buf.WriteString(s[i : i+size])
-					i += size
-				}
-			}
-		}
-	}
-
-	buf.WriteByte('"')
-	return buf.String()
 }
 
 // stringifyProxyArray serializes a proxy that wraps an array using length and numeric indices
@@ -1232,372 +1174,47 @@ func stringifyValueToJSON(value vm.Value) string {
 	return result
 }
 
-// stringifyValueToJSONWithVisited converts a VM Value to a JSON string with circular reference detection
-// gap is the indentation string (e.g., "  " for 2 spaces), indent is the current indentation level
-// key is the property key (for toJSON method calls)
-// holder is the parent object containing this value
-// replacerFunc is the replacer function (if any)
-// propertyList is the property whitelist (if replacer is an array)
-func stringifyValueToJSONWithVisited(vmInstance *vm.VM, value vm.Value, visited map[uintptr]bool, gap string, indent string, key string, holder vm.Value, replacerFunc vm.Value, propertyList []string) (string, error) {
-	// Step 0: Handle rawJSON objects (ES2024) - return rawJSON property directly
-	if value.Type() == vm.TypeObject {
-		obj := value.AsPlainObject()
-		if obj != nil && rawJSONObjects[obj] {
-			if rawJSON, ok := obj.GetOwn("rawJSON"); ok {
-				return rawJSON.ToString(), nil
+// jsonMayContainSurrogateEscape reports whether text contains a \uXXXX escape
+// that could name a UTF-16 surrogate (\uD800..\uDFFF, any hex case). It is a
+// cheap over-approximation (퀀..퟿ also match) used, together with a
+// check for raw WTF-8 surrogate bytes in the text, only to pick the parser
+// that preserves lone surrogates (encoding/json would emit U+FFFD).
+func jsonMayContainSurrogateEscape(text string) bool {
+	for i := strings.Index(text, "\\u"); i >= 0; {
+		if i+2 < len(text) && (text[i+2] == 'd' || text[i+2] == 'D') {
+			return true
+		}
+		j := strings.Index(text[i+2:], "\\u")
+		if j < 0 {
+			return false
+		}
+		i += 2 + j
+	}
+	return false
+}
+
+// jsonCreateDataProperty is CreateDataProperty(o, key, v) with its boolean
+// result discarded, as InternalizeJSONProperty does: a refused definition
+// (non-configurable property, non-extensible object, a Proxy trap saying no)
+// is ignored, while an exception - a throwing trap - propagates.
+func jsonCreateDataProperty(vmi *vm.VM, o vm.Value, key string, v vm.Value) error {
+	desc := vm.NewObject(vmi.ObjectPrototype).AsPlainObject()
+	desc.SetOwn("value", v)
+	desc.SetOwn("writable", vm.BooleanValue(true))
+	desc.SetOwn("enumerable", vm.BooleanValue(true))
+	desc.SetOwn("configurable", vm.BooleanValue(true))
+	_, err := objectDefinePropertyWithVM(vmi, []vm.Value{o, vm.NewString(key), vm.NewValueFromPlainObject(desc)})
+	if err == nil {
+		return nil
+	}
+	if ee, ok := err.(vm.ExceptionError); ok {
+		if msg, _ := vmi.GetProperty(ee.GetExceptionValue(), "message"); msg.Type() == vm.TypeString {
+			m := msg.ToString()
+			if strings.HasPrefix(m, "Cannot redefine property") || strings.Contains(m, "trap returned falsish") ||
+				strings.Contains(m, "not extensible") {
+				return nil
 			}
 		}
 	}
-
-	// Step 1: Handle toJSON method if present (objects, arrays, proxies, and BigInt)
-	// Per ECMAScript spec: If Type(value) is Object or BigInt, check for toJSON
-	if value.Type() == vm.TypeObject || value.Type() == vm.TypeDictObject || value.Type() == vm.TypeArray || value.Type() == vm.TypeProxy || value.Type() == vm.TypeBigInt {
-		var toJSON vm.Value
-		var err error
-
-		// Use GetProperty to properly invoke getters (which may throw)
-		if vmInstance != nil {
-			toJSON, err = vmInstance.GetProperty(value, "toJSON")
-			if err != nil {
-				return "", err
-			}
-		} else {
-			// Fallback if no VM instance
-			var ok bool
-			if value.Type() == vm.TypeObject {
-				toJSON, ok = value.AsPlainObject().GetOwn("toJSON")
-			} else if value.Type() == vm.TypeDictObject {
-				toJSON, ok = value.AsDictObject().GetOwn("toJSON")
-			} else if value.Type() == vm.TypeArray {
-				toJSON, ok = value.AsArray().GetOwn("toJSON")
-			}
-			if !ok {
-				toJSON = vm.Undefined
-			}
-		}
-
-		if toJSON != vm.Undefined && toJSON.IsCallable() {
-			// Call toJSON method with key as argument
-			if vmInstance != nil {
-				result, err := vmInstance.Call(toJSON, value, []vm.Value{vm.NewString(key)})
-				if err != nil {
-					return "", err
-				}
-				value = result
-			}
-		}
-	}
-
-	// Step 2: Apply replacer function if present
-	if replacerFunc != vm.Undefined && replacerFunc.IsCallable() && vmInstance != nil {
-		result, err := vmInstance.Call(replacerFunc, holder, []vm.Value{vm.NewString(key), value})
-		if err != nil {
-			return "", err
-		}
-		value = result
-
-		// Check if replacer returned a rawJSON object (ES2024)
-		if value.Type() == vm.TypeObject {
-			obj := value.AsPlainObject()
-			if obj != nil && rawJSONObjects[obj] {
-				if rawJSON, ok := obj.GetOwn("rawJSON"); ok {
-					return rawJSON.ToString(), nil
-				}
-			}
-		}
-	}
-
-	// Step 3: Handle boxed primitives (Boolean, Number, String, BigInt objects)
-	// Per spec: ToNumber for Number objects, ToString for String objects, value for Boolean objects
-	// BigInt objects throw TypeError
-	if value.Type() == vm.TypeObject && vmInstance != nil {
-		obj := value.AsPlainObject()
-		if pv, ok := obj.GetOwn("[[PrimitiveValue]]"); ok {
-			// This is a boxed primitive - convert using ToPrimitive
-			switch pv.Type() {
-			case vm.TypeFloatNumber, vm.TypeIntegerNumber:
-				// Number object - call ToNumber via ToPrimitive with number hint
-				value = vmInstance.ToPrimitive(value, "number")
-			case vm.TypeString:
-				// String object - call ToString via ToPrimitive with string hint
-				value = vmInstance.ToPrimitive(value, "string")
-			case vm.TypeBoolean:
-				// Boolean object - just use the primitive value
-				value = pv
-			case vm.TypeBigInt:
-				// BigInt objects cannot be serialized - throw TypeError
-				return "", vmInstance.NewTypeError("Do not know how to serialize a BigInt")
-			default:
-				value = pv
-			}
-		}
-	}
-
-	switch value.Type() {
-	case vm.TypeNull:
-		return "null", nil
-	case vm.TypeUndefined:
-		return "", nil // JSON.stringify(undefined) returns undefined (empty string here)
-	case vm.TypeSymbol:
-		return "", nil // Symbols are not serializable
-	case vm.TypeFunction, vm.TypeClosure, vm.TypeNativeFunction, vm.TypeNativeFunctionWithProps, vm.TypeBoundFunction, vm.TypeAsyncNativeFunction:
-		return "", nil // Functions are not serializable
-	case vm.TypeBigInt:
-		// BigInt cannot be serialized in JSON - must throw TypeError
-		if vmInstance != nil {
-			return "", vmInstance.NewTypeError("Do not know how to serialize a BigInt")
-		}
-		return "", errors.New("TypeError: Do not know how to serialize a BigInt")
-	case vm.TypeBoolean:
-		if value.IsTruthy() {
-			return "true", nil
-		}
-		return "false", nil
-	case vm.TypeFloatNumber, vm.TypeIntegerNumber:
-		num := value.ToFloat()
-		// Handle special cases
-		if math.IsNaN(num) { // NaN
-			return "null", nil
-		}
-		if math.IsInf(num, 0) { // Infinity
-			return "null", nil
-		}
-		// Handle negative zero - should serialize as "0" not "-0"
-		if num == 0 {
-			return "0", nil
-		}
-		return strconv.FormatFloat(num, 'f', -1, 64), nil
-	case vm.TypeString:
-		// Use custom escaping to preserve lone surrogates
-		return escapeJSONString(value.ToString()), nil
-	case vm.TypeArray:
-		arr := value.AsArray()
-		if arr.Length() == 0 {
-			return "[]", nil
-		}
-
-		// Check for circular reference
-		ptr := uintptr(unsafe.Pointer(arr))
-		if visited[ptr] {
-			// Throw TypeError for circular reference
-			if vmInstance != nil {
-				return "", vmInstance.NewTypeError("Converting circular structure to JSON")
-			}
-			return "", errors.New("TypeError: Converting circular structure to JSON")
-		}
-
-		// Mark as visited
-		visited[ptr] = true
-		defer delete(visited, ptr) // Remove after processing to allow same object in different branches
-
-		// Pretty printing with gap
-		if gap != "" {
-			stepIndent := indent + gap
-			result := "["
-			for i := 0; i < arr.Length(); i++ {
-				result += "\n" + stepIndent
-				elem := arr.Get(i)
-				elemKey := strconv.Itoa(i)
-				elemJSON, err := stringifyValueToJSONWithVisited(vmInstance, elem, visited, gap, stepIndent, elemKey, value, replacerFunc, propertyList)
-				if err != nil {
-					return "", err
-				}
-				// In arrays, undefined/functions/symbols become "null"
-				if elemJSON == "" {
-					elemJSON = "null"
-				}
-				result += elemJSON
-				if i < arr.Length()-1 {
-					result += ","
-				}
-			}
-			result += "\n" + indent + "]"
-			return result, nil
-		}
-
-		// Compact formatting (no gap)
-		result := "["
-		for i := 0; i < arr.Length(); i++ {
-			if i > 0 {
-				result += ","
-			}
-			elem := arr.Get(i)
-			elemKey := strconv.Itoa(i)
-			elemJSON, err := stringifyValueToJSONWithVisited(vmInstance, elem, visited, gap, indent, elemKey, value, replacerFunc, propertyList)
-			if err != nil {
-				return "", err
-			}
-			// In arrays, undefined/functions/symbols become "null"
-			if elemJSON == "" {
-				elemJSON = "null"
-			}
-			result += elemJSON
-		}
-		result += "]"
-		return result, nil
-	case vm.TypeRegExp:
-		// RegExp objects serialize as empty objects {}
-		return "{}", nil
-	case vm.TypeProxy:
-		// Check if proxy is for an array (IsArray check)
-		proxy := value.AsProxy()
-		if proxy == nil {
-			return "null", nil
-		}
-		if proxy.Revoked {
-			if vmInstance != nil {
-				return "", vmInstance.NewTypeError("Cannot perform 'ownKeys' on a proxy that has been revoked")
-			}
-			return "", errors.New("TypeError: Cannot perform 'ownKeys' on a proxy that has been revoked")
-		}
-		// Check if target is an array (recursively for proxy chains)
-		if isProxyForArray(proxy) {
-			// Serialize as an array using length and numeric indices
-			return stringifyProxyArray(vmInstance, value, visited, gap, indent, key, holder, replacerFunc, propertyList)
-		}
-		// Fall through to object handling
-		fallthrough
-	case vm.TypeObject, vm.TypeDictObject:
-		// Get object pointer for circular reference check
-		var ptr uintptr
-		if value.Type() == vm.TypeObject {
-			ptr = uintptr(unsafe.Pointer(value.AsPlainObject()))
-		} else if value.Type() == vm.TypeDictObject {
-			ptr = uintptr(unsafe.Pointer(value.AsDictObject()))
-		} else if value.Type() == vm.TypeProxy {
-			proxy := value.AsProxy()
-			ptr = uintptr(unsafe.Pointer(proxy))
-			// Already checked for revoked above
-			if proxy != nil && proxy.Revoked {
-				if vmInstance != nil {
-					return "", vmInstance.NewTypeError("Cannot perform 'ownKeys' on a proxy that has been revoked")
-				}
-				return "", errors.New("TypeError: Cannot perform 'ownKeys' on a proxy that has been revoked")
-			}
-		}
-
-		// Check for circular reference
-		if visited[ptr] {
-			// Throw TypeError for circular reference
-			if vmInstance != nil {
-				return "", vmInstance.NewTypeError("Converting circular structure to JSON")
-			}
-			return "", errors.New("TypeError: Converting circular structure to JSON")
-		}
-
-		// Mark as visited
-		visited[ptr] = true
-		defer delete(visited, ptr) // Remove after processing to allow same object in different branches
-
-		// Get keys for the object
-		var keys []string
-		if propertyList != nil {
-			// If replacer array provided, use its order and only include those keys
-			keys = propertyList
-		} else {
-			// Get keys based on object type
-			if value.Type() == vm.TypeObject {
-				keys = sortJSONKeys(value.AsPlainObject().OwnKeys())
-			} else if value.Type() == vm.TypeDictObject {
-				keys = sortJSONKeys(value.AsDictObject().OwnKeys())
-			} else if value.Type() == vm.TypeProxy && vmInstance != nil {
-				// For proxies, recursively get keys handling proxy chains
-				proxy := value.AsProxy()
-				if proxy != nil && !proxy.Revoked {
-					proxyKeys, err := getProxyOwnKeys(vmInstance, proxy)
-					if err != nil {
-						return "", err
-					}
-					keys = sortJSONKeys(proxyKeys)
-				}
-			}
-		}
-
-		// Pretty printing with gap
-		if gap != "" {
-			stepIndent := indent + gap
-			result := "{"
-			first := true
-			for _, key := range keys {
-				// Use vm.GetProperty to properly invoke getters
-				// Per spec, we must call the replacer for all keys in K, even if the property
-				// has been deleted (returns undefined). The replacer may transform undefined to a value.
-				var prop vm.Value
-				if vmInstance != nil {
-					var err error
-					prop, err = vmInstance.GetProperty(value, key)
-					if err != nil {
-						return "", err
-					}
-				} else {
-					// Fallback if no VM instance - get property directly from object
-					if value.Type() == vm.TypeObject {
-						prop, _ = value.AsPlainObject().GetOwn(key)
-					} else if value.Type() == vm.TypeDictObject {
-						prop, _ = value.AsDictObject().GetOwn(key)
-					}
-				}
-
-				propJSON, err := stringifyValueToJSONWithVisited(vmInstance, prop, visited, gap, stepIndent, key, value, replacerFunc, propertyList)
-				if err != nil {
-					return "", err
-				}
-				if propJSON != "" { // Skip undefined properties (after replacer is called)
-					if !first {
-						result += ","
-					}
-					first = false
-					result += "\n" + stepIndent
-					keyBytes, _ := json.Marshal(key)
-					result += string(keyBytes) + ": " + propJSON
-				}
-			}
-			if !first {
-				result += "\n" + indent
-			}
-			result += "}"
-			return result, nil
-		}
-
-		// Compact formatting (no gap)
-		result := "{"
-		first := true
-		for _, key := range keys {
-			// Use vm.GetProperty to properly invoke getters
-			// Per spec, we must call the replacer for all keys in K, even if the property
-			// has been deleted (returns undefined). The replacer may transform undefined to a value.
-			var prop vm.Value
-			if vmInstance != nil {
-				var err error
-				prop, err = vmInstance.GetProperty(value, key)
-				if err != nil {
-					return "", err
-				}
-			} else {
-				// Fallback if no VM instance - get property directly from object
-				if value.Type() == vm.TypeObject {
-					prop, _ = value.AsPlainObject().GetOwn(key)
-				} else if value.Type() == vm.TypeDictObject {
-					prop, _ = value.AsDictObject().GetOwn(key)
-				}
-			}
-
-			propJSON, err := stringifyValueToJSONWithVisited(vmInstance, prop, visited, gap, indent, key, value, replacerFunc, propertyList)
-			if err != nil {
-				return "", err
-			}
-			if propJSON != "" { // Skip undefined properties (after replacer is called)
-				if !first {
-					result += ","
-				}
-				first = false
-				keyBytes, _ := json.Marshal(key)
-				result += string(keyBytes) + ":" + propJSON
-			}
-		}
-		result += "}"
-		return result, nil
-	default:
-		return "null", nil
-	}
+	return err
 }

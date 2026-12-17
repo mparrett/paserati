@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nooga/paserati/pkg/modules"
+	"github.com/nooga/paserati/pkg/vm"
 )
 
 // TestNativeModuleBasic tests the basic native module declaration and usage
@@ -68,7 +69,7 @@ func TestNativeModuleBasic(t *testing.T) {
 	`
 
 	// Test that the native module can be resolved
-	moduleRecord := p.moduleLoader.GetModule("math-utils")
+	moduleRecord := p.moduleLoader.GetModule("math-utils", ".")
 	if moduleRecord == nil {
 		// Let's try resolving it directly
 		if p.nativeResolver != nil {
@@ -262,5 +263,187 @@ func TestNativeModuleClass(t *testing.T) {
 
 	if result.ToString() != "class_test_passed" {
 		t.Errorf("Expected 'class_test_passed', got: %v", result.ToString())
+	}
+}
+
+// TestNativeModuleClassInstanceof is a regression test for paserati#201:
+// `ModuleBuilder.Class`-registered constructors threw
+// "Function has non-object prototype in instanceof check" on `instanceof`
+// instead of the instance's prototype chain actually including the
+// constructor's `.prototype`, because createClassConstructor built its
+// constructor with no Properties table (and so nowhere to put one) and gave
+// created instances Undefined as their [[Prototype]].
+func TestNativeModuleClassInstanceof(t *testing.T) {
+	p := NewPaserati()
+
+	p.DeclareModule("geometry2", func(m *ModuleBuilder) {
+		m.Class("Point", (*Point)(nil), func(x, y float64) *Point {
+			return &Point{X: x, Y: y}
+		})
+	})
+
+	tsCode := `
+		import { Point } from "geometry2";
+
+		let p1 = new Point(3, 4);
+
+		let checks: any[] = [
+			p1 instanceof Point,
+			(new Point(0, 0)) instanceof Point,
+			typeof Point.prototype === "object",
+			p1.constructor === Point,
+			(({} as any) instanceof Point) === false,
+			// 'constructor' lives on the shared prototype as a non-enumerable
+			// property, same as FormData's - it must not leak into
+			// enumeration or serialization of an instance.
+			JSON.stringify(p1).indexOf("constructor") === -1,
+			Object.keys(p1).indexOf("constructor") === -1,
+			// Instances now chain to Object.prototype (previously
+			// Undefined), so ordinary Object.prototype methods resolve
+			// instead of being undefined.
+			typeof p1.hasOwnProperty === "function",
+			p1.hasOwnProperty("x") === true,
+			p1.hasOwnProperty("constructor") === false,
+			// The constructor's own .name should be the class name given to
+			// Class(), not the generic internal placeholder it used to be.
+			(Point as any).name === "Point",
+			p1.constructor.name === "Point",
+		];
+
+		checks.every((c) => c === true) ? "instanceof_test_passed" : "FAIL: " + JSON.stringify(checks);
+	`
+
+	result, errs := p.RunStringWithModules(tsCode)
+	if len(errs) > 0 {
+		t.Fatalf("Failed to evaluate instanceof test: %v", errs[0])
+	}
+
+	if result.ToString() != "instanceof_test_passed" {
+		t.Errorf("Expected 'instanceof_test_passed', got: %v", result.ToString())
+	}
+}
+
+// Go signatures map to TS signatures callers can use as written: variadic
+// funcs take rest arguments, trailing pointer parameters and omitempty or
+// pointer fields are optional, a pointer result can be null, and a lone
+// error result throws.
+func TestNativeModuleGoSignatureTypes(t *testing.T) {
+	type opts struct {
+		Method  string            `json:"method,omitempty"`
+		Headers map[string]string `json:"headers,omitempty"`
+		Timeout *int              `json:"timeout"`
+	}
+	type resp struct {
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+		Error  string `json:"error,omitempty"`
+	}
+	declare := func(p *Paserati) {
+		p.DeclareModule("host", func(m *ModuleBuilder) {
+			m.Function("output", func(args ...vm.Value) int { return len(args) })
+			m.Function("join", func(sep string, parts ...string) string { return strings.Join(parts, sep) })
+			m.Function("get", func(url string, o *opts) resp {
+				if o == nil {
+					return resp{Status: 200, Body: url}
+				}
+				return resp{Status: 201, Body: o.Method + " " + url + " " + o.Headers["a"]}
+			})
+			m.Function("lookup", func(k string) *string {
+				if k == "" {
+					return nil
+				}
+				return &k
+			})
+			m.Function("find", func(k string) (*resp, error) {
+				if k == "" {
+					return nil, fmt.Errorf("no key")
+				}
+				return &resp{Status: 1, Body: k}, nil
+			})
+			m.Function("decode", func(s string) (interface{}, error) {
+				return map[string]interface{}{"n": float64(len(s))}, nil
+			})
+			m.Function("fail", func(msg string) error {
+				if msg == "" {
+					return nil
+				}
+				return fmt.Errorf("%s", msg)
+			})
+			m.Type("Resp", resp{})
+			m.Default(nil)
+		})
+	}
+	for _, tc := range []struct{ name, src, want string }{
+		{"rest", `import h from "host"; h.output() + h.output("a") + h.output("a", 1, {x: 1})`, "4"},
+		{"typed rest", `import { join } from "host"; join("-") + join("-", "a", "b")`, "a-b"},
+		{"optional pointer param", `import h from "host"; const r = h.get("u"); const n: number = r.status; n + r.body`, "200u"},
+		{"omitempty fields", `import h from "host"; h.get("u", { headers: { a: "b" } }).body`, " u b"},
+		{"pointer field", `import h from "host"; h.get("u", { method: "GET", timeout: 5 }).status`, "201"},
+		{"optional field in type", `import { Resp } from "host"; const r: Resp = { status: 1, body: "" }; r.status`, "1"},
+		{"nullable result", `import h from "host"; const v = h.lookup(""); v === null ? "null" : v.length`, "null"},
+		{"(*T, error) is not nullable", `import h from "host"; h.find("k").body`, "k"},
+		{"untyped result is any", `import h from "host"; const r = h.decode("abc"); const n: number = r.n; n`, "3"},
+		{"untyped result takes a type argument", `import h from "host"; const r = h.decode<{ n: number }>("ab"); r.n`, "2"},
+		{"lone error throws", `import h from "host"; let out = String(h.fail("")); try { h.fail("boom"); } catch (e) { out += " " + (e as Error).message; } out`, "undefined boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewPaserati()
+			defer p.Cleanup()
+			declare(p)
+			v, errs := p.RunCode(tc.src, RunOptions{ModuleName: "/main.ts", Filename: "/main.ts"})
+			if len(errs) > 0 {
+				t.Fatalf("errors: %v", errs)
+			}
+			if got := v.ToString(); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Still checked: a required parameter, a rest element type and a nullable
+	// result are enforced.
+	for _, tc := range []struct{ name, src string }{
+		{"missing required", `import h from "host"; h.get();`},
+		{"rest element type", `import { join } from "host"; join("-", 1);`},
+		{"nullable result", `import h from "host"; const n: number = h.lookup("k").length;`},
+		{"typed untyped result", `import h from "host"; const r = h.decode<{ n: number }>("ab"); const s: string = r.n;`},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			p := NewPaserati()
+			defer p.Cleanup()
+			declare(p)
+			if _, errs := p.RunCode(tc.src, RunOptions{ModuleName: "/main.ts", Filename: "/main.ts"}); len(errs) == 0 {
+				t.Fatal("expected a type error")
+			}
+		})
+	}
+}
+
+// undefined and null passed to a Go string parameter or field arrive as "",
+// not as the strings "undefined" and "null" (#708); other values still
+// convert to their string form.
+func TestNativeStringFromNullish(t *testing.T) {
+	type opts struct {
+		Name string
+		Mode string
+	}
+	p := NewPaserati()
+	var a, b, c string
+	var o opts
+	p.DeclareModule("host", func(m *ModuleBuilder) {
+		m.Function("take", func(x string, y string, z string) { a, b, c = x, y, z })
+		m.Function("configure", func(v opts) { o = v })
+	})
+	_, errs := p.RunStringWithModules(`import { take, configure } from "host";
+take(undefined as any, null as any, 42 as any);
+configure({ Name: "x", Mode: undefined } as any);`)
+	if len(errs) > 0 {
+		t.Fatalf("errors: %v", errs)
+	}
+	if a != "" || b != "" || c != "42" {
+		t.Fatalf("take got %q, %q, %q; want \"\", \"\", \"42\"", a, b, c)
+	}
+	if o.Name != "x" || o.Mode != "" {
+		t.Fatalf("configure got %+v, want Name x and empty Mode", o)
 	}
 }

@@ -1,8 +1,6 @@
 package builtins
 
 import (
-	"math"
-
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
 )
@@ -30,6 +28,12 @@ func (b *BooleanInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Register boolean primitive prototype
 	ctx.SetPrimitivePrototype("boolean", booleanProtoType)
+	// The Boolean interface (the wrapper object type) is the prototype's
+	// shape; `boolean` is assignable to it, but not the other way round.
+	booleanProtoType.DisplayName = "Boolean"
+	if err := ctx.DefineTypeAlias("Boolean", booleanProtoType); err != nil {
+		return err
+	}
 
 	// Add prototype property to constructor
 	booleanCtorType = booleanCtorType.WithProperty("prototype", booleanProtoType)
@@ -47,7 +51,7 @@ func (b *BooleanInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Create Boolean.prototype inheriting from Object.prototype
 	// Boolean.prototype itself is a Boolean wrapper object with [[PrimitiveValue]] = false
 	booleanProto := vm.NewObject(objectProto).AsPlainObject()
-	booleanProto.SetOwnNonEnumerable("[[PrimitiveValue]]", vm.BooleanValue(false))
+	booleanProto.SetInternal("[[PrimitiveValue]]", vm.BooleanValue(false))
 
 	// Add Boolean prototype methods
 	booleanProto.SetOwnNonEnumerable("toString", vm.NewNativeFunction(0, false, "toString", func(args []vm.Value) (vm.Value, error) {
@@ -64,7 +68,7 @@ func (b *BooleanInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// If this is a Boolean wrapper object, extract [[PrimitiveValue]]
 		if thisBool.IsObject() {
-			if primitiveVal, exists := thisBool.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+			if primitiveVal, exists := thisBool.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				if primitiveVal.Type() == vm.TypeBoolean {
 					boolVal := primitiveVal.AsBoolean()
 					if boolVal {
@@ -88,7 +92,7 @@ func (b *BooleanInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// If this is a Boolean wrapper object, extract [[PrimitiveValue]]
 		if thisBool.IsObject() {
-			if primitiveVal, exists := thisBool.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+			if primitiveVal, exists := thisBool.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				// Must be a boolean [[PrimitiveValue]], not string or number
 				if primitiveVal.Type() == vm.TypeBoolean {
 					return primitiveVal, nil
@@ -104,63 +108,19 @@ func (b *BooleanInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Create Boolean constructor function
 	booleanConstructor := vm.NewConstructorWithProps(1, false, "Boolean", func(args []vm.Value) (vm.Value, error) {
-		// Determine the primitive boolean value
-		var primitiveValue bool
-		if len(args) == 0 {
-			primitiveValue = false
-		} else {
-			arg := args[0]
-			switch arg.Type() {
-			case vm.TypeBoolean:
-				primitiveValue = arg.AsBoolean()
-			case vm.TypeString:
-				// In JavaScript, any non-empty string is truthy (including "0" and "false")
-				primitiveValue = arg.ToString() != ""
-			case vm.TypeFloatNumber, vm.TypeIntegerNumber:
-				num := arg.ToFloat()
-				primitiveValue = num != 0 && !math.IsNaN(num)
-			case vm.TypeNull:
-				primitiveValue = false
-			case vm.TypeUndefined:
-				primitiveValue = false
-			default:
-				// For objects, try valueOf/toString
-				if arg.IsObject() {
-					// Try valueOf first
-					if valueOf, exists := arg.AsPlainObject().GetOwn("valueOf"); exists && valueOf.IsFunction() {
-						result, err := vmInstance.Call(valueOf, arg, nil)
-						if err == nil && !result.IsObject() {
-							primitiveValue = result.IsTruthy()
-						} else {
-							primitiveValue = arg.IsTruthy()
-						}
-					} else if toString, exists := arg.AsPlainObject().GetOwn("toString"); exists && toString.IsFunction() {
-						// Try toString
-						result, err := vmInstance.Call(toString, arg, nil)
-						if err == nil && !result.IsObject() {
-							primitiveValue = result.IsTruthy()
-						} else {
-							primitiveValue = arg.IsTruthy()
-						}
-					} else {
-						primitiveValue = arg.IsTruthy()
-					}
-				} else {
-					primitiveValue = arg.IsTruthy()
-				}
-			}
-		}
+		// ToBoolean(value): every object is true; no user code runs.
+		primitiveValue := len(args) > 0 && args[0].IsTruthy()
 
 		// If called with 'new', return a Boolean wrapper object
 		if vmInstance.IsConstructorCall() {
-			return vmInstance.NewBooleanObject(primitiveValue), nil
+			return withNewTargetPrototype(vmInstance, vmInstance.NewBooleanObject(primitiveValue), "%BooleanPrototype%")
 		}
 		// Otherwise, return primitive boolean (type coercion)
 		return vm.BooleanValue(primitiveValue), nil
 	})
 
 	// Add prototype property to constructor
-	booleanConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("prototype", vmInstance.BooleanPrototype)
+	booleanConstructor.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vmInstance.BooleanPrototype)
 
 	// Set constructor property on prototype
 	booleanProto.SetOwnNonEnumerable("constructor", booleanConstructor)

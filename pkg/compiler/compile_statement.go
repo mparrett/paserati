@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/lexer"
@@ -20,31 +19,125 @@ import (
 // slot (see finalizeClosureBinding) — reusing the spilled symbol's zero-valued
 // Register field (0 != nilRegister) would silently target R0 and leave the slot
 // holding the sentinel, so `f()` later reads an uninitialized value.
-func (c *Compiler) closureBindingDest(name string) (reg Register, spilled bool, spillIdx uint16) {
-	if sym, _, found := c.currentSymbolTable.Resolve(name); found {
+//
+// The global case has the identical register-aliasing hazard, but a
+// different fix: a top-level `let`/`const`/`var`/function-value binding's own
+// TDZ/hoisting predefine pass (see compileProgram) already marks the symbol
+// IsGlobal with a real GlobalIndex before this statement compiles - only its
+// Register field is a stale, meaningless zero value (global reads/writes go
+// through GlobalIndex via OpGetGlobal/OpSetGlobal, never a register), so
+// `sym.Register != nilRegister` alone can't tell "this binding has a real,
+// still-live register" from "this is a global whose Register field just
+// happens to read as 0". Reusing it directly (as this function used to,
+// missing the IsGlobal check the sibling non-function value branch in
+// compileLetStatement/compileConstStatement already has) aliases the
+// closure's destination onto whatever unrelated register happens to share
+// that same stale number - harmless by accident as long as nothing else ever
+// frees or reallocates that number, but a real, silent correctness bug once
+// something does (see paserati#426, where fixing an unrelated register leak
+// unmasked this: the closure's destination collided with the enclosing
+// program's own completion-value register once it stopped being permanently,
+// accidentally reserved by the leak).
+//
+// The fix for the global case is to leave its *existing* IsGlobal symbol
+// table entry untouched and just hand back a plain temp register to build the
+// closure in: a self-reference inside the closure body then resolves `name`
+// through that same still-global symbol via ordinary OpGetGlobal/OpSetGlobal,
+// exactly like every other reference to it, needing no register or upvalue
+// capture at all. The caller copies the finished closure out of the temp and
+// into the global slot, then frees it (see the callers' post-storage
+// c.regAlloc.Free calls, paserati#426).
+//
+// Shadowing it instead with a *fresh local* binding (this function's earlier
+// fix attempt, and its original bug before that) breaks self-reference
+// differently depending on direction: a plain read of `name` inside the body
+// happens to fall back to a *different* special case built for this exact
+// module-level shape (see the `symbolRef.Register == nilRegister` handling in
+// the Identifier read path, compiler.go, added for #106) and still resolves
+// to the correct global - but a *write* (`name = ...`) has no equivalent
+// fallback and instead captures the shadow binding as a genuine upvalue,
+// recording the register it was given. A fresh local binding's register
+// field starts at the nilRegister (255) sentinel until the closure is done
+// compiling, so that captured upvalue index is invalid the moment anything
+// (even just freeing the temp below) treats it as live - "Invalid local
+// register index 255 for upvalue capture" - and reusing a real, live-looking
+// register instead just aliases the write onto the wrong storage entirely,
+// since every other reference to `name` still resolves via GlobalIndex, not
+// that register. See paserati#449 (`let a = function () { a = 1; }` at
+// top-level/module scope failing to compile, then - once fixed by way of a
+// fresh local register instead of leaving the global alone - "fixed" into
+// silently writing the wrong place: `a()` then returning the closure itself
+// instead of the reassigned value).
+func (c *Compiler) closureBindingDest(name string) (reg Register, spilled bool, spillIdx uint16, updateTable *SymbolTable) {
+	if sym, definingTable, found := c.currentSymbolTable.Resolve(name); found {
 		if sym.IsSpilled {
-			return c.regAlloc.Alloc(), true, sym.SpillIndex
+			return c.regAlloc.Alloc(), true, sym.SpillIndex, nil
+		}
+		if sym.IsGlobal {
+			// Ensure the global binding exists in the *current* symbol table,
+			// not just wherever Resolve found it. A top-level `var` inside a
+			// nested block (e.g. `try { var f = function(){...} }`) resolves
+			// here via the Outer chain - the symbol itself lives in the
+			// script's root table, installed by the earlier var-hoisting
+			// pass, while c.currentSymbolTable is the try-block's own child
+			// table. finalizeClosureBinding below records the closure's temp
+			// register via UpdateRegister(name, ...), which only mutates the
+			// table it's called on - so without this, it panics with
+			// "Symbol not found in current scope" the first time this global
+			// is reached from a nested scope. Defining it into the current
+			// table (same GlobalIndex, so still the same heap slot) mirrors
+			// what the non-function-value branches already do in this
+			// situation and keeps every scope's own copy self-consistent.
+			c.currentSymbolTable.DefineGlobal(name, sym.GlobalIndex)
+			return c.regAlloc.Alloc(), false, 0, c.currentSymbolTable
 		}
 		if sym.Register != nilRegister {
-			return sym.Register, false, 0
+			// Same cross-scope hazard as the IsGlobal case above, but a
+			// function-scope `var` can't be aliased into the current
+			// (block-local) table the same way: c.freeScopeRegisters, called
+			// when the enclosing block exits, reclaims every non-global,
+			// non-spilled register still on record in that block's own
+			// table - including one that's really owned by the *enclosing*
+			// function scope, since a plain `var` predefined via the
+			// function's own hoisting pass isn't marked IsGlobal or
+			// IsSpilled. Aliasing it here would get it freed the moment the
+			// block ends even though `f` is still live afterward (see
+			// paserati#476: `var f = function(){}` inside a bare block,
+			// referenced after the block). Instead, hand back the table
+			// Resolve actually found it in, so finalizeClosureBinding can
+			// update the register there directly without ever touching
+			// c.currentSymbolTable.
+			return sym.Register, false, 0, definingTable
 		}
 	}
-	// Not predefined (or predefined without a register): define temporarily so the
-	// body can self-reference, and allocate a fresh register.
+	// Not predefined (or predefined without a real, live register, and not
+	// global): define temporarily so the body can self-reference, and
+	// allocate a fresh register. This path is for genuinely local bindings
+	// that reach here without ever having a real register (e.g. inside a
+	// `with` block or eval-created scope) - left exactly as before this
+	// file's #449 fix: some of those special-cased contexts key off the
+	// nilRegister sentinel to fall back to their own resolution (with-object
+	// lookup, caller-scope lookup, etc.), so defining with a fresh real
+	// register here instead regressed them (see the with-statement and
+	// eval-adjacent test262 fallout from an earlier version of this fix).
+	// The #449 global-scope case above never reaches this fallback at all -
+	// it's handled entirely by the sym.IsGlobal branch.
 	c.currentSymbolTable.Define(name, nilRegister)
-	return c.regAlloc.Alloc(), false, 0
+	return c.regAlloc.Alloc(), false, 0, c.currentSymbolTable
 }
 
 // finalizeClosureBinding records the register holding a freshly emitted closure
 // for `name`. For a spilled binding it writes the closure into the spill slot and
-// frees the temp; otherwise it points the symbol at the closure register.
-func (c *Compiler) finalizeClosureBinding(name string, reg Register, spilled bool, spillIdx uint16, line int) {
+// frees the temp; otherwise it points the symbol at the closure register, in the
+// symbol table that owns it (see closureBindingDest's updateTable, which may not
+// be c.currentSymbolTable when `name` is a var hoisted to an enclosing scope).
+func (c *Compiler) finalizeClosureBinding(name string, reg Register, spilled bool, spillIdx uint16, updateTable *SymbolTable, line int) {
 	if spilled {
 		c.emitStoreSpill(spillIdx, reg, line)
 		c.regAlloc.Free(reg)
 		return
 	}
-	c.currentSymbolTable.UpdateRegister(name, reg)
+	updateTable.UpdateRegister(name, reg)
 }
 
 func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register) (Register, errors.PaseratiError) {
@@ -53,6 +146,9 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 	}
 	// Process all variable declarations in the statement
 	for _, declarator := range node.Declarations {
+		if declarator.Name != nil && declarator.Name.Value == "arguments" {
+			c.hasLexicalArguments = true
+		}
 		// Set current declarator in legacy fields for backward compatibility
 		node.Name = declarator.Name
 		node.Value = declarator.Value
@@ -73,7 +169,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			// --- Handle let f = function g() {} or let f = function() {} ---
 			// 1. Pick the destination register (reusing a predefined TDZ register, or
 			//    a temp for a spilled binding); define temporarily for recursion.
-			closureReg, spilled, spillIdx := c.closureBindingDest(node.Name.Value)
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// 2. Compile the function literal body.
 			//    Pass the variable name (f) as the hint for the function object's name
@@ -88,7 +184,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			c.emitClosure(closureReg, funcConstIndex, funcLit, freeSymbols)
 
 			// 4. Record the closure register (or store it back to the spill slot).
-			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, node.Name.Token.Line)
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 			// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
 
@@ -100,7 +196,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			// --- Handle let f = () => {} ---
 			// 1. Pick the destination register (reusing a predefined TDZ register, or
 			//    a temp for a spilled binding); define temporarily for recursion.
-			closureReg, spilled, spillIdx := c.closureBindingDest(node.Name.Value)
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// 2. Compile the arrow function with variable name as the name hint
 			//    Per ECMAScript spec, anonymous arrow functions infer name from variable
@@ -120,7 +216,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			c.emitClosure(closureReg, funcConstIndex, minimalFuncLit, freeSymbols)
 
 			// 4. Record the closure register (or store it back to the spill slot).
-			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, node.Name.Token.Line)
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 		} else if classExpr, ok := node.Value.(*parser.ClassExpression); ok {
 			// --- Handle let C = class {} or let C = class D {} ---
@@ -155,6 +251,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 				c.emitStoreSpill(sym.SpillIndex, valueReg, node.Name.Token.Line)
 				c.regAlloc.Free(valueReg)
 				c.currentSymbolTable.InitializeTDZ(node.Name.Value)
+				c.trackIfLoopBodyLocal(node.Name.Value) // #132
 				continue
 			}
 
@@ -199,6 +296,7 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 				c.regAlloc.Free(targetReg)
 				// Define the variable as spilled
 				c.currentSymbolTable.DefineSpilled(node.Name.Value, spillIdx)
+				c.trackIfLoopBodyLocal(node.Name.Value) // #132
 				// Skip normal valueReg assignment since we've handled it
 				continue
 			}
@@ -212,10 +310,18 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			// Check if this is an eval-created binding that needs heap storage for deletion
 			useHeapForEval := c.ShouldUseHeapForEvalBinding(node.Name.Value)
 			if isGlobalScope || useHeapForEval {
-				// Global scope or eval-created binding: use heap storage
+				// Global scope or eval-created binding: use heap storage.
+				// Namespace the heap key only for a true top-level module
+				// declaration (isGlobalScope), not an eval-created binding
+				// (useHeapForEval) - eval's own bindings must stay plain-keyed
+				// (see moduleGlobalKey, #103/#106).
+				key := node.Name.Value
+				if isGlobalScope {
+					key = c.moduleGlobalKey(key)
+				}
 				undefReg := c.regAlloc.Alloc()
 				c.emitLoadUndefined(undefReg, node.Name.Token.Line)
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				globalIdx := c.GetOrAssignGlobalIndex(key)
 				c.emitSetGlobalInit(globalIdx, undefReg, node.Name.Token.Line) // TDZ init
 				c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
 				c.regAlloc.Free(undefReg)
@@ -258,10 +364,30 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			// Check if this is an eval-created binding that needs heap storage for deletion
 			useHeapForEval := c.ShouldUseHeapForEvalBinding(node.Name.Value)
 			if isGlobalScope || useHeapForEval {
-				// Global scope or eval-created binding: use heap storage
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				// Global scope or eval-created binding: use heap storage.
+				// Namespace only for a true top-level module declaration, not
+				// an eval-created binding (see moduleGlobalKey, #103/#106).
+				key := node.Name.Value
+				if isGlobalScope {
+					key = c.moduleGlobalKey(key)
+				}
+				globalIdx := c.GetOrAssignGlobalIndex(key)
 				c.emitSetGlobalInit(globalIdx, valueReg, node.Name.Token.Line)
 				c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
+				// valueReg is guaranteed a fresh temp here (the branch that
+				// computed it explicitly excludes reusing sym.Register for an
+				// already-global symbol - see TryAllocForVariable() above) -
+				// its value now lives in the global slot, and every future
+				// reference to this name resolves via OpGetGlobal, never this
+				// register again. Free it now instead of leaking it for the
+				// rest of the module's compilation: a module with many
+				// top-level `let`/`const` declarations (a common bundler/
+				// codegen output shape - e.g. @aws-sdk/client-s3's
+				// Aws_restXml.js hoists 720 short-name string constants this
+				// way) would otherwise exhaust the 255-register budget purely
+				// from this leak, with genuinely at most one such register
+				// ever live at a time. See paserati#426.
+				c.regAlloc.Free(valueReg)
 			} else {
 				// Local scope (function or enclosed block): use local symbol table
 				if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.Register != nilRegister {
@@ -280,8 +406,14 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 			// Check if this is an eval-created binding that needs heap storage for deletion
 			useHeapForEval := c.ShouldUseHeapForEvalBinding(node.Name.Value)
 			if isGlobalScope || useHeapForEval {
-				// Top-level function or eval-created binding: use heap storage
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				// Top-level function or eval-created binding: use heap storage.
+				// Namespace only for a true top-level module declaration, not
+				// an eval-created binding (see moduleGlobalKey, #103/#106).
+				key := node.Name.Value
+				if isGlobalScope {
+					key = c.moduleGlobalKey(key)
+				}
+				globalIdx := c.GetOrAssignGlobalIndex(key)
 				// Get the closure register from the symbol table
 				symbolRef, _, found := c.currentSymbolTable.Resolve(node.Name.Value)
 				if found && symbolRef.Register != nilRegister {
@@ -289,11 +421,18 @@ func (c *Compiler) compileLetStatement(node *parser.LetStatement, hint Register)
 					// Update the symbol to be global
 					c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
 					// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
+					// Free the closure register now that the closure lives in
+					// the global slot - Free() is a safe no-op if a closure
+					// defined later already captured it as an upvalue (pinned
+					// registers are skipped). See the identical comment on the
+					// non-function value branch above (paserati#426).
+					c.regAlloc.Free(symbolRef.Register)
 				}
 			}
 		}
 		// Mark TDZ as initialized now that the let declaration has been processed
 		c.currentSymbolTable.InitializeTDZ(node.Name.Value)
+		c.trackIfLoopBodyLocal(node.Name.Value) // #132
 	} // end for declarator
 
 	return BadRegister, nil
@@ -309,27 +448,36 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 		// This applies to all code, not just direct eval
 		if c.chunk.IsStrict && declarator.Name != nil {
 			if declarator.Name.Value == "arguments" || declarator.Name.Value == "eval" {
-				c.addError(declarator.Name, fmt.Sprintf("SyntaxError: Unexpected eval or arguments in strict mode"))
+				c.addErrorWithCode(declarator.Name, errors.TS1100, fmt.Sprintf("Invalid use of '%s' in strict mode.", declarator.Name.Value))
 				return BadRegister, nil
 			}
 		}
 
-		// EvalDeclarationInstantiation check: In direct eval context, declaring 'var arguments'
-		// may conflict with the caller's arguments binding (in non-strict mode).
-		// This implements ECMAScript 19.2.1.3 step 5.d.ii.2.a - checking for binding conflicts.
+		// EvalDeclarationInstantiation (ECMA-262 19.2.1.3 step 3): a sloppy
+		// eval's `var arguments` is a SyntaxError when a binding of that name
+		// sits between the eval's lexical environment and its variable
+		// environment. Only 'arguments' is tracked here.
 		if c.callerScopeDesc != nil && declarator.Name != nil && declarator.Name.Value == "arguments" {
-			// Case 1: eval in default parameter expression - conflicts with implicit 'arguments' binding
-			// In default parameter scope, the function's implicit 'arguments' object is being initialized,
-			// so 'var arguments' from eval would conflict with it.
-			if c.callerScopeDesc.InDefaultParameterScope && c.callerScopeDesc.HasArgumentsBinding {
+			// In a parameter initializer the parameters (and a non-arrow
+			// function's arguments object) live in an environment inside the
+			// var environment that eval's vars land in.
+			if c.callerScopeDesc.InDefaultParameterScope && c.callerScopeDesc.ParamScopeHasArguments {
 				c.addError(declarator.Name, "SyntaxError: 'var arguments' not allowed in direct eval in default parameter expression")
 				return BadRegister, nil
 			}
-			// Case 2: eval in function body - only conflicts with EXPLICIT 'arguments' parameter/local
-			// The implicit arguments object allows 'var arguments' to shadow it in the function body.
-			for _, localName := range c.callerScopeDesc.LocalNames {
-				if localName == "arguments" {
-					c.addError(declarator.Name, "SyntaxError: 'var arguments' not allowed in direct eval when caller has explicit arguments binding")
+			// In the body only a lexical (let/const) 'arguments' conflicts;
+			// parameters, vars and function declarations share the var
+			// environment and are simply reused.
+			if !c.callerScopeDesc.InDefaultParameterScope && c.callerScopeDesc.HasLexicalArguments {
+				c.addError(declarator.Name, "SyntaxError: 'var arguments' not allowed in direct eval when caller has a lexical arguments binding")
+				return BadRegister, nil
+			}
+		}
+
+		if c.callerScopeDesc != nil && declarator.Name != nil && c.callerScopeDesc.InDefaultParameterScope {
+			for _, param := range c.callerScopeDesc.ParameterNames {
+				if param == declarator.Name.Value {
+					c.addError(declarator.Name, fmt.Sprintf("SyntaxError: Identifier '%s' has already been declared", param))
 					return BadRegister, nil
 				}
 			}
@@ -340,8 +488,10 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 		// so that subsequent references within the same block use the local binding rather than a global.
 		if funcLit, ok := declarator.Value.(*parser.FunctionLiteral); ok {
 			if funcLit.Name != nil {
-				// Predefine to enable using it before assignment in the block
-				c.currentSymbolTable.Define(declarator.Name.Value, nilRegister)
+				if sym, _, found := c.currentSymbolTable.Resolve(declarator.Name.Value); !found || (!sym.IsGlobal && !sym.IsSpilled && sym.Register == nilRegister) {
+					// Predefine to enable using it before assignment in the block
+					c.currentSymbolTable.Define(declarator.Name.Value, nilRegister)
+				}
 			}
 		}
 		// Set current declarator in legacy fields for backward compatibility
@@ -363,32 +513,12 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 		if funcLit, ok := declarator.Value.(*parser.FunctionLiteral); ok {
 			isValueFunc = true
 			// --- Handle var f = function g() {} or var f = function() {} ---
-
-			// Check if variable was already pre-defined during block var hoisting
-			// (this happens when nested functions capture this variable as an upvalue)
-			var closureReg Register
-			preDefinedReg := nilRegister
-			closureSpilled := false
-			var closureSpillIdx uint16
-			if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.IsSpilled {
-				// Pre-defined as spilled: build the closure in a temp and write it back to
-				// the slot below. Reusing the zero-valued Register (0 != nilRegister) would
-				// target R0 and leave the slot holding undefined, so `f()` later fails.
-				closureSpilled = true
-				closureSpillIdx = sym.SpillIndex
-				closureReg = c.regAlloc.Alloc()
-			} else if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.Register != nilRegister && !sym.IsGlobal {
-				// Variable was pre-defined, reuse its register for the closure
-				preDefinedReg = sym.Register
-				closureReg = preDefinedReg
-				debugPrintf("// [VarStmt] Function '%s' was pre-defined in R%d, reusing register\n", node.Name.Value, preDefinedReg)
-			} else {
-				// 1. Define the *variable name (f)* temporarily for potential recursion
-				//    within the function body (e.g., recursive anonymous function).
-				c.currentSymbolTable.Define(node.Name.Value, nilRegister)
-				// Allocate new register for the closure
-				closureReg = c.regAlloc.Alloc()
-			}
+			// 1. Pick the destination register (reusing a predefined register, a
+			//    temp for a spilled binding, or - at global scope - a plain temp
+			//    that leaves the existing global symbol alone so a self-
+			//    reference inside the body resolves via OpGetGlobal/OpSetGlobal
+			//    instead of an invalid upvalue capture; see closureBindingDest).
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// 2. Compile the function literal body.
 			//    Pass the variable name (f) as the hint for the function object's name
@@ -401,14 +531,9 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 			// 3. Create the closure object in the appropriate register
 			c.emitClosure(closureReg, funcConstIndex, funcLit, freeSymbols)
 
-			// 4. Store the closure back into its spill slot, or update the symbol table
-			//    entry with the closure register (only if we didn't pre-define with one).
-			if closureSpilled {
-				c.emitStoreSpill(closureSpillIdx, closureReg, node.Name.Token.Line)
-				c.regAlloc.Free(closureReg)
-			} else if preDefinedReg == nilRegister {
-				c.currentSymbolTable.UpdateRegister(node.Name.Value, closureReg)
-			}
+			// 4. Store the closure back into its spill slot, or update the symbol
+			//    table entry with the closure register.
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 			// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
 
@@ -418,24 +543,9 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 		} else if arrowFunc, ok := declarator.Value.(*parser.ArrowFunctionLiteral); ok {
 			isValueFunc = true
 			// --- Handle var f = () => {} ---
-
-			// Check if variable was already pre-defined during block var hoisting
-			var closureReg Register
-			preDefinedReg := nilRegister
-			closureSpilled := false
-			var closureSpillIdx uint16
-			if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.IsSpilled {
-				// Pre-defined as spilled: build in a temp, write back to the slot below.
-				closureSpilled = true
-				closureSpillIdx = sym.SpillIndex
-				closureReg = c.regAlloc.Alloc()
-			} else if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.Register != nilRegister && !sym.IsGlobal {
-				preDefinedReg = sym.Register
-				closureReg = preDefinedReg
-			} else {
-				c.currentSymbolTable.Define(node.Name.Value, nilRegister)
-				closureReg = c.regAlloc.Alloc()
-			}
+			// 1. Pick the destination register - see the identical comment on
+			//    the function-literal branch above.
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// Compile the arrow function with variable name as the name hint
 			funcConstIndex, freeSymbols, err := c.compileArrowFunctionWithName(arrowFunc, node.Name.Value)
@@ -452,12 +562,7 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 			minimalFuncLit := &parser.FunctionLiteral{Token: arrowFunc.Token, Body: body}
 			c.emitClosure(closureReg, funcConstIndex, minimalFuncLit, freeSymbols)
 
-			if closureSpilled {
-				c.emitStoreSpill(closureSpillIdx, closureReg, node.Name.Token.Line)
-				c.regAlloc.Free(closureReg)
-			} else if preDefinedReg == nilRegister {
-				c.currentSymbolTable.UpdateRegister(node.Name.Value, closureReg)
-			}
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 		} else if classExpr, ok := declarator.Value.(*parser.ClassExpression); ok {
 			// --- Handle var C = class {} or var C = class D {} ---
@@ -550,6 +655,9 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 				// Variable was pre-defined as spilled IN THE CURRENT FUNCTION, already initialized to undefined
 				// NOTE: Immutable bindings (NFE names) don't count - var shadows them with new binding
 				debugPrintf("// [VarStmt] '%s' was pre-defined as SPILLED (slot %d), skipping\n", node.Name.Value, sym.SpillIndex)
+			} else if c.isSloppyDirectEvalTopLevel() {
+				// Hoisting already instantiated the binding (in the caller,
+				// its eval env, or the global object); `var x;` stores nothing.
 			} else if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.IsGlobal {
 				// ECMAScript: var re-declaration without initializer is a no-op if variable already exists
 				// Global variable already exists, skip undefined initialization
@@ -563,7 +671,7 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 				// debug disabled
 				if c.enclosing == nil {
 					// Top-level: use global variable
-					globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+					globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 					c.emitSetGlobal(globalIdx, valueReg, node.Name.Token.Line)
 					c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
 					// Mark as non-configurable (DontDelete) only for true top-level var,
@@ -589,7 +697,14 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 			// should assign to obj.x if obj has property 'x'.
 			// NOTE: We use currentFuncWithDepth (not withBlockDepth) because nested functions
 			// have their own scope - their var declarations should NOT check an enclosing with-object.
-			if c.currentFuncWithDepth > 0 {
+			if c.isSloppyDirectEvalTopLevel() {
+				// Direct eval: the binding is the caller's own, one in its
+				// eval env, or a global; compileIdentifierAssignment finds it.
+				if err := c.compileIdentifierAssignment(node.Name, valueReg, node.Name.Token.Line); err != nil {
+					return BadRegister, err
+				}
+				c.regAlloc.Free(valueReg)
+			} else if c.currentFuncWithDepth > 0 {
 				varName := node.Name.Value
 				nameIdx := c.chunk.AddConstant(vm.NewString(varName))
 
@@ -624,7 +739,7 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 				c.regAlloc.Free(valueReg)
 			} else if c.enclosing == nil {
 				// Top-level and not pre-defined: use global variable
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 				c.emitSetGlobal(globalIdx, valueReg, node.Name.Token.Line)
 				c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
 				// Mark as non-configurable (DontDelete) only for true top-level var,
@@ -642,9 +757,16 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 				// DON'T free valueReg - it's now the variable's permanent register
 				debugPrintf("// [VarStmt] Successfully defined '%s'\n", node.Name.Value)
 			}
+		} else if c.isSloppyDirectEvalTopLevel() && !handledInWithBlock {
+			// Direct eval: store the function where the binding lives.
+			if symbolRef, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && symbolRef.Register != nilRegister && !symbolRef.IsGlobal && !symbolRef.IsCallerLocal {
+				if err := c.compileIdentifierAssignment(node.Name, symbolRef.Register, node.Name.Token.Line); err != nil {
+					return BadRegister, err
+				}
+			}
 		} else if c.enclosing == nil && !handledInWithBlock {
 			// Top-level function: also set as global
-			globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+			globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 			// Get the closure register from the symbol table
 			symbolRef, _, found := c.currentSymbolTable.Resolve(node.Name.Value)
 			if found && symbolRef.Register != nilRegister {
@@ -657,6 +779,13 @@ func (c *Compiler) compileVarStatement(node *parser.VarStatement, hint Register)
 					c.MarkVarGlobal(globalIdx)
 				}
 				// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
+				// Free the closure register now that the closure lives in the
+				// global slot - see the identical comment on let/const's
+				// analogous function-value branches (paserati#426). A large
+				// bundled CJS file with hundreds of top-level `function`
+				// declarations (a common bundler output shape) would
+				// otherwise leak one register per declaration.
+				c.regAlloc.Free(symbolRef.Register)
 			}
 		}
 	}
@@ -671,6 +800,9 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 	}
 	// Process all constant declarations in the statement
 	for _, declarator := range node.Declarations {
+		if declarator.Name != nil && declarator.Name.Value == "arguments" {
+			c.hasLexicalArguments = true
+		}
 		// Set current declarator in legacy fields for backward compatibility
 		node.Name = declarator.Name
 		node.Value = declarator.Value
@@ -694,7 +826,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			// --- Handle const f = function g() {} or const f = function() {} ---
 			// 1. Pick the destination register (reusing a predefined TDZ register, or
 			//    a temp for a spilled binding); define temporarily for recursion.
-			closureReg, spilled, spillIdx := c.closureBindingDest(node.Name.Value)
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// 2. Compile the function literal body, passing const name as hint.
 			funcConstIndex, freeSymbols, err := c.compileFunctionLiteral(funcLit, node.Name.Value)
@@ -706,7 +838,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			c.emitClosure(closureReg, funcConstIndex, funcLit, freeSymbols)
 
 			// 4. Record the closure register (or store it back to the spill slot).
-			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, node.Name.Token.Line)
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 			// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
 
@@ -718,7 +850,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			// --- Handle const f = () => {} ---
 			// 1. Pick the destination register (reusing a predefined TDZ register, or
 			//    a temp for a spilled binding); define temporarily for recursion.
-			closureReg, spilled, spillIdx := c.closureBindingDest(node.Name.Value)
+			closureReg, spilled, spillIdx, updateTable := c.closureBindingDest(node.Name.Value)
 
 			// 2. Compile the arrow function with const name as the name hint
 			funcConstIndex, freeSymbols, err := c.compileArrowFunctionWithName(arrowFunc, node.Name.Value)
@@ -737,7 +869,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			c.emitClosure(closureReg, funcConstIndex, minimalFuncLit, freeSymbols)
 
 			// 4. Record the closure register (or store it back to the spill slot).
-			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, node.Name.Token.Line)
+			c.finalizeClosureBinding(node.Name.Value, closureReg, spilled, spillIdx, updateTable, node.Name.Token.Line)
 
 		} else if classExpr, ok := node.Value.(*parser.ClassExpression); ok {
 			// --- Handle const C = class {} or const C = class D {} ---
@@ -770,6 +902,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 				c.emitStoreSpill(csym.SpillIndex, valueReg, node.Name.Token.Line)
 				c.regAlloc.Free(valueReg)
 				c.currentSymbolTable.InitializeTDZ(node.Name.Value)
+				c.trackIfLoopBodyLocal(node.Name.Value) // #132
 				continue
 			}
 
@@ -786,6 +919,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			c.emitStoreSpill(sym.SpillIndex, tempReg, node.Name.Token.Line)
 			c.regAlloc.Free(tempReg)
 			c.currentSymbolTable.InitializeTDZ(node.Name.Value)
+			c.trackIfLoopBodyLocal(node.Name.Value) // #132
 			continue
 		} else {
 			// Compile other value types normally
@@ -813,9 +947,16 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil && !c.isIndirectEval
 			if isGlobalScope {
 				// True global scope: use global variable (const)
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 				c.emitSetGlobalInit(globalIdx, valueReg, node.Name.Token.Line)
 				c.currentSymbolTable.DefineGlobalConst(node.Name.Value, globalIdx)
+				// See the identical comment in compileLetStatement's analogous
+				// branch above - valueReg is a fresh temp here (never reused
+				// for an already-global symbol), its value now lives in the
+				// global slot, and leaking it here exhausts the register
+				// budget on a module with many top-level const declarations
+				// (paserati#426).
+				c.regAlloc.Free(valueReg)
 			} else {
 				// Local scope (function or enclosed block): use local symbol table
 				if sym, _, found := c.currentSymbolTable.Resolve(node.Name.Value); found && sym.Register != nilRegister {
@@ -832,7 +973,7 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 			isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil && !c.isIndirectEval
 			if isGlobalScope {
 				// Top-level function: also set as global (const)
-				globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 				// Get the closure register from the symbol table
 				symbolRef, _, found := c.currentSymbolTable.Resolve(node.Name.Value)
 				if found && symbolRef.Register != nilRegister {
@@ -840,11 +981,15 @@ func (c *Compiler) compileConstStatement(node *parser.ConstStatement, hint Regis
 					// Update the symbol to be global const
 					c.currentSymbolTable.DefineGlobalConst(node.Name.Value, globalIdx)
 					// Smart pinning: Don't pin here - register will be pinned when/if captured by inner closure
+					// See the identical comment in compileLetStatement's
+					// analogous function-value branch (paserati#426).
+					c.regAlloc.Free(symbolRef.Register)
 				}
 			}
 		}
 		// Mark TDZ as initialized now that the const declaration has been processed
 		c.currentSymbolTable.InitializeTDZ(node.Name.Value)
+		c.trackIfLoopBodyLocal(node.Name.Value) // #132
 	} // end for declarator
 	return BadRegister, nil
 }
@@ -880,7 +1025,9 @@ func (c *Compiler) isExpressionInTailPosition(expr parser.Expression) bool {
 func (c *Compiler) compileReturnStatement(node *parser.ReturnStatement, hint Register) (Register, errors.PaseratiError) {
 	if node.ReturnValue != nil {
 		// Enable tail position only if the return value can be in tail position
-		if c.isExpressionInTailPosition(node.ReturnValue) {
+		// (never in an async generator, which awaits the value first)
+		asyncGen := c.isAsync && c.isGenerator
+		if !asyncGen && c.isExpressionInTailPosition(node.ReturnValue) {
 			oldTailPos := c.inTailPosition
 			c.inTailPosition = true
 			defer func() { c.inTailPosition = oldTailPos }()
@@ -919,11 +1066,17 @@ func (c *Compiler) compileReturnStatement(node *parser.ReturnStatement, hint Reg
 			// but keep for safety unless proven otherwise.
 			return BadRegister, err
 		}
+		// `return v` in an async generator returns Await(v).
+		if asyncGen {
+			c.emitOpCode(vm.OpAwait, node.Token.Line)
+			c.emitByte(byte(returnReg))
+			c.emitByte(byte(returnReg))
+		}
 		// Clean up any active iterators before returning from within a loop
 		for i := len(c.loopContextStack) - 1; i >= 0; i-- {
 			ctx := c.loopContextStack[i]
 			if ctx.IteratorCleanup != nil && ctx.IteratorCleanup.UsesIteratorProtocol {
-				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, node.Token.Line)
+				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, ctx.IteratorCleanup.IsAsync, node.Token.Line)
 			}
 		}
 
@@ -940,7 +1093,7 @@ func (c *Compiler) compileReturnStatement(node *parser.ReturnStatement, hint Reg
 		for i := len(c.loopContextStack) - 1; i >= 0; i-- {
 			ctx := c.loopContextStack[i]
 			if ctx.IteratorCleanup != nil && ctx.IteratorCleanup.UsesIteratorProtocol {
-				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, node.Token.Line)
+				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, ctx.IteratorCleanup.IsAsync, node.Token.Line)
 			}
 		}
 
@@ -996,6 +1149,7 @@ func (c *Compiler) compileWhileStatementLabeled(node *parser.WhileStatement, lab
 		CompletionReg:              hint, // For break/continue to update via UpdateEmpty
 	}
 	c.loopContextStack = append(c.loopContextStack, loopContext)
+	loopContext.WithDepth, loopContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 
 	// --- Compile Condition ---
 	conditionReg := c.regAlloc.Alloc()
@@ -1019,11 +1173,18 @@ func (c *Compiler) compileWhileStatementLabeled(node *parser.WhileStatement, lab
 		return BadRegister, NewCompileError(node, "error compiling while body").CausedBy(err)
 	}
 
+	// #132: continue must land here, BEFORE closing this iteration's
+	// body-declared per-iteration bindings (let/const/class declared directly
+	// in the loop body) - otherwise a `continue` would skip the close and the
+	// next iteration's closures would end up sharing this iteration's value.
+	// (There's no header binding to close for `while` - only for/for-in/for-of
+	// have one - so unlike those loops this is the only closing done here.)
+	continueLandingPos := len(c.chunk.Code)
+	c.emitWithTruncate(loopContext.WithDepth, loopContext.WithCount, line)
+	c.closeLoopBodyPerIterationBindings(loopContext, line)
+
 	// --- Jump Back To Start ---
-	jumpBackInstructionEndPos := len(c.chunk.Code) + 1 + 2 // OpCode + 16bit offset
-	backOffset := loopStartPos - jumpBackInstructionEndPos
-	c.emitOpCode(vm.OpJump, line)
-	c.emitUint16(uint16(int16(backOffset))) // Emit calculated signed offset
+	c.emitBackwardJump(loopStartPos, line)
 
 	// --- Finish Loop ---
 	// Patch the initial conditional jump to land here (after the backward jump)
@@ -1036,23 +1197,45 @@ func (c *Compiler) compileWhileStatementLabeled(node *parser.WhileStatement, lab
 	for _, breakPlaceholderPos := range poppedContext.BreakPlaceholderPosList {
 		c.patchJump(breakPlaceholderPos) // Patch break jumps to loop end
 	}
+	c.emitWithTruncate(poppedContext.WithDepth, poppedContext.WithCount, node.Token.Line)
 
 	// --- NEW: Patch continue jumps ---
-	// Continue jumps back to the condition check (loopStartPos)
+	// Continue jumps to continueLandingPos (just before the per-iteration close
+	// and the jump back to the condition check).
 	for _, continuePos := range poppedContext.ContinuePlaceholderPosList {
-		jumpInstructionEndPos := continuePos + 1 + 2 // OpCode + 16bit offset
-		targetOffset := poppedContext.LoopStartPos - jumpInstructionEndPos
-
-		if targetOffset > math.MaxInt16 || targetOffset < math.MinInt16 {
-			return BadRegister, NewCompileError(node, fmt.Sprintf("internal compiler error: continue jump offset %d exceeds 16-bit limit", targetOffset))
-		}
-		// Manually write the 16-bit offset into the placeholder jump instruction
-		c.chunk.Code[continuePos+1] = byte(int16(targetOffset) >> 8)   // High byte
-		c.chunk.Code[continuePos+2] = byte(int16(targetOffset) & 0xFF) // Low byte
+		c.patchJumpToTarget(continuePos, continueLandingPos)
 	}
 
 	// Return completion value (which is undefined if loop never ran, or last body value)
 	return hint, nil
+}
+
+// predefineForHeadVar pre-declares a `var` bound in a for/for-in/for-of head so
+// the name resolves while the condition, update and body are compiled.
+//
+// It deliberately declares NOTHING when the name already has a hoisted binding
+// in this function's scope: `var` is function-scoped, and collectVarDeclarations
+// recurses into loop heads, so that binding is what the head must write to. The
+// two sites this replaces defined a fresh nilRegister binding in the *current*
+// table instead, which shadowed the hoisted one - the store then landed in the
+// shadow and a read after the loop saw the still-undefined hoisted register
+// (`function f(){ { for (var q of [5]) {} } return q; }` gave undefined). Only
+// the true-global branch was right, which is why the same loops worked at script
+// top level.
+func (c *Compiler) predefineForHeadVar(name string) {
+	if _, funcTable := c.findVarInFunctionScope(name); funcTable != nil {
+		// Already hoisted - leave it alone so Resolve() finds the hoisted binding.
+		return
+	}
+	if c.enclosing == nil && c.currentSymbolTable.Outer == nil {
+		// True global scope: predefine as global so the identifier resolves as a
+		// global in the condition/update.
+		globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+		c.currentSymbolTable.DefineGlobal(name, globalIdx)
+		return
+	}
+	// Nothing hoisted: declare it in this function's scope, not the block's.
+	c.varHoistTable().Define(name, nilRegister)
 }
 
 func (c *Compiler) compileForStatement(node *parser.ForStatement, hint Register) (Register, errors.PaseratiError) {
@@ -1060,6 +1243,7 @@ func (c *Compiler) compileForStatement(node *parser.ForStatement, hint Register)
 }
 
 func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label string, hint Register) (Register, errors.PaseratiError) {
+	defer c.pushLexicalScope(lexicalDeclNames([]parser.Statement{node.Initializer}))()
 	// Defer-safety: patch any outstanding placeholder jump to a valid anchor on early returns
 	var (
 		conditionExitJumpPlaceholderPos = -1
@@ -1101,6 +1285,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	// ECMAScript spec: each iteration gets fresh bindings, so closures capture
 	// different values per iteration. We close upvalues at end of each iteration.
 	var perIterationRegs []Register
+	var perIterationSpills []uint16
 	if hasLexicalDecl {
 		prevSymbolTable = c.currentSymbolTable
 		c.currentSymbolTable = NewEnclosedSymbolTable(c.currentSymbolTable)
@@ -1119,25 +1304,10 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 			// Prefer explicit declarations if present; otherwise fall back to legacy Name field
 			if len(vs.Declarations) > 0 {
 				for _, d := range vs.Declarations {
-					isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
-					if isGlobalScope {
-						// True global scope: predefine as global so identifier resolves as global in condition/update
-						globalIdx := c.GetOrAssignGlobalIndex(d.Name.Value)
-						c.currentSymbolTable.DefineGlobal(d.Name.Value, globalIdx)
-					} else {
-						// Local scope: predefine local binding; register will be set by compileVarStatement
-						c.currentSymbolTable.Define(d.Name.Value, nilRegister)
-					}
+					c.predefineForHeadVar(d.Name.Value)
 				}
 			} else if vs.Name != nil {
-				name := vs.Name.Value
-				isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
-				if isGlobalScope {
-					globalIdx := c.GetOrAssignGlobalIndex(name)
-					c.currentSymbolTable.DefineGlobal(name, globalIdx)
-				} else {
-					c.currentSymbolTable.Define(name, nilRegister)
-				}
+				c.predefineForHeadVar(vs.Name.Value)
 			}
 		} else if ls, ok := node.Initializer.(*parser.LetStatement); ok {
 			// Handle let declarations in for loop
@@ -1147,7 +1317,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 				for _, d := range ls.Declarations {
 					isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
 					if isGlobalScope {
-						globalIdx := c.GetOrAssignGlobalIndex(d.Name.Value)
+						globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(d.Name.Value))
 						c.currentSymbolTable.DefineGlobal(d.Name.Value, globalIdx)
 					} else {
 						reg, ok := c.regAlloc.TryAllocForVariable()
@@ -1168,7 +1338,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 				name := ls.Name.Value
 				isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
 				if isGlobalScope {
-					globalIdx := c.GetOrAssignGlobalIndex(name)
+					globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 					c.currentSymbolTable.DefineGlobal(name, globalIdx)
 				} else {
 					reg, ok := c.regAlloc.TryAllocForVariable()
@@ -1192,7 +1362,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 				for _, d := range cs.Declarations {
 					isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
 					if isGlobalScope {
-						globalIdx := c.GetOrAssignGlobalIndex(d.Name.Value)
+						globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(d.Name.Value))
 						c.currentSymbolTable.DefineGlobalConst(d.Name.Value, globalIdx)
 					} else {
 						reg, ok := c.regAlloc.TryAllocForVariable()
@@ -1211,7 +1381,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 				name := cs.Name.Value
 				isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
 				if isGlobalScope {
-					globalIdx := c.GetOrAssignGlobalIndex(name)
+					globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 					c.currentSymbolTable.DefineGlobalConst(name, globalIdx)
 				} else {
 					reg, ok := c.regAlloc.TryAllocForVariable()
@@ -1232,6 +1402,25 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 		if _, err := c.compileNode(node.Initializer, initReg); err != nil {
 			return BadRegister, err
 		}
+		// A let/const *pattern* initializer (`for (let {w} = obj; ...)`) binds its
+		// names inside the destructuring helpers, so unlike the plain-declarator
+		// branches above there is no single register to record at declare time.
+		// Collect them once the pattern is bound - they are per-iteration
+		// bindings like any other let/const loop variable.
+		switch init := node.Initializer.(type) {
+		case *parser.ObjectDestructuringDeclaration:
+			if !isVarDeclToken(init.Token) {
+				regs, spills := c.headPerIterationBindings(init)
+				perIterationRegs = append(perIterationRegs, regs...)
+				perIterationSpills = append(perIterationSpills, spills...)
+			}
+		case *parser.ArrayDestructuringDeclaration:
+			if !isVarDeclToken(init.Token) {
+				regs, spills := c.headPerIterationBindings(init)
+				perIterationRegs = append(perIterationRegs, regs...)
+				perIterationSpills = append(perIterationSpills, spills...)
+			}
+		}
 	}
 
 	// *** Per-iteration bindings: close upvalues AFTER init but BEFORE first iteration ***
@@ -1241,6 +1430,9 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	// the initial values, separate from closures created in test/body/update.
 	for _, reg := range perIterationRegs {
 		c.emitCloseUpvalue(reg, node.Token.Line)
+	}
+	for _, spillIdx := range perIterationSpills {
+		c.emitCloseUpvalueSpill(spillIdx, node.Token.Line)
 	}
 
 	// Per ECMAScript spec, initialize completion value V = undefined
@@ -1256,6 +1448,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 		CompletionReg:              hint, // For break/continue to update via UpdateEmpty
 	}
 	c.loopContextStack = append(c.loopContextStack, loopContext)
+	loopContext.WithDepth, loopContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 	// Scope for body/vars is handled by compileNode for the BlockStatement
 
 	// --- 2. Condition (Optional) ---
@@ -1290,6 +1483,8 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	for _, continuePos := range loopContext.ContinuePlaceholderPosList { // Use context on stack
 		c.patchJump(continuePos) // Patch placeholder to jump to current position
 	}
+	// A continue routed through finally can still have with objects pushed.
+	c.emitWithTruncate(loopContext.WithDepth, loopContext.WithCount, node.Token.Line)
 
 	// *** Per-iteration bindings: close upvalues for let/const loop variables ***
 	// ECMAScript spec: each iteration gets fresh bindings. This is achieved by
@@ -1298,6 +1493,13 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	for _, reg := range perIterationRegs {
 		c.emitCloseUpvalue(reg, node.Token.Line)
 	}
+	for _, spillIdx := range perIterationSpills {
+		c.emitCloseUpvalueSpill(spillIdx, node.Token.Line)
+	}
+	// #132: same treatment for let/const/class declared directly in the loop's
+	// own body (as opposed to the header above) - see BodyPerIterationRegs'
+	// doc comment on LoopContext.
+	c.closeLoopBodyPerIterationBindings(loopContext, node.Token.Line)
 
 	// *** Compile Update Expression (Optional) ***
 	if node.Update != nil {
@@ -1312,10 +1514,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	}
 
 	// --- 5. Jump back to Loop Start (before condition) ---
-	jumpBackInstructionEndPos := len(c.chunk.Code) + 1 + 2 // OpCode + 16bit offset
-	backOffset := loopStartPos - jumpBackInstructionEndPos
-	c.emitOpCode(vm.OpJump, node.Body.Token.Line) // Use body's line for jump back
-	c.emitUint16(uint16(int16(backOffset)))
+	c.emitBackwardJump(loopStartPos, node.Body.Token.Line) // Use body's line for jump back
 
 	// --- 6. Loop End & Patch Condition/Breaks ---
 
@@ -1337,6 +1536,7 @@ func (c *Compiler) compileForStatementLabeled(node *parser.ForStatement, label s
 	for _, breakPos := range poppedContext.BreakPlaceholderPosList {
 		c.patchJump(breakPos) // Patch to jump to current position
 	}
+	c.emitWithTruncate(poppedContext.WithDepth, poppedContext.WithCount, node.Token.Line)
 
 	// Return completion value
 	return hint, nil
@@ -1371,7 +1571,7 @@ func (c *Compiler) compileBreakStatement(node *parser.BreakStatement, hint Regis
 
 	// Check if we need to emit iterator cleanup code before breaking
 	if targetContext.IteratorCleanup != nil && targetContext.IteratorCleanup.UsesIteratorProtocol {
-		c.emitIteratorCleanup(targetContext.IteratorCleanup.IteratorReg, node.Token.Line)
+		c.emitIteratorCleanup(targetContext.IteratorCleanup.IteratorReg, targetContext.IteratorCleanup.IsAsync, node.Token.Line)
 	}
 
 	// Per ECMAScript spec, break has an empty completion value.
@@ -1415,7 +1615,7 @@ func (c *Compiler) compileBreakStatement(node *parser.BreakStatement, hint Regis
 			// Break targets a loop outside try-finally: push completion and jump to finally
 			opcodePos := len(c.chunk.Code)
 			c.emitOpCode(vm.OpPushBreak, node.Token.Line)
-			c.emitUint16(0xFFFF) // Placeholder for target PC offset
+			c.emitUint32(0xFFFFFFFF) // Placeholder for target PC offset
 
 			// Add opcode position to loop's break list (will be patched when loop finishes)
 			targetContext.BreakPlaceholderPosList = append(targetContext.BreakPlaceholderPosList, opcodePos)
@@ -1488,7 +1688,7 @@ func (c *Compiler) compileContinueStatement(node *parser.ContinueStatement, hint
 		for i := len(c.loopContextStack) - 1; i > targetIndex; i-- {
 			ctx := c.loopContextStack[i]
 			if ctx.IteratorCleanup != nil && ctx.IteratorCleanup.UsesIteratorProtocol {
-				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, node.Token.Line)
+				c.emitIteratorCleanup(ctx.IteratorCleanup.IteratorReg, ctx.IteratorCleanup.IsAsync, node.Token.Line)
 			}
 		}
 	} else {
@@ -1527,6 +1727,20 @@ func (c *Compiler) compileContinueStatement(node *parser.ContinueStatement, hint
 		}
 	}
 
+	// Leave the `with` bodies between here and the loop. Routed through a
+	// finally, keep those enclosing the try: the finally body still sees them,
+	// and the loop's continue landing drops them afterwards.
+	if keep := targetContext.WithDepth; c.currentFuncWithDepth > keep {
+		if len(c.finallyContextStack) > 0 && !c.inFinallyBlock {
+			if fd := c.finallyContextStack[len(c.finallyContextStack)-1].WithDepth; fd > keep {
+				keep = fd
+			}
+		}
+		if c.currentFuncWithDepth > keep {
+			c.emitTruncateWith(keep, node.Token.Line)
+		}
+	}
+
 	// Check if we're inside a try-finally block
 	// BUT NOT if we're already inside the finally block itself - in that case, just emit direct jump
 	if len(c.finallyContextStack) > 0 && !c.inFinallyBlock {
@@ -1548,7 +1762,7 @@ func (c *Compiler) compileContinueStatement(node *parser.ContinueStatement, hint
 			// Emit: OpPushContinue <placeholder>
 			opcodePos := len(c.chunk.Code)
 			c.emitOpCode(vm.OpPushContinue, node.Token.Line)
-			c.emitUint16(0xFFFF) // Placeholder for target PC offset
+			c.emitUint32(0xFFFFFFFF) // Placeholder for target PC offset
 
 			// Add opcode position to loop's continue list (will be patched when loop finishes)
 			targetContext.ContinuePlaceholderPosList = append(targetContext.ContinuePlaceholderPosList, opcodePos)
@@ -1602,6 +1816,7 @@ func (c *Compiler) compileLabeledStatement(node *parser.LabeledStatement, hint R
 			CompletionReg:              BadRegister, // Non-loops don't track completion values
 		}
 		c.loopContextStack = append(c.loopContextStack, labelContext)
+		labelContext.WithDepth, labelContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 
 		// Compile the statement
 		result, err := c.compileNode(node.Statement, hint)
@@ -1611,6 +1826,7 @@ func (c *Compiler) compileLabeledStatement(node *parser.LabeledStatement, hint R
 		for _, placeholderPos := range labelContext.BreakPlaceholderPosList {
 			c.patchJump(placeholderPos)
 		}
+		c.emitWithTruncate(labelContext.WithDepth, labelContext.WithCount, node.Token.Line)
 
 		return result, err
 	}
@@ -1646,6 +1862,7 @@ func (c *Compiler) compileDoWhileStatementLabeled(node *parser.DoWhileStatement,
 		CompletionReg:              hint, // For break/continue to update via UpdateEmpty
 	}
 	c.loopContextStack = append(c.loopContextStack, loopContext)
+	loopContext.WithDepth, loopContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 
 	// 3. Compile Body (executes at least once)
 	// Per ECMAScript spec, if body produces a value, update V (the completion value in hint)
@@ -1663,6 +1880,11 @@ func (c *Compiler) compileDoWhileStatementLabeled(node *parser.DoWhileStatement,
 	for _, continuePos := range loopContext.ContinuePlaceholderPosList {
 		c.patchJump(continuePos)
 	}
+	c.emitWithTruncate(loopContext.WithDepth, loopContext.WithCount, node.Token.Line)
+
+	// #132: close per-iteration bindings for let/const/class declared directly
+	// in the loop body, same as for/for-in/for-of/while.
+	c.closeLoopBodyPerIterationBindings(loopContext, line)
 
 	// 4. Mark Condition Position (for clarity, not used directly in jump calcs below)
 	_ = len(c.chunk.Code) // conditionPos := len(c.chunk.Code)
@@ -1685,14 +1907,7 @@ func (c *Compiler) compileDoWhileStatementLabeled(node *parser.DoWhileStatement,
 	c.emitNot(invertedConditionReg, conditionReg, line)
 
 	// Now jump back if the *inverted* condition is FALSE (i.e., original was TRUE)
-	jumpBackInstructionEndPos := len(c.chunk.Code) + 1 + 2 + 1 // OpCode + Reg + 16bit offset
-	backOffset := loopStartPos - jumpBackInstructionEndPos
-	if backOffset > math.MaxInt16 || backOffset < math.MinInt16 {
-		return BadRegister, NewCompileError(node, fmt.Sprintf("internal compiler error: do-while loop jump offset %d exceeds 16-bit limit", backOffset))
-	}
-	c.emitOpCode(vm.OpJumpIfFalse, line)    // Use OpJumpIfFalse on inverted result
-	c.emitByte(byte(invertedConditionReg))  // Jump based on the inverted condition
-	c.emitUint16(uint16(int16(backOffset))) // Emit calculated signed offset
+	c.emitJumpToKnownTarget(vm.OpJumpIfFalse, invertedConditionReg, loopStartPos, line)
 
 	// --- 7. Loop End & Patching ---
 	// Position after the loop (target for breaks) is implicitly len(c.chunk.Code)
@@ -1705,6 +1920,7 @@ func (c *Compiler) compileDoWhileStatementLabeled(node *parser.DoWhileStatement,
 	for _, breakPos := range poppedContext.BreakPlaceholderPosList {
 		c.patchJump(breakPos) // Patch break jumps to loop end
 	}
+	c.emitWithTruncate(poppedContext.WithDepth, poppedContext.WithCount, node.Token.Line)
 
 	// 10. Continue jumps already patched (after body, before condition) in step 3.5
 
@@ -1731,7 +1947,45 @@ func (c *Compiler) compileDoWhileStatementLabeled(node *parser.DoWhileStatement,
 //     f. Implicit fallthrough means after a body (without break), execution continues to the next case test.
 //  3. Handle default: If reached (all cases failed), execute default body.
 //  4. Patch all jumps.
+// predefineCaseLexicals pre-defines the let/const bindings a case clause
+// declares (plain and destructuring declarators) as TDZ bindings in the
+// switch's CaseBlock scope and returns their names.
+func (c *Compiler) predefineCaseLexicals(stmts []parser.Statement) []string {
+	var names []string
+	define := func(ns []string, isConst bool, line int) {
+		for _, name := range ns {
+			c.predefineLexicalName(name, isConst, line)
+			names = append(names, name)
+		}
+	}
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *parser.LetStatement:
+			define(parser.DeclaredNames(s), false, s.Token.Line)
+		case *parser.ConstStatement:
+			define(parser.DeclaredNames(s), true, s.Token.Line)
+		case *parser.ObjectDestructuringDeclaration:
+			if s.Token.Type == lexer.LET || s.Token.Type == lexer.CONST {
+				define(extractDestructuringVarNames(s), s.Token.Type == lexer.CONST, s.Token.Line)
+			}
+		case *parser.ArrayDestructuringDeclaration:
+			if s.Token.Type == lexer.LET || s.Token.Type == lexer.CONST {
+				define(extractArrayDestructuringVarNames(s), s.Token.Type == lexer.CONST, s.Token.Line)
+			}
+		}
+	}
+	return names
+}
+
 func (c *Compiler) compileSwitchStatement(node *parser.SwitchStatement, hint Register) (Register, errors.PaseratiError) {
+	// The CaseBlock is one lexical scope for every clause (see compile_eval_lexical.go).
+	var caseStmts []parser.Statement
+	for _, cc := range node.Cases {
+		if cc.Body != nil {
+			caseStmts = append(caseStmts, cc.Body.Statements...)
+		}
+	}
+	defer c.pushLexicalScope(lexicalDeclNames(caseStmts))()
 	// Track temporary registers for cleanup
 	var tempRegs []Register
 	defer func() {
@@ -1785,40 +2039,16 @@ func (c *Compiler) compileSwitchStatement(node *parser.SwitchStatement, hint Reg
 	prevSymbolTable := c.currentSymbolTable
 	c.currentSymbolTable = NewEnclosedSymbolTable(prevSymbolTable)
 
-	// Pre-define all let/const declarations found in case bodies (hoisting)
+	// Pre-define every let/const declared in a case body as a TDZ binding
+	// (uninitialized marker loaded here, on entry to the CaseBlock), since
+	// control can jump straight to a later case and skip the declaration.
+	var caseLexicals [][]string
 	for _, caseClause := range node.Cases {
+		var names []string
 		if caseClause.Body != nil {
-			for _, stmt := range caseClause.Body.Statements {
-				switch s := stmt.(type) {
-				case *parser.LetStatement:
-					if s.Name != nil {
-						if _, alreadyInCurrentScope := c.currentSymbolTable.store[s.Name.Value]; !alreadyInCurrentScope {
-							reg, ok := c.regAlloc.TryAllocForVariable()
-							if ok {
-								c.currentSymbolTable.Define(s.Name.Value, reg)
-								c.regAlloc.Pin(reg)
-							} else {
-								spillIdx := c.AllocSpillSlot()
-								c.currentSymbolTable.DefineSpilled(s.Name.Value, spillIdx)
-							}
-						}
-					}
-				case *parser.ConstStatement:
-					if s.Name != nil {
-						if _, alreadyInCurrentScope := c.currentSymbolTable.store[s.Name.Value]; !alreadyInCurrentScope {
-							reg, ok := c.regAlloc.TryAllocForVariable()
-							if ok {
-								c.currentSymbolTable.Define(s.Name.Value, reg)
-								c.regAlloc.Pin(reg)
-							} else {
-								spillIdx := c.AllocSpillSlot()
-								c.currentSymbolTable.DefineSpilled(s.Name.Value, spillIdx)
-							}
-						}
-					}
-				}
-			}
+			names = c.predefineCaseLexicals(caseClause.Body.Statements)
 		}
+		caseLexicals = append(caseLexicals, names)
 	}
 
 	// === PHASE 1: Emit all case comparisons ===
@@ -1851,10 +2081,10 @@ func (c *Compiler) compileSwitchStatement(node *parser.SwitchStatement, hint Reg
 		c.regAlloc.Free(caseCondReg)
 
 		// Pattern: JumpIfFalse to skip the jump-to-body, then unconditional jump to body
-		// JumpIfFalse matchReg, +3 (skip the OpJump instruction which is 3 bytes)
+		// JumpIfFalse matchReg, +5 (skip the OpJump instruction: 1 byte opcode + 4 bytes offset)
 		c.emitOpCode(vm.OpJumpIfFalse, caseLine)
 		c.emitByte(byte(matchReg))
-		c.emitUint16(3) // Skip the following OpJump (1 byte opcode + 2 bytes offset)
+		c.emitUint32(5) // Skip the following OpJump (1 byte opcode + 4 bytes offset)
 
 		// Free matchReg - no longer needed after the jump condition
 		c.regAlloc.Free(matchReg)
@@ -1905,17 +2135,19 @@ func (c *Compiler) compileSwitchStatement(node *parser.SwitchStatement, hint Reg
 				}
 			}
 		}
+		// A later case can be entered without running this one, so its
+		// reads of the names declared here need a runtime TDZ check.
+		for _, name := range caseLexicals[i] {
+			c.currentSymbolTable.MarkTDZ(name)
+		}
 		// Fall through to the next case body (no jump emitted)
 	}
 
 	// Patch the jump to default body or end
 	if defaultCaseIndex >= 0 {
-		// Patch to jump to default body position
-		// We need to manually patch since the default body was already emitted
-		jumpInstructionEndPos := jumpToDefaultOrEnd + 1 + 2
-		targetOffset := caseBodyPositions[defaultCaseIndex] - jumpInstructionEndPos
-		c.chunk.Code[jumpToDefaultOrEnd+1] = byte(int16(targetOffset) >> 8)
-		c.chunk.Code[jumpToDefaultOrEnd+2] = byte(int16(targetOffset) & 0xFF)
+		// Patch to jump to default body position (already emitted, so its
+		// position is known - patch directly to that target).
+		c.patchJumpToTarget(jumpToDefaultOrEnd, caseBodyPositions[defaultCaseIndex])
 	} else {
 		// Patch to jump to end (current position)
 		c.patchJump(jumpToDefaultOrEnd)
@@ -1927,6 +2159,7 @@ func (c *Compiler) compileSwitchStatement(node *parser.SwitchStatement, hint Reg
 		for _, breakJumpPos := range loopCtx.BreakPlaceholderPosList {
 			c.patchJump(breakJumpPos)
 		}
+		c.emitWithTruncate(loopCtx.WithDepth, loopCtx.WithCount, node.Token.Line)
 	}
 
 	// Restore the previous scope
@@ -1946,6 +2179,7 @@ func (c *Compiler) compileForInStatement(node *parser.ForInStatement, hint Regis
 }
 
 func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, label string, hint Register) (Register, errors.PaseratiError) {
+	defer c.pushLexicalScope(lexicalDeclNames([]parser.Statement{node.Variable}))()
 	// Defer-safety: ensure condition exit is patched
 	var (
 		conditionExitJumpPos = -1
@@ -1992,27 +2226,10 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 	if vs, ok := node.Variable.(*parser.VarStatement); ok {
 		if len(vs.Declarations) > 0 {
 			for _, d := range vs.Declarations {
-				if c.enclosing == nil {
-					idx := c.GetOrAssignGlobalIndex(d.Name.Value)
-					c.currentSymbolTable.DefineGlobal(d.Name.Value, idx)
-					// fmt.Printf("// [ForInPredefine] var %s as global idx=%d\n", d.Name.Value, idx)
-				} else {
-					c.currentSymbolTable.Define(d.Name.Value, nilRegister)
-					// fmt.Printf("// [ForInPredefine] var %s as local (nil reg)\n", d.Name.Value)
-				}
+				c.predefineForHeadVar(d.Name.Value)
 			}
 		} else if vs.Name != nil {
-			name := vs.Name.Value
-			if c.enclosing == nil {
-				idx := c.GetOrAssignGlobalIndex(name)
-				c.currentSymbolTable.DefineGlobal(name, idx)
-				// fmt.Printf("// [ForInPredefine] var %s as global idx=%d\n", name, idx)
-			} else {
-				c.currentSymbolTable.Define(name, nilRegister)
-				// fmt.Printf("// [ForInPredefine] var %s as local (nil reg)\n", name)
-			}
-		} else {
-			// fmt.Printf("// [ForInPredefine] VarStatement without Name/Declarations\n")
+			c.predefineForHeadVar(vs.Name.Value)
 		}
 	} else if hasLexicalDecl {
 		// Define TDZ bindings for let/const variables BEFORE compiling object expression
@@ -2111,6 +2328,7 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 		CompletionReg:              hint, // For break/continue to update via UpdateEmpty
 	}
 	c.loopContextStack = append(c.loopContextStack, loopContext)
+	loopContext.WithDepth, loopContext.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 
 	// 4. Check if keyIndex < length (loop condition)
 	conditionReg := c.regAlloc.Alloc()
@@ -2276,7 +2494,7 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 			if !found {
 				// As a fallback, predefine now mirroring regular for behavior
 				if c.enclosing == nil {
-					idx := c.GetOrAssignGlobalIndex(name)
+					idx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 					c.currentSymbolTable.DefineGlobal(name, idx)
 					symbolRef, _, found = c.currentSymbolTable.Resolve(name)
 				} else {
@@ -2307,11 +2525,22 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 		case *parser.Identifier:
 			// Simple identifier: for (x in obj)
 			symbolRef, definingTable, found := c.currentSymbolTable.Resolve(target.Value)
-			if !found {
+			_, _, isCaller := c.unresolvedCallerBinding(target.Value, found)
+			if isCaller || (found && symbolRef.IsCallerLocal && c.callerScopeDesc != nil) {
+				// Direct eval code assigning its caller's binding.
+				if err := c.compileIdentifierAssignment(target, currentKeyReg, node.Token.Line); err != nil {
+					return BadRegister, err
+				}
+			} else if !found {
 				// fmt.Printf("// [ForInAssign] unresolved %s, defining var in outermost scope\n", target.Value)
 				// Define a function/global-scoped binding (var semantics)
-				if c.enclosing == nil {
-					idx := c.GetOrAssignGlobalIndex(target.Value)
+				// - unless the name already has a global slot, including this module's
+				// own not-yet-compiled top-level declaration (see unresolvedGlobalKey),
+				// which is assigned in place rather than shadowed (#192).
+				if key := c.unresolvedGlobalKey(target.Value); c.enclosing != nil && c.GlobalExists(key) {
+					c.emitSetGlobal(c.GetOrAssignGlobalIndex(key), currentKeyReg, node.Token.Line)
+				} else if c.enclosing == nil {
+					idx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(target.Value))
 					c.currentSymbolTable.DefineGlobal(target.Value, idx)
 					c.emitSetGlobal(idx, currentKeyReg, node.Token.Line)
 				} else {
@@ -2377,6 +2606,7 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 	for _, continuePos := range loopContext.ContinuePlaceholderPosList {
 		c.patchJump(continuePos)
 	}
+	c.emitWithTruncate(loopContext.WithDepth, loopContext.WithCount, node.Token.Line)
 
 	// 8a. Per-iteration bindings: close upvalues for let/const loop variables
 	// ECMAScript spec: each iteration gets fresh bindings. This ensures closures
@@ -2384,6 +2614,9 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 	for _, reg := range perIterationRegs {
 		c.emitCloseUpvalue(reg, node.Token.Line)
 	}
+	// #132: same treatment for let/const/class declared directly in the loop's
+	// own body (as opposed to the header binding above).
+	c.closeLoopBodyPerIterationBindings(loopContext, node.Token.Line)
 
 	// 9. Increment key index
 	oneReg := c.regAlloc.Alloc()
@@ -2395,10 +2628,7 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 	c.emitByte(byte(oneReg))      // right operand (1)
 
 	// 10. Jump back to loop start
-	jumpBackInstructionEndPos := len(c.chunk.Code) + 1 + 2
-	backOffset := loopStartPos - jumpBackInstructionEndPos
-	c.emitOpCode(vm.OpJump, node.Body.Token.Line)
-	c.emitUint16(uint16(int16(backOffset)))
+	c.emitBackwardJump(loopStartPos, node.Body.Token.Line)
 
 	// 11. Clean up loop context and patch jumps
 	poppedContext := c.loopContextStack[len(c.loopContextStack)-1]
@@ -2412,6 +2642,7 @@ func (c *Compiler) compileForInStatementLabeled(node *parser.ForInStatement, lab
 	for _, breakPos := range poppedContext.BreakPlaceholderPosList {
 		c.patchJump(breakPos)
 	}
+	c.emitWithTruncate(poppedContext.WithDepth, poppedContext.WithCount, node.Token.Line)
 
 	// Return completion value
 	return hint, nil

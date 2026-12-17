@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/lexer"
+
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
 )
@@ -17,17 +20,28 @@ import (
 // Per-property abstract is not tracked by the parser today, so abstract classes
 // are treated permissively rather than risk false positives.
 func (c *Checker) checkStrictPropertyInit(node *parser.ClassDeclaration) {
+	c.checkImplicitAnyClassMembers(node)
 	if c.skipStrictPropertyInit {
 		return
 	}
 	if node == nil || node.Body == nil {
 		return
 	}
-	if node.Declare || node.IsAbstract {
+	// A class in an ambient namespace or module, or in a declaration file,
+	// is ambient too (@types/node's `declare module "assert" { class
+	// AssertionError { actual: unknown; } }`).
+	if node.Declare || node.IsAbstract || c.inAmbientNamespace || c.inDeclarationFile() {
 		return
 	}
 
 	assigned := collectStrictInitAssignments(node.Body)
+	// A `this` property type is the polymorphic this, which needs an
+	// initializer like any other non-undefined type.
+	savedThis := c.currentThisType
+	if savedThis == nil {
+		c.currentThisType = &types.TypeParameterType{Parameter: types.PolymorphicThis}
+	}
+	defer func() { c.currentThisType = savedThis }()
 
 	for _, prop := range node.Body.Properties {
 		if !shouldEmitStrictInit(prop) {
@@ -44,7 +58,11 @@ func (c *Checker) checkStrictPropertyInit(node *parser.ClassDeclaration) {
 		if propType == nil || strictInitTypePermits(propType) {
 			continue
 		}
-		c.addError(prop.Key, fmt.Sprintf(
+		var at parser.Node = prop.Key
+		if _, computed := prop.Key.(*parser.ComputedPropertyName); computed && prop.Token != nil && prop.Token.Literal == "[" {
+			at = &parser.Identifier{Token: prop.Token, Value: "["}
+		}
+		c.addErrorWithCode(at, errors.TS2564, fmt.Sprintf(
 			"Property '%s' has no initializer and is not definitely assigned in the constructor.",
 			name,
 		))
@@ -58,7 +76,7 @@ func shouldEmitStrictInit(prop *parser.PropertyDefinition) bool {
 	if prop.Value != nil {
 		return false
 	}
-	if prop.Optional || prop.IsStatic || prop.DefiniteAssignment {
+	if prop.Optional || prop.IsStatic || prop.DefiniteAssignment || prop.IsDeclare {
 		return false
 	}
 	if prop.TypeAnnotation == nil {
@@ -67,22 +85,36 @@ func shouldEmitStrictInit(prop *parser.PropertyDefinition) bool {
 	return true
 }
 
+// strictInitPropertyName names the properties tsc checks: identifiers and
+// computed names, not string or numeric literal names.
 func strictInitPropertyName(key parser.Expression) (string, bool) {
-	if id, ok := key.(*parser.Identifier); ok {
-		return id.Value, true
+	switch k := key.(type) {
+	case *parser.Identifier:
+		if k.Token != nil && (k.Token.Type == lexer.NUMBER || k.Token.Type == lexer.STRING || k.Token.Type == lexer.BIGINT) {
+			return "", false
+		}
+		return k.Value, true
+	case *parser.ComputedPropertyName:
+		if k.Expr != nil {
+			text := entityNameText(k.Expr)
+			if text == "" {
+				text = k.Expr.String()
+			}
+			return "[" + text + "]", true
+		}
 	}
 	return "", false
 }
 
 // strictInitTypePermits returns true when the property's declared type is one
 // that doesn't require an explicit initializer. Matches TS semantics: `any`
-// (and unions containing it) plus types that explicitly include `undefined`.
-// `unknown` and `null` still require initialization.
+// and `unknown` (and unions containing them) plus types that explicitly
+// include `undefined`. `null` still requires initialization.
 func strictInitTypePermits(t types.Type) bool {
 	if t == nil {
 		return true
 	}
-	if t == types.Any || t == types.Undefined {
+	if t == types.Any || t == types.Unknown || t == types.Undefined || t == types.Void {
 		return true
 	}
 	if u, ok := t.(*types.UnionType); ok {

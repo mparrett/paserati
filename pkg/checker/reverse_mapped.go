@@ -1,0 +1,353 @@
+package checker
+
+import (
+	"github.com/nooga/paserati/pkg/types"
+)
+
+// Inference to a homomorphic mapped type `{ [K in keyof T]: Template }` over
+// a type parameter T infers T itself from the argument, as tsc's reverse
+// mapped types do: each member of the argument is read back through the
+// template (Box<T[K]> against Box<number> gives number for that member).
+
+// reverseMappedConstraint infers T from argType when pType maps over keyof T.
+func (c *Checker) reverseMappedConstraint(pType *types.MappedType, argType types.Type) (TypeParameterConstraint, bool) {
+	keyof, ok := pType.ConstraintType.(*types.KeyofType)
+	if !ok {
+		return TypeParameterConstraint{}, false
+	}
+	tp, ok := keyof.OperandType.(*types.TypeParameterType)
+	if inter, isInter := keyof.OperandType.(*types.IntersectionType); isInter {
+		// `{ [K in keyof (A & T)]: (A & T)[K] }` (Readonly<A & T>): tsc's
+		// keyof of an intersection is keyof A | keyof T, and the keyof T
+		// member infers T from the argument. Read it as the mapping over T.
+		var param *types.TypeParameterType
+		for _, m := range inter.Types {
+			if mt, ok := m.(*types.TypeParameterType); ok && mt.Parameter != nil {
+				if param != nil {
+					return TypeParameterConstraint{}, false
+				}
+				param = mt
+			}
+		}
+		ia, isIA := pType.ValueType.(*types.IndexedAccessType)
+		if param == nil || !isIA || ia.ObjectType != keyof.OperandType {
+			return TypeParameterConstraint{}, false
+		}
+		clone := *pType
+		clone.ConstraintType = &types.KeyofType{OperandType: param}
+		clone.ValueType = &types.IndexedAccessType{ObjectType: param, IndexType: ia.IndexType}
+		pType, tp, ok = &clone, param, true
+	}
+	if !ok || tp.Parameter == nil {
+		return TypeParameterConstraint{}, false
+	}
+	reversed := c.reverseMappedType(pType, tp.Parameter, argType)
+	if reversed == nil {
+		return TypeParameterConstraint{}, false
+	}
+	return TypeParameterConstraint{TypeParameter: tp.Parameter, InferredType: reversed, Confidence: 100}, true
+}
+
+// reverseMappedType is the T whose mapping through pType gives source, or
+// nil when source is not an object, array or tuple.
+func (c *Checker) reverseMappedType(pType *types.MappedType, t *types.TypeParameter, source types.Type) types.Type {
+	switch src := source.(type) {
+	case *types.ArrayType:
+		return &types.ArrayType{ElementType: c.reverseMappedMember(pType, t, src.ElementType)}
+	case *types.TupleType:
+		elems := make([]types.Type, len(src.ElementTypes))
+		for i, e := range src.ElementTypes {
+			elems[i] = c.reverseMappedMember(pType, t, e)
+		}
+		var rest types.Type
+		if src.RestElementType != nil {
+			rest = c.reverseMappedMember(pType, t, src.RestElementType)
+		}
+		return &types.TupleType{ElementTypes: elems, OptionalElements: src.OptionalElements, RestElementType: rest}
+	}
+	obj, ok := c.structuralObject(source)
+	if !ok || obj == nil || len(obj.CallSigs()) > 0 || len(obj.ConstructSigs()) > 0 {
+		return nil
+	}
+	result := types.NewObjectType()
+	for _, name := range obj.PropertyNames() {
+		propType := obj.Props()[name]
+		member := c.reverseMappedMember(pType, t, propType)
+		optional := obj.OptionalProps()[name] && pType.OptionalModifier != "+"
+		switch {
+		case optional:
+			result.WithOptionalProperty(name, member)
+		case obj.IsReadOnly(name):
+			result.WithReadOnlyProperty(name, member)
+		default:
+			result.WithProperty(name, member)
+		}
+	}
+	return result
+}
+
+// reverseMappedMember infers T[K] for one member: the template with T[K]
+// replaced by a fresh type parameter, inferred against the member's type.
+func (c *Checker) reverseMappedMember(pType *types.MappedType, t *types.TypeParameter, member types.Type) types.Type {
+	if c.isMappedIndexedAccess(pType.ValueType, pType, t) {
+		return member
+	}
+	placeholder := &types.TypeParameter{Name: "__reverse_" + t.Name}
+	template := c.replaceMappedIndexedAccess(pType.ValueType, pType, t, &types.TypeParameterType{Parameter: placeholder}, map[types.Type]types.Type{})
+	var found []types.Type
+	for _, con := range c.collectConstraintsFromTypeSeen(template, member, map[constraintTypePair]bool{}) {
+		if con.TypeParameter == placeholder && con.InferredType != nil {
+			found = append(found, con.InferredType)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return types.Unknown
+	case 1:
+		return found[0]
+	}
+	return types.NewUnionType(found...)
+}
+
+// isMappedIndexedAccess reports whether x is T[K] for the mapped type's K.
+func (c *Checker) isMappedIndexedAccess(x types.Type, pType *types.MappedType, t *types.TypeParameter) bool {
+	ia, ok := x.(*types.IndexedAccessType)
+	if !ok {
+		return false
+	}
+	obj, ok := ia.ObjectType.(*types.TypeParameterType)
+	if !ok || obj.Parameter == nil || (obj.Parameter != t && obj.Parameter.Name != t.Name) {
+		return false
+	}
+	idx, ok := ia.IndexType.(*types.TypeParameterType)
+	return ok && idx.Parameter != nil && idx.Parameter.Name == pType.TypeParameter
+}
+
+// replaceMappedIndexedAccess replaces T[K] in a template by with.
+func (c *Checker) replaceMappedIndexedAccess(x types.Type, pType *types.MappedType, t *types.TypeParameter, with types.Type, memo map[types.Type]types.Type) types.Type {
+	if x == nil {
+		return nil
+	}
+	if c.isMappedIndexedAccess(x, pType, t) {
+		return with
+	}
+	if done, ok := memo[x]; ok {
+		return done
+	}
+	rec := func(y types.Type) types.Type { return c.replaceMappedIndexedAccess(y, pType, t, with, memo) }
+	switch tt := x.(type) {
+	case *types.ArrayType:
+		return &types.ArrayType{ElementType: rec(tt.ElementType)}
+	case *types.UnionType:
+		members := make([]types.Type, len(tt.Types))
+		for i, m := range tt.Types {
+			members[i] = rec(m)
+		}
+		return types.NewUnionType(members...)
+	case *types.TupleType:
+		elems := make([]types.Type, len(tt.ElementTypes))
+		for i, e := range tt.ElementTypes {
+			elems[i] = rec(e)
+		}
+		var rest types.Type
+		if tt.RestElementType != nil {
+			rest = rec(tt.RestElementType)
+		}
+		return &types.TupleType{ElementTypes: elems, OptionalElements: tt.OptionalElements, RestElementType: rest}
+	case *types.InstantiatedType:
+		args := make([]types.Type, len(tt.TypeArguments))
+		for i, a := range tt.TypeArguments {
+			args[i] = rec(a)
+		}
+		return &types.InstantiatedType{Generic: tt.Generic, TypeArguments: args}
+	case *types.ObjectType:
+		cp := types.NewObjectType()
+		memo[x] = cp
+		cp.Instantiates = tt.Instantiates
+		cp.GenericArgs = make([]types.Type, len(tt.GenericArgs))
+		for i, a := range tt.GenericArgs {
+			cp.GenericArgs[i] = rec(a)
+		}
+		for _, name := range tt.PropertyNames() {
+			p := rec(tt.Props()[name])
+			switch {
+			case tt.OptionalProps()[name]:
+				cp.WithOptionalProperty(name, p)
+			case tt.IsReadOnly(name):
+				cp.WithReadOnlyProperty(name, p)
+			default:
+				cp.WithProperty(name, p)
+			}
+		}
+		for _, sig := range tt.CallSigs() {
+			cp.WithCallSignature(c.replaceInSignature(sig, rec))
+		}
+		return cp
+	}
+	return x
+}
+
+func (c *Checker) replaceInSignature(sig *types.Signature, rec func(types.Type) types.Type) *types.Signature {
+	cp := *sig
+	cp.ParameterTypes = make([]types.Type, len(sig.ParameterTypes))
+	for i, p := range sig.ParameterTypes {
+		cp.ParameterTypes[i] = rec(p)
+	}
+	cp.ReturnType = rec(sig.ReturnType)
+	if sig.RestParameterType != nil {
+		cp.RestParameterType = rec(sig.RestParameterType)
+	}
+	return &cp
+}
+
+// apparentMappedType is tsc's getResolvedApparentTypeOfMappedType: a
+// homomorphic mapped type over T whose constraint is an array or tuple type
+// is the mapping of that constraint, an array or tuple itself.
+func (c *Checker) apparentMappedType(mt *types.MappedType) types.Type {
+	keyof, ok := mt.ConstraintType.(*types.KeyofType)
+	if !ok {
+		return nil
+	}
+	tp, ok := keyof.OperandType.(*types.TypeParameterType)
+	if !ok || tp.Parameter == nil || tp.Parameter.Constraint == nil {
+		return nil
+	}
+	constraint := tp.Parameter.Constraint
+	switch k := constraint.(type) {
+	case *types.ArrayType, *types.TupleType:
+	case *types.ReadonlyType:
+		if !types.IsReadonlyArrayLike(k) {
+			return nil
+		}
+	default:
+		return nil
+	}
+	expanded := c.expandIfMappedType(c.substituteTypes(mt, map[string]types.Type{tp.Parameter.Name: constraint}))
+	if _, still := expanded.(*types.MappedType); still {
+		return nil
+	}
+	return expanded
+}
+
+// mapHomomorphicOverArray is tsc's instantiateMappedArrayType and
+// instantiateMappedTupleType: `{ [K in keyof T]: X }` with T an array or tuple
+// is an array or tuple of X for each element, with the mapped type's ? and
+// readonly modifiers applied to it. nil when T is not substituted by one.
+func (c *Checker) mapHomomorphicOverArray(mt *types.MappedType, substitution map[string]types.Type, visited map[types.Type]types.Type) types.Type {
+	keyof, ok := mt.ConstraintType.(*types.KeyofType)
+	if !ok {
+		return nil
+	}
+	tp, ok := keyof.OperandType.(*types.TypeParameterType)
+	if !ok || tp.Parameter == nil {
+		return nil
+	}
+	repl, ok := substitution[tp.Parameter.Name]
+	if !ok {
+		return nil
+	}
+	readonly := false
+	if ro, isRO := repl.(*types.ReadonlyType); isRO {
+		readonly, repl = true, ro.InnerType
+	}
+	switch repl.(type) {
+	case *types.ArrayType, *types.TupleType:
+	default:
+		return nil
+	}
+	keySub := make(map[string]types.Type, len(substitution)+1)
+	for k, v := range substitution {
+		keySub[k] = v
+	}
+	keySub[mt.TypeParameter] = types.Number
+	element := func(e types.Type) types.Type {
+		v := c.replaceMappedIndexedAccess(mt.ValueType, mt, tp.Parameter, e, map[types.Type]types.Type{})
+		return c.substituteTypesWithVisited(v, keySub, make(map[types.Type]types.Type))
+	}
+	var result types.Type
+	switch src := repl.(type) {
+	case *types.ArrayType:
+		elem := element(src.ElementType)
+		if mt.OptionalModifier == "+" {
+			elem = types.NewUnionType(elem, types.Undefined)
+		}
+		result = &types.ArrayType{ElementType: elem}
+	case *types.TupleType:
+		elems := make([]types.Type, len(src.ElementTypes))
+		for i, e := range src.ElementTypes {
+			elems[i] = element(e)
+		}
+		optional := src.OptionalElements
+		switch mt.OptionalModifier {
+		case "+":
+			optional = make([]bool, len(elems))
+			for i := range optional {
+				optional[i] = true
+			}
+		case "-":
+			optional = nil
+		}
+		var rest types.Type
+		if src.RestElementType != nil {
+			rest = element(src.RestElementType)
+		}
+		result = &types.TupleType{ElementTypes: elems, OptionalElements: optional, RestElementType: rest}
+	}
+	switch mt.ReadonlyModifier {
+	case "+":
+		readonly = true
+	case "-":
+		readonly = false
+	}
+	if readonly {
+		return &types.ReadonlyType{InnerType: result}
+	}
+	return result
+}
+
+// distributeHomomorphicMapped is tsc's instantiateMappedType over a union:
+// `{ [K in keyof T]: X }` with T a union maps each member on its own
+// (Partial<Socket | TLSSocket> is Partial<Socket> | Partial<TLSSocket>, not
+// a mapping over their common keys); a primitive member maps to itself. nil
+// when T is not substituted by a union.
+func (c *Checker) distributeHomomorphicMapped(mt *types.MappedType, substitution map[string]types.Type, visited map[types.Type]types.Type) types.Type {
+	keyof, ok := mt.ConstraintType.(*types.KeyofType)
+	if !ok {
+		return nil
+	}
+	tp, ok := keyof.OperandType.(*types.TypeParameterType)
+	if !ok || tp.Parameter == nil {
+		return nil
+	}
+	repl, ok := substitution[tp.Parameter.Name]
+	if !ok {
+		return nil
+	}
+	if ia, isIA := repl.(*types.IndexedAccessType); isIA {
+		if computed := c.computeIndexedAccessType(ia.ObjectType, ia.IndexType); computed != nil {
+			repl = computed
+		}
+	}
+	u, ok := repl.(*types.UnionType)
+	if !ok {
+		return nil
+	}
+	members := make([]types.Type, len(u.Types))
+	for i, m := range u.Types {
+		switch types.GetEffectiveType(m).(type) {
+		case *types.ObjectType, *types.IntersectionType, *types.InstantiatedType, *types.ArrayType, *types.TupleType, *types.ReadonlyType:
+		default:
+			if m != types.Any && m != types.Unknown {
+				members[i] = m
+				continue
+			}
+		}
+		sub := make(map[string]types.Type, len(substitution))
+		for k, v := range substitution {
+			sub[k] = v
+		}
+		sub[tp.Parameter.Name] = m
+		members[i] = c.substituteTypesWithVisited(mt, sub, make(map[types.Type]types.Type))
+	}
+	return types.NewUnionType(members...)
+}

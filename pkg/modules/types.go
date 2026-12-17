@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/source"
 	"github.com/nooga/paserati/pkg/types"
@@ -69,13 +70,29 @@ type ModuleRecord struct {
 
 	// Source and parsing
 	Source *source.SourceFile // Source file content
-	AST    *parser.Program    // Parsed AST
+	AST    *parser.Program    // Parsed AST; nil once released (see ReleaseSyntax)
+
+	// LinkSummary is what the compiler keeps of the AST for linking importers
+	// after the AST is released.
+	LinkSummary any
 
 	// Type information
-	Exports       map[string]types.Type // Exported types
-	ExportValues  map[string]vm.Value   // Exported runtime values
-	ExportIndices map[string]uint16     // Export name to global heap index mapping (for dynamic import)
-	Namespace     vm.Value              // Module namespace object
+	Exports map[string]types.Type // Exported types
+	// Diagnostics is every type-checking diagnostic of the module (Error
+	// keeps only the first, for loading); see Paserati.CheckFiles.
+	Diagnostics []errors.PaseratiError
+	// parseDiagnostics are the parse errors of a module checked despite
+	// them (LoaderConfig.CheckAfterParseErrors).
+	parseDiagnostics []errors.PaseratiError
+	// TypeOnlyExports are the exports that only name a type because of a
+	// type-only declaration: "export" for `export type { A }` (or one
+	// re-exported from such an export), "import" for the export of an
+	// `import type` binding (see TypeOnlyExportsProvider).
+	TypeOnlyExports map[string]string
+	ExportValues    map[string]vm.Value // Exported runtime values
+	ExportIndices   map[string]uint16   // Export name to global heap index mapping (for dynamic import)
+	ReExports       map[string]vm.ModuleReExport
+	Namespace       vm.Value // Module namespace object
 
 	// Compilation results
 	CompiledChunk *vm.Chunk // Compiled bytecode chunk for execution
@@ -94,6 +111,17 @@ type ModuleRecord struct {
 
 	// Error handling
 	Error error // Loading/parsing/checking error
+
+	// EarlyExport looks an export up while the module is being checked, from
+	// the declarations its checker has made so far: a module it imports that
+	// imports it back is checked first and sees it through this. It is nil
+	// before checking starts and once Exports is set.
+	EarlyExport func(name string) (types.Type, bool)
+	// EarlyExportNames lists the names EarlyExport can be asked for.
+	EarlyExportNames func() []string
+	// declared is the check of a module started ahead of its turn, paused
+	// once its declarations are in place (see DeclareModule).
+	declared *declaredCheck
 
 	// Timing information
 	LoadTime     time.Time // When module loading started
@@ -210,6 +238,15 @@ type LoaderConfig struct {
 	// Type checking settings
 	IgnoreTypeErrors bool // When true, type errors don't stop module loading
 	SkipTypeCheck    bool // When true, type checker is not run at all (for pure JS mode)
+
+	// ConfigureParser, when set, configures every parser the loader
+	// creates (tsc diagnostics mode, target, decorators: see
+	// Paserati.CheckFilesWithOptions).
+	ConfigureParser func(*parser.Parser)
+	// CheckAfterParseErrors type-checks a module whose parse reported
+	// errors on its error-recovered AST, as tsc does, reporting both. A
+	// checker panic on the partial AST keeps just the parse errors.
+	CheckAfterParseErrors bool
 }
 
 // DefaultLoaderConfig returns sensible default configuration
@@ -266,6 +303,30 @@ type LoaderStats struct {
 // These methods implement the vm.ModuleRecord interface to avoid circular imports
 
 // GetExportValues returns the exported runtime values from this module
+// SyntaxSummarizer is implemented by compilers that can reduce a module's AST
+// to what linking needs.
+type SyntaxSummarizer interface {
+	SummarizeModule(path string, program *parser.Program) any
+}
+
+// ReleaseSyntax drops the module's AST (and with it the tokens it points into)
+// once the module is compiled. A session compiles a module once and runs it
+// many times; execution, function source text and stack traces use the chunk
+// and the source file, never the AST. Embedders keep a graph of modules
+// compiled for the life of a session, where the parse output is most of what
+// a module costs.
+func (mr *ModuleRecord) ReleaseSyntax(c Compiler) {
+	if mr.AST == nil || mr.CompiledChunk == nil {
+		return
+	}
+	if s, ok := c.(SyntaxSummarizer); ok {
+		mr.LinkSummary = s.SummarizeModule(mr.ResolvedPath, mr.AST)
+	} else {
+		return
+	}
+	mr.AST = nil
+}
+
 func (mr *ModuleRecord) GetExportValues() map[string]vm.Value {
 	if mr.ExportValues == nil {
 		return make(map[string]vm.Value)
@@ -284,6 +345,22 @@ func (mr *ModuleRecord) GetExportIndices() map[string]uint16 {
 // IsNativeModule returns true if this is a native module
 func (mr *ModuleRecord) IsNativeModule() bool {
 	return mr.nativeModule != nil
+}
+
+// realmNative is the optional hook a native module offers to give each realm
+// its own export values (see vm.RealmExporter).
+type realmNative interface {
+	NewExports(vmInstance *vm.VM) map[string]vm.Value
+	IsShared() bool
+}
+
+// RealmExportValues implements vm.RealmExporter: a native module's exports are
+// built per realm unless the module is shared; every other record has one set.
+func (mr *ModuleRecord) RealmExportValues(vmInstance *vm.VM) map[string]vm.Value {
+	if rn, ok := mr.nativeModule.(realmNative); ok && !rn.IsShared() {
+		return vmInstance.RealmExports(mr, func() map[string]vm.Value { return rn.NewExports(vmInstance) })
+	}
+	return mr.GetExportValues()
 }
 
 // GetNativeModule returns the native module interface if this is a native module
@@ -305,6 +382,13 @@ func (mr *ModuleRecord) GetExportNames() []string {
 	return names
 }
 
+func (mr *ModuleRecord) GetReExports() map[string]vm.ModuleReExport {
+	if mr.ReExports == nil {
+		return make(map[string]vm.ModuleReExport)
+	}
+	return mr.ReExports
+}
+
 // GetError returns the error associated with this module record
 func (mr *ModuleRecord) GetError() error {
 	return mr.Error
@@ -321,4 +405,9 @@ func (mr *ModuleRecord) GetSource() string {
 		return ""
 	}
 	return mr.Source.Content
+}
+
+// GetResolvedPath returns the canonical resolved path for this module.
+func (mr *ModuleRecord) GetResolvedPath() string {
+	return mr.ResolvedPath
 }

@@ -21,9 +21,21 @@ func setComputedFunctionName(methodVal Value, propKey PropertyKey, prefix string
 		name = prefix + name
 	}
 	if methodVal.Type() == TypeClosure {
-		fn := methodVal.AsClosure().Fn
-		if !onlyIfAnonymous || fn.Name == "" {
-			fn.Name = name
+		// The key can differ on every evaluation of the same literal, so the
+		// name goes on this closure instance, not the shared FunctionObject
+		// template (#563).
+		cl := methodVal.AsClosure()
+		anonymous := cl.Fn.Name == ""
+		if anonymous && cl.Properties != nil {
+			_, hasOwn := cl.Properties.GetOwn("name")
+			anonymous = !hasOwn
+		}
+		if !onlyIfAnonymous || anonymous {
+			if cl.Properties == nil {
+				cl.Properties = newPropertiesTable()
+			}
+			w, e, c := false, false, true
+			cl.Properties.DefineOwnProperty("name", NewString(name), &w, &e, &c)
 		}
 	} else if methodVal.Type() == TypeFunction {
 		fn := AsFunction(methodVal)
@@ -55,10 +67,13 @@ func (vm *VM) handleOpDefineMethodComputed(code []byte, ip *int, registers []Val
 	if methodVal.Type() == TypeClosure {
 		closure := methodVal.AsClosure()
 		closure.Fn.HomeObject = objVal
+		closure.Fn.IsMethod = true
+		closure.HomeObject = objVal
 	} else if methodVal.Type() == TypeFunction {
 		// Bare FunctionObject (not yet wrapped in closure)
 		funcObj := AsFunction(methodVal)
 		funcObj.HomeObject = objVal
+		funcObj.IsMethod = true
 	}
 
 	// Create PropertyKey - handles both strings and symbols
@@ -98,12 +113,11 @@ func (vm *VM) handleOpDefineMethodComputed(code []byte, ip *int, registers []Val
 		// Static class methods - add to the constructor function's properties
 		// Per ECMAScript 14.5.14: Static method named "prototype" is forbidden
 		if propKey.kind == KeyKindString && propKey.name == "prototype" {
-			vm.ThrowTypeError("Classes may not have a static property named 'prototype'")
-			return InterpretRuntimeError, Undefined
+			return vm.throwFromOpHandler("Classes may not have a static property named 'prototype'")
 		}
 		funcObj := objVal.AsFunction()
 		if funcObj.Properties == nil {
-			funcObj.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+			funcObj.Properties = newPropertiesTable()
 		}
 		funcObj.Properties.DefineOwnPropertyByKey(propKey, methodVal, &writable, &enumerable, &configurable)
 		return InterpretOK, Undefined
@@ -111,13 +125,12 @@ func (vm *VM) handleOpDefineMethodComputed(code []byte, ip *int, registers []Val
 		// Static class methods on closures - add to closure's own Properties for per-closure isolation
 		// Per ECMAScript 14.5.14: Static method named "prototype" is forbidden
 		if propKey.kind == KeyKindString && propKey.name == "prototype" {
-			vm.ThrowTypeError("Classes may not have a static property named 'prototype'")
-			return InterpretRuntimeError, Undefined
+			return vm.throwFromOpHandler("Classes may not have a static property named 'prototype'")
 		}
 		closure := objVal.AsClosure()
 		// Use closure's own Properties for per-closure isolation (consistent with OpSetProp)
 		if closure.Properties == nil {
-			closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+			closure.Properties = newPropertiesTable()
 		}
 		closure.Properties.DefineOwnPropertyByKey(propKey, methodVal, &writable, &enumerable, &configurable)
 		return InterpretOK, Undefined
@@ -125,4 +138,20 @@ func (vm *VM) handleOpDefineMethodComputed(code []byte, ip *int, registers []Val
 		status := vm.runtimeError("Cannot define method on non-object type '%s'", objVal.TypeName())
 		return status, Undefined
 	}
+}
+
+// throwFromOpHandler throws a TypeError from inside an op handler that the
+// dispatch loop calls as a plain function. If a surrounding handler catches
+// it, vm.handlerFound is left set and the result is InterpretOK, so the
+// caller must check vm.handlerFound and reload its cached frame state (see
+// the OpDefineMethodComputed case in run). Otherwise the exception is
+// uncaught and the result is InterpretRuntimeError (#113).
+func (vm *VM) throwFromOpHandler(msg string) (InterpretResult, Value) {
+	vm.helperCallDepth++
+	vm.ThrowTypeError(msg)
+	vm.helperCallDepth--
+	if vm.unwinding {
+		return InterpretRuntimeError, vm.currentException
+	}
+	return InterpretOK, Undefined
 }

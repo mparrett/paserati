@@ -6,9 +6,12 @@ import (
 )
 
 type FunctionObject struct {
+	// SourceText is the function's source slice for Function.prototype.toString
+	// (paserati#524); empty for functions without ECMAScript source.
+	SourceText string
 	Object
-	Arity                int          // Number of declared parameters (used for VM register allocation)
-	Length               int          // ECMAScript length property (params before first default, per spec)
+	Arity                int // Number of declared parameters (used for VM register allocation)
+	Length               int // ECMAScript length property (params before first default, per spec)
 	Variadic             bool
 	Chunk                *Chunk
 	Name                 string
@@ -19,6 +22,7 @@ type FunctionObject struct {
 	IsArrowFunction      bool         // True for arrow functions (cannot be used as constructors)
 	IsDerivedConstructor bool         // True for derived class constructors (must call super())
 	IsClassConstructor   bool         // True for class constructors (calling without 'new' throws TypeError)
+	IsMethod             bool         // True for functions defined with method syntax (object/class methods, accessors); they have no own "prototype" unless they are generators
 	Properties           *PlainObject // For properties like .prototype (created lazily)
 	Prototype            Value        // [[Prototype]] - the function's prototype (usually Function.prototype)
 	subclassPrototype    Value        // Per-instance [[Prototype]] override when this function is a `new Sub()` instance of a Function subclass; Undefined = use the flag-based intrinsic
@@ -26,13 +30,29 @@ type FunctionObject struct {
 	HomeRealm            *Realm       // [[Realm]] - the realm where this function was created
 	NameBindingRegister  int          // For named function expressions: register to initialize with closure (-1 if not used)
 
+	// NumRegisterParams is how many of this function's parameters - named
+	// parameters, then the rest parameter if present, in that order - are
+	// bound to registers rather than spill slots (paserati#467). It counts
+	// the register-bound *prefix* of that sequence: parameter i (0-indexed
+	// over Arity named parameters, with the rest parameter counted as index
+	// Arity when Variadic) lives in register i if i < NumRegisterParams,
+	// otherwise in spillSlots[i-NumRegisterParams]. For every function whose
+	// parameters fit in registers - the overwhelming majority - this equals
+	// Arity (+1 if Variadic), so the "beyond NumRegisterParams" branch in
+	// bindPositionalParams (call.go) is unreachable and this field is purely
+	// bookkeeping. Set by NewFunction to that fully-register-bound default;
+	// only the compiler's parameter-binding code (which alone can decide a
+	// given parameter spilled) ever overrides it afterward.
+	NumRegisterParams int
+
 	// Deleted intrinsic property tracking - these are configurable:true so can be deleted
 	DeletedName   bool // True if the 'name' property has been deleted
 	DeletedLength bool // True if the 'length' property has been deleted
 
 	// HasLocalCaptures indicates if any nested closure captures locals from this function.
-	// When false, closeUpvalues can be skipped entirely on return (major performance win).
+	// When false, upvalue closing can be skipped entirely on return (major performance win).
 	// Set at compile time when emitting OpClosure with CaptureFromRegister or CaptureFromSpill.
+	// The runtime-tighter gate is CallFrame.openUpvalues != nil.
 	HasLocalCaptures bool
 
 	// cachedClosure is used to avoid per-call allocations when invoking TypeFunction values.
@@ -44,7 +64,9 @@ type FunctionObject struct {
 type Upvalue struct {
 	Location *Value
 	Closed   Value
-	next     *Upvalue
+	// next links this upvalue into the owning CallFrame's open-upvalue list while
+	// it is still open. Cleared when the upvalue is closed or unlinked.
+	next *Upvalue
 }
 
 func (uv *Upvalue) Close() {
@@ -65,12 +87,16 @@ type ClosureObject struct {
 	Object
 	Fn                       *FunctionObject
 	Upvalues                 []*Upvalue
-	WithObjects              []Value // Captured with-object stack from enclosing with statements
-	CapturedThis             Value   // Captured 'this' for arrow functions (lexical this binding)
-	CapturedSuperConstructor Value   // Captured super constructor for arrow functions with super() calls
-	CapturedArguments        Value   // Captured 'arguments' for arrow functions (lexical arguments binding)
-	CapturedNewTarget        Value   // Captured 'new.target' for arrow functions (lexical new.target binding)
-	CapturedHomeObject       Value   // Captured [[HomeObject]] for arrow functions (for super property access)
+	WithObjects              []Value      // Captured with-object stack from enclosing with statements
+	PrivateEnv               *PrivateEnv  // Private environment of the class evaluations enclosing its creation
+	CapturedThis             Value        // Captured 'this' for arrow functions (lexical this binding)
+	CapturedThisCell         *thisCell    // Shared 'this' binding for an arrow created before super() - see this_cell.go
+	CapturedSuperConstructor Value        // Captured super constructor for arrow functions with super() calls
+	CapturedArguments        Value        // Captured 'arguments' for arrow functions (lexical arguments binding)
+	CapturedNewTarget        Value        // Captured 'new.target' for arrow functions (lexical new.target binding)
+	CapturedHomeObject       Value        // Captured [[HomeObject]] for arrow functions (for super property access)
+	HomeObject               Value        // This method's [[HomeObject]]; Undefined falls back to Fn.HomeObject (#570)
+	proto                    Value        // This closure's [[Prototype]]; see GetProto (#570)
 	Properties               *PlainObject // Per-closure properties like .prototype (created lazily, shadows Fn.Properties)
 	constructorFixed         bool         // True after we've fixed the constructor property to point to this closure
 }
@@ -133,11 +159,11 @@ type NativeFunctionObjectWithProps struct {
 // This uses Go channels for async communication with the VM
 type AsyncNativeFunctionObject struct {
 	Object
-	Arity      int
-	Variadic   bool
-	Name       string
+	Arity    int
+	Variadic bool
+	Name     string
 	// AsyncFn receives a VMCaller interface that can call bytecode functions
-	AsyncFn    func(caller VMCaller, args []Value) Value
+	AsyncFn func(caller VMCaller, args []Value) Value
 }
 
 // VMCaller provides an interface for native functions to call bytecode functions
@@ -146,6 +172,14 @@ type VMCaller interface {
 }
 
 func NewFunction(arity, length, upvalueCount, registerSize int, variadic bool, name string, chunk *Chunk, isGenerator bool, isAsync bool, isArrowFunction bool, hasLocalCaptures bool) Value {
+	// Default to "every parameter (and the rest parameter, if any) is
+	// register-bound" - true unless the compiler's own parameter-binding
+	// code (the only place that can know a parameter spilled) overrides
+	// NumRegisterParams afterward. See paserati#467.
+	numRegisterParams := arity
+	if variadic {
+		numRegisterParams++
+	}
 	fnObj := &FunctionObject{
 		Arity:               arity,
 		Length:              length,
@@ -160,8 +194,21 @@ func NewFunction(arity, length, upvalueCount, registerSize int, variadic bool, n
 		HasLocalCaptures:    hasLocalCaptures,
 		NameBindingRegister: -1,  // Default: no name binding
 		Properties:          nil, // Start with nil - create lazily
+		NumRegisterParams:   numRegisterParams,
 	}
 	return Value{typ: TypeFunction, obj: unsafe.Pointer(fnObj)}
+}
+
+// NeedsParamSpillSlots reports whether calling fn requires the
+// paserati#467 spill-slot path - i.e. whether any of its named parameters,
+// or its rest parameter, live outside the register file. False (the fast,
+// common case) for every function whose parameters fit in registers.
+func (fn *FunctionObject) NeedsParamSpillSlots() bool {
+	total := fn.Arity
+	if fn.Variadic {
+		total++
+	}
+	return fn.NumRegisterParams < total
 }
 
 // GetOrCreatePrototype lazily creates and returns the function's prototype property
@@ -172,18 +219,15 @@ func (fn *FunctionObject) GetOrCreatePrototype() Value {
 // GetOrCreatePrototypeWithVM lazily creates and returns the function's prototype property,
 // using the VM's prototypes for proper inheritance chain setup.
 func (fn *FunctionObject) GetOrCreatePrototypeWithVM(vm *VM) Value {
-	// NUCLEAR DEBUG
-
 	// Ensure Properties object exists
 	if fn.Properties == nil {
-		fn.Properties = NewObject(Undefined).AsPlainObject()
+		fn.Properties = newPropertiesTable()
 	}
 
 	// Check if prototype already exists
 	if proto, exists := fn.Properties.GetOwn("prototype"); exists {
 		return proto
 	}
-
 
 	// Determine the correct prototype parent based on function type
 	var prototypeParent Value = DefaultObjectPrototype
@@ -334,4 +378,68 @@ func NewBoundFunction(originalFunction Value, boundThis Value, partialArgs []Val
 		Name:             name,
 		Properties:       NewObject(Undefined).AsPlainObject(),
 	})}
+}
+
+// homeObject is the closure's [[HomeObject]]. MakeMethod sets it per closure:
+// every evaluation of a method literal makes a new closure with its own home
+// object, so the value on the shared FunctionObject template is only a
+// fallback for closures that never went through a method definition (#570).
+func (c *ClosureObject) homeObject() Value {
+	if c.HomeObject.typ != TypeUndefined {
+		return c.HomeObject
+	}
+	return c.Fn.HomeObject
+}
+
+// GetProto is the closure's [[Prototype]]. It is per closure: two classes
+// made from the same class literal (e.g. by a factory) extend different
+// bases, and Object.setPrototypeOf on one function must not move its
+// siblings (#570). Internal wrapper closures that never had one set fall
+// back to the shared FunctionObject's value.
+func (c *ClosureObject) GetProto() Value {
+	if c.proto.typ != TypeUndefined {
+		return c.proto
+	}
+	return c.Fn.Prototype
+}
+
+// SetProto sets the closure's [[Prototype]]. The FunctionObject template is
+// updated too, as the fallback for closures without their own.
+func (c *ClosureObject) SetProto(v Value) {
+	c.proto = v
+	c.Fn.Prototype = v
+}
+
+// hasConstruct reports whether the function has a [[Construct]] internal
+// method: class constructors and plain functions do; arrow functions,
+// methods and accessors, generators and async functions do not.
+func (f *FunctionObject) hasConstruct() bool {
+	if f.IsClassConstructor {
+		return true
+	}
+	return !f.IsArrowFunction && !f.IsMethod && !f.IsGenerator && !f.IsAsync
+}
+
+// notConstructorMessage is the TypeError text for `new f()` when f has no
+// [[Construct]].
+func (f *FunctionObject) notConstructorMessage(typeName string) string {
+	if f.IsGenerator && !f.IsAsync {
+		return "Generator functions cannot be used as constructors"
+	}
+	return typeName + " is not a constructor"
+}
+
+// hasIntrinsicPrototype reports whether the function owns a "prototype"
+// property: constructors and generators do; arrow functions, plain async
+// functions and methods do not.
+func (f *FunctionObject) hasIntrinsicPrototype() bool {
+	switch {
+	case f.IsArrowFunction:
+		return false
+	case f.IsClassConstructor:
+		return true
+	case f.IsMethod && !f.IsGenerator:
+		return false
+	}
+	return !f.IsAsync || f.IsGenerator
 }

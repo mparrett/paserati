@@ -28,12 +28,22 @@ type ForwardReferenceType struct {
 // TypeAliasForwardReference represents a forward reference to a type alias being defined
 type TypeAliasForwardReference struct {
 	AliasName string
+	// Resolve, when set, gives the alias's type where the reference was
+	// written (a recursive alias's reference to itself), for relating two
+	// references to different aliases structurally.
+	Resolve func() Type
 }
 
 // GenericTypeAliasForwardReference represents a forward reference to a generic type alias being defined
 type GenericTypeAliasForwardReference struct {
 	AliasName     string
 	TypeArguments []Type
+	// Scope looks a type name up where the reference was written. A
+	// reference can be resolved far from there: zod's ZodType declares
+	// `optional(): ZodOptional<this>` before ZodOptional, and the reference
+	// is resolved in the module calling optional(), where ZodOptional is
+	// not in scope.
+	Scope func(name string) (Type, bool)
 }
 
 // ParameterizedForwardReferenceType represents a forward reference to a generic class with type arguments
@@ -41,6 +51,10 @@ type GenericTypeAliasForwardReference struct {
 type ParameterizedForwardReferenceType struct {
 	ClassName     string
 	TypeArguments []Type
+	// Scope looks a value name up where the reference was written, for
+	// resolving it in a module that does not have the class in scope
+	// (`e("a").not` where E's getter returns E<T>, from another module).
+	Scope func(name string) (Type, bool)
 }
 
 func (frt *ForwardReferenceType) String() string {
@@ -156,9 +170,21 @@ type MappedType struct {
 	// Modifiers for the mapped type
 	ReadonlyModifier string // "+", "-", or "" (for readonly modifier)
 	OptionalModifier string // "+", "-", or "" (for optional modifier)
+
+	// ModifiersType is the object whose `?` and readonly the mapping copies
+	// when its keys are a type parameter constrained to `keyof X` rather
+	// than `keyof X` itself (Pick<T, K extends keyof T>): tsc's
+	// getModifiersTypeFromMappedType. Nil when the mapping has none.
+	ModifiersType Type
+
+	// Alias is the type alias this mapped type was made by.
+	Alias *AliasRef
 }
 
 func (mt *MappedType) String() string {
+	if mt.Alias != nil {
+		return mt.Alias.String()
+	}
 	var modifiers []string
 	if mt.ReadonlyModifier == "+" {
 		modifiers = append(modifiers, "readonly")
@@ -228,6 +254,11 @@ func (kt *KeyofType) String() string {
 	operandStr := "unknown"
 	if kt.OperandType != nil {
 		operandStr = kt.OperandType.String()
+		switch kt.OperandType.(type) {
+		case *UnionType, *IntersectionType, *ConditionalType:
+			// keyof binds tighter than | and &.
+			operandStr = "(" + operandStr + ")"
+		}
 	}
 	return fmt.Sprintf("keyof %s", operandStr)
 }
@@ -245,10 +276,18 @@ func (kt *KeyofType) typeNode() {}
 // TypeofType represents a typeof type operator like typeof someVariable
 // This extracts the type of a value from the type environment
 type TypeofType struct {
-	Identifier string // The identifier whose type we're extracting
+	Identifier string   // The identifier whose type we're extracting
+	Path       []string // Full dotted path (`typeof a.b.c`), when longer than the identifier
+	// Scope is the checker scope the query was written in, when it was left
+	// for later: it names the identifier there, also once the type reaches
+	// another module through an export.
+	Scope any
 }
 
 func (tt *TypeofType) String() string {
+	if len(tt.Path) > 1 {
+		return "typeof " + strings.Join(tt.Path, ".")
+	}
 	return fmt.Sprintf("typeof %s", tt.Identifier)
 }
 
@@ -257,7 +296,7 @@ func (tt *TypeofType) Equals(other Type) bool {
 	if !ok {
 		return false
 	}
-	return tt.Identifier == otherTt.Identifier
+	return tt.Identifier == otherTt.Identifier && strings.Join(tt.Path, ".") == strings.Join(otherTt.Path, ".")
 }
 
 func (tt *TypeofType) typeNode() {}
@@ -266,6 +305,13 @@ func (tt *TypeofType) typeNode() {}
 // This is used to capture and infer types during conditional type resolution
 type InferType struct {
 	TypeParameter string // The type parameter being inferred (e.g., 'R' in 'infer R')
+	// Constraint is the constraint implied by where it is written: `infer X`
+	// as the argument for a constrained type parameter (EF<infer X> of
+	// `EF<T extends S>` makes X extend S), or nil.
+	Constraint Type
+	// Extends is the written constraint, `infer X extends C`: a candidate C
+	// does not admit fails the match.
+	Extends Type
 }
 
 func (it *InferType) String() string {
@@ -287,12 +333,21 @@ func (it *InferType) typeNode() {}
 type TypePredicateType struct {
 	ParameterName string // The parameter being tested (e.g., "x" in "x is string")
 	Type          Type   // The type being tested for
+	// Asserts marks an assertion signature (`asserts x is T`, or bare
+	// `asserts x`, whose Type is unknown): it narrows after the call returns.
+	Asserts bool
 }
 
 func (tpt *TypePredicateType) String() string {
 	typeStr := "unknown"
 	if tpt.Type != nil {
 		typeStr = tpt.Type.String()
+	}
+	if tpt.Asserts {
+		if tpt.Type == Unknown {
+			return "asserts " + tpt.ParameterName
+		}
+		return fmt.Sprintf("asserts %s is %s", tpt.ParameterName, typeStr)
 	}
 	return fmt.Sprintf("%s is %s", tpt.ParameterName, typeStr)
 }
@@ -321,6 +376,11 @@ func (iat *IndexedAccessType) String() string {
 	objectStr := "unknown"
 	if iat.ObjectType != nil {
 		objectStr = iat.ObjectType.String()
+		switch iat.ObjectType.(type) {
+		case *UnionType, *IntersectionType, *ConditionalType, *KeyofType:
+			// The indexed type is a postfix operand: (A | B)[K].
+			objectStr = "(" + objectStr + ")"
+		}
 	}
 	indexStr := "unknown"
 	if iat.IndexType != nil {
@@ -345,9 +405,15 @@ type ConditionalType struct {
 	ExtendsType Type // The type being extended/checked against (U in T extends U ? X : Y)
 	TrueType    Type // The type when condition is true (X in T extends U ? X : Y)
 	FalseType   Type // The type when condition is false (Y in T extends U ? X : Y)
+
+	// Alias is the type alias this conditional type was made by.
+	Alias *AliasRef
 }
 
 func (ct *ConditionalType) String() string {
+	if ct.Alias != nil {
+		return ct.Alias.String()
+	}
 	checkStr := "unknown"
 	if ct.CheckType != nil {
 		checkStr = ct.CheckType.String()

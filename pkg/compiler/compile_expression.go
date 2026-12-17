@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/parser"
@@ -19,6 +20,20 @@ func isNullLiteral(node parser.Expression) bool {
 func isUndefinedLiteral(node parser.Expression) bool {
 	_, ok := node.(*parser.UndefinedLiteral)
 	return ok
+}
+
+// isUnshadowedUndefinedLiteral reports whether node is the literal `undefined`
+// AND no local binding named 'undefined' shadows it in the current scope.
+// 'undefined' is an ordinary identifier, not a reserved word, so it can be
+// shadowed (#440); the null/undefined comparison peepholes below must not
+// fire when it has been.
+func (c *Compiler) isUnshadowedUndefinedLiteral(node parser.Expression) bool {
+	if !isUndefinedLiteral(node) {
+		return false
+	}
+	_, _, foundLocal := c.currentSymbolTable.Resolve("undefined")
+	foundImport := c.moduleBindings != nil && c.moduleBindings.IsImported("undefined")
+	return !foundLocal && !foundImport
 }
 
 // isDataProperty checks if a type represents a data property (as opposed to a getter/setter)
@@ -41,7 +56,7 @@ func (c *Compiler) isDataProperty(propType types.Type) bool {
 		// For object types, check if it's a function type (getters return function types)
 		objType := propType.(*types.ObjectType)
 		// If it has call signatures, it's probably a getter method, not a data property
-		return len(objType.CallSignatures) == 0
+		return len(objType.CallSigs()) == 0
 	default:
 		return true // Default to treating as data property
 	}
@@ -124,16 +139,21 @@ func (c *Compiler) compileNewExpression(node *parser.NewExpression, hint Registe
 		return c.compileSpreadNewExpression(node, hint, &tempRegs)
 	}
 
-	// 1. Determine total argument count needed (including optional parameter padding)
+	// 1. Determine total argument count needed
 	totalArgCount := c.determineTotalArgCountForNew(node)
 
 	// 2. For OpNew, we need constructor + arguments in contiguous registers
 	// Allocate a contiguous block: [constructor, arg1, arg2, ...]
 	totalRegs := 1 + totalArgCount // constructor + arguments
 
-	// Check for register exhaustion before attempting allocation
-	if int(c.regAlloc.nextReg)+totalRegs > 256 {
-		return BadRegister, NewCompileError(node, "register exhaustion: expression too deeply nested")
+	// Check for register exhaustion before attempting allocation. Compare
+	// against registerLimit (255), not a raw 256 - see the comment on
+	// registerLimit in regalloc.go for why 255 is the real boundary (256 is
+	// exclusive of register 255, the NoHint sentinel).
+	if int(c.regAlloc.nextReg)+totalRegs > registerLimit {
+		return BadRegister, NewCompileError(node, fmt.Sprintf(
+			"register exhaustion: too many arguments for a single `new` call (needs %d contiguous registers, only %d available)",
+			totalRegs, registerLimit-int(c.regAlloc.nextReg)))
 	}
 
 	constructorReg := c.regAlloc.AllocContiguous(totalRegs)
@@ -173,6 +193,9 @@ func (c *Compiler) compileMemberExpression(node *parser.MemberExpression, hint R
 
 	// 1. Check for super member access (super.method)
 	if _, isSuperMember := node.Object.(*parser.SuperExpression); isSuperMember {
+		if err := c.checkSuperPropertyAllowed(node.Object); err != nil {
+			return BadRegister, err
+		}
 		return c.compileSuperMemberExpression(node, hint, &tempRegs)
 	}
 
@@ -242,7 +265,7 @@ func (c *Compiler) compileMemberExpression(node *parser.MemberExpression, hint R
 			// debug disabled
 		} else {
 			// Widen the type to handle cases like `string | null` having `.length`
-			widenedObjectType := types.GetWidenedType(objectStaticType)
+			widenedObjectType := c.widenedType(objectStaticType)
 
 			// Check if the widened type supports .length
 			_, isArray := widenedObjectType.(*types.ArrayType)
@@ -332,7 +355,7 @@ func (c *Compiler) compileOptionalChainingExpression(node *parser.OptionalChaini
 	if propertyName == "length" {
 		objectStaticType := node.Object.GetComputedType()
 		if objectStaticType != nil {
-			widenedObjectType := types.GetWidenedType(objectStaticType)
+			widenedObjectType := c.widenedType(objectStaticType)
 			_, isArray := widenedObjectType.(*types.ArrayType)
 			if isArray || widenedObjectType == types.String {
 				c.emitGetLength(propResultReg, objectReg, node.Token.Line)
@@ -464,20 +487,107 @@ func (c *Compiler) compileOptionalContinuationWithReceiver(cont parser.Expressio
 
 	case *parser.CallExpression:
 		// Call: base(args)
-		// If this is the first call in the continuation (Function is nil), we need method call
-		// with receiverReg as `this` to preserve this binding
+		// Every call whose callee is a property access needs *that access's
+		// object* as `this`, not just the first call in the continuation - a
+		// later call chained onto an earlier call's result (e.g. the second
+		// call in `e.code?.replace(a, b).replace(c, d)`) is just as much a
+		// method call as the first one. thisCallReceiver tracks the receiver
+		// for *this specific* call; the innermost call (Function == nil) is
+		// the one exception that still binds to the chain's original
+		// receiverReg, since there's no local property access to derive one
+		// from at that depth.
 		var funcReg Register
-		isFirstCall := node.Function == nil
+		var thisCallReceiver Register = BadRegister
 
-		if isFirstCall {
+		if node.Function == nil {
 			funcReg = baseReg
+			thisCallReceiver = receiverReg
+		} else if calleeMember, isMember := node.Function.(*parser.MemberExpression); isMember {
+			// Callee is itself a property access (e.g. `.replace` in the
+			// second call above) - fetch the property AND keep its object
+			// register around to use as this call's receiver.
+			objReg := baseReg
+			if calleeMember.Object != nil {
+				objReg = c.regAlloc.Alloc()
+				*tempRegs = append(*tempRegs, objReg)
+				_, err := c.compileOptionalContinuationWithReceiver(calleeMember.Object, baseReg, receiverReg, objReg, tempRegs, line)
+				if err != nil {
+					return BadRegister, err
+				}
+			}
+			funcReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, funcReg)
+			propertyName := c.extractPropertyName(calleeMember.Property)
+			if len(propertyName) > 0 && propertyName[0] == '#' {
+				fieldName := propertyName[1:]
+				brandedKey := c.getPrivateFieldKey(fieldName)
+				nameConstIdx := c.chunk.AddConstant(vm.String(brandedKey))
+				c.emitGetPrivateField(funcReg, objReg, nameConstIdx, line)
+			} else {
+				nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
+				c.emitGetProp(funcReg, objReg, nameConstIdx, line)
+			}
+			thisCallReceiver = objReg
+		} else if calleeIndex, isIndex := node.Function.(*parser.IndexExpression); isIndex {
+			// Callee is a computed property access (e.g. `obj?.a()[k]()`) -
+			// same idea as the MemberExpression case above.
+			objReg := baseReg
+			if calleeIndex.Left != nil {
+				objReg = c.regAlloc.Alloc()
+				*tempRegs = append(*tempRegs, objReg)
+				_, err := c.compileOptionalContinuationWithReceiver(calleeIndex.Left, baseReg, receiverReg, objReg, tempRegs, line)
+				if err != nil {
+					return BadRegister, err
+				}
+			}
+			indexReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, indexReg)
+			_, err := c.compileNode(calleeIndex.Index, indexReg)
+			if err != nil {
+				return BadRegister, err
+			}
+			funcReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, funcReg)
+			c.emitOpCode(vm.OpGetIndex, line)
+			c.emitByte(byte(funcReg))
+			c.emitByte(byte(objReg))
+			c.emitByte(byte(indexReg))
+			thisCallReceiver = objReg
 		} else {
+			// Callee isn't a direct property access (e.g. `a?.b()()` - calling
+			// the return value of an earlier call directly) - no `this`
+			// binding, matching plain-call JS semantics.
 			funcReg = c.regAlloc.Alloc()
 			*tempRegs = append(*tempRegs, funcReg)
 			_, err := c.compileOptionalContinuationWithReceiver(node.Function, baseReg, receiverReg, funcReg, tempRegs, line)
 			if err != nil {
 				return BadRegister, err
 			}
+		}
+
+		// If any argument uses spread syntax (e.g. obj?.method(...args)), the fixed
+		// contiguous-register calling convention below can't represent it - the spread's
+		// runtime-expanded length isn't known at compile time. Build an arguments array
+		// at runtime instead and use the spread call opcodes, mirroring compileMultiSpreadCall.
+		if c.hasSpreadArgument(node.Arguments) {
+			arrayReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, arrayReg)
+
+			arrayLiteral := &parser.ArrayLiteral{
+				Elements: node.Arguments,
+				Token:    node.Token,
+			}
+			_, err := c.compileArrayLiteral(arrayLiteral, arrayReg)
+			if err != nil {
+				return BadRegister, err
+			}
+
+			if thisCallReceiver != BadRegister {
+				c.emitSpreadCallMethod(hint, funcReg, thisCallReceiver, arrayReg, line)
+			} else {
+				c.emitSpreadCall(hint, funcReg, arrayReg, line)
+			}
+			return hint, nil
 		}
 
 		// Compile arguments
@@ -500,9 +610,9 @@ func (c *Compiler) compileOptionalContinuationWithReceiver(cont parser.Expressio
 			}
 		}
 
-		// Emit call - use method call if this is the first call and we have a receiver
-		if isFirstCall && receiverReg != BadRegister {
-			c.emitCallMethod(hint, funcCallReg, receiverReg, byte(argCount), line)
+		// Emit call - use method call whenever this call's callee was a property access
+		if thisCallReceiver != BadRegister {
+			c.emitCallMethod(hint, funcCallReg, thisCallReceiver, byte(argCount), line)
 		} else {
 			c.emitCall(hint, funcCallReg, byte(argCount), line)
 		}
@@ -529,6 +639,9 @@ func (c *Compiler) compileIndexExpression(node *parser.IndexExpression, hint Reg
 
 	// Check if this is super[expr] (not a call)
 	if _, isSuper := node.Left.(*parser.SuperExpression); isSuper {
+		if err := c.checkSuperPropertyAllowed(node.Left); err != nil {
+			return BadRegister, err
+		}
 		// Super index access: super[expr]
 		// This handles property access including getters
 
@@ -583,7 +696,38 @@ func (c *Compiler) compileIndexExpression(node *parser.IndexExpression, hint Reg
 	return hint, nil
 }
 
+// updateIdentInfo describes the identifier lvalue of an update expression.
+//
+// It is a NAMED type because storeToLvalue receives it as an interface{} and
+// type-asserts it back. That assertion is structural, so while this was an
+// anonymous struct, adding a field to it compiled cleanly and then panicked at
+// run time in a caller that never mentioned the new field. Naming it makes the
+// two sites share one definition instead of agreeing by coincidence.
+type updateIdentInfo struct {
+	targetReg    Register
+	isUpvalue    bool
+	upvalueIndex uint16 // 16-bit to support large closures (up to 65535 upvalues)
+	isGlobal     bool
+	globalIndex  uint16
+	// A spilled local has no register at all: Symbol.Register is left at its
+	// zero value, which aliases R0. Reading .Register without checking this
+	// first is what made `c++` on a spilled local update R0, leaving c unchanged
+	// and the expression evaluating to NaN.
+	isSpilled  bool
+	spillIndex uint16
+	// Direct eval code updating a binding of its caller (a caller local or
+	// caller upvalue): the new value is written back to the caller.
+	isCaller        bool
+	callerIndex     int
+	callerIsUpvalue bool
+}
+
 func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint Register) (Register, errors.PaseratiError) {
+	if inner := parser.UnwrapTypeAssertions(node.Argument); inner != node.Argument {
+		unwrapped := *node
+		unwrapped.Argument = inner
+		return c.compileUpdateExpression(&unwrapped, hint)
+	}
 	line := node.Token.Line
 
 	// Manage temporary registers with automatic cleanup
@@ -607,13 +751,7 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 	var currentValueReg Register // Register holding the current value before increment/decrement
 
 	// Information needed for storing back to different lvalue types
-	var identInfo struct {
-		targetReg    Register
-		isUpvalue    bool
-		upvalueIndex uint16 // 16-bit to support large closures (up to 65535 upvalues)
-		isGlobal     bool
-		globalIndex  uint16
-	}
+	var identInfo updateIdentInfo
 	var memberInfo struct {
 		objectReg      Register
 		nameConstIdx   uint16
@@ -678,12 +816,31 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 			lvalueKind = lvalueIdentifier
 			// Resolve identifier and determine if local or upvalue
 			symbolRef, definingTable, found := c.currentSymbolTable.Resolve(argNode.Value)
-			if !found {
+			if !found && c.isImportBinding(argNode.Value) {
+				// Import bindings are immutable.
+				c.emitConstAssignmentError(argNode.Value, line)
+				return hint, nil
+			} else if idx, isUp, ok := c.unresolvedCallerBinding(argNode.Value, found); ok {
+				identInfo.isCaller, identInfo.callerIndex, identInfo.callerIsUpvalue = true, idx, isUp
+				identInfo.targetReg = nilRegister
+				currentValueReg = c.regAlloc.Alloc()
+				tempRegs = append(tempRegs, currentValueReg)
+				c.emitGetCallerBinding(currentValueReg, idx, isUp, line)
+			} else if found && symbolRef.IsCallerLocal && c.callerScopeDesc != nil {
+				// A caller binding pre-loaded into this eval's register:
+				// refresh it, then write the result back (storeToLvalue).
+				identInfo.isCaller, identInfo.callerIndex, identInfo.callerIsUpvalue = true, symbolRef.CallerLocalIndex, symbolRef.IsCallerUpvalue
+				identInfo.targetReg = symbolRef.Register
+				c.emitGetCallerBinding(symbolRef.Register, symbolRef.CallerLocalIndex, symbolRef.IsCallerUpvalue, line)
+				currentValueReg = symbolRef.Register
+			} else if !found {
 				// Variable not found in symbol table
 				// In JavaScript mode, treat as potential global variable (will throw ReferenceError at runtime if doesn't exist)
 				// In TypeScript mode, this is a compile error
-				// For now, treat as global and let runtime handle it
-				globalIdx := c.GetOrAssignGlobalIndex(argNode.Value)
+				// For now, treat as global and let runtime handle it. The key must
+				// agree with the read side (compileIdentifier) for a module's own
+				// not-yet-compiled top-level binding - see unresolvedGlobalKey (#192).
+				globalIdx := c.GetOrAssignGlobalIndex(c.unresolvedGlobalKey(argNode.Value))
 				identInfo.isGlobal = true
 				identInfo.globalIndex = globalIdx
 				currentValueReg = c.regAlloc.Alloc()
@@ -702,10 +859,18 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 				c.emitGetGlobal(currentValueReg, symbolRef.GlobalIndex, line)
 			} else if definingTable == c.currentSymbolTable {
 				// Local variable in current scope
-				identInfo.targetReg = symbolRef.Register
 				identInfo.isUpvalue = false
 				identInfo.isGlobal = false
-				currentValueReg = identInfo.targetReg // Current value is already in targetReg
+				if symbolRef.IsSpilled {
+					identInfo.isSpilled = true
+					identInfo.spillIndex = symbolRef.SpillIndex
+					currentValueReg = c.regAlloc.Alloc()
+					tempRegs = append(tempRegs, currentValueReg)
+					c.emitLoadSpill(currentValueReg, symbolRef.SpillIndex, line)
+				} else {
+					identInfo.targetReg = symbolRef.Register
+					currentValueReg = identInfo.targetReg // Current value is already in targetReg
+				}
 			} else if c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
 				// Variable defined in outer function: treat as upvalue
 				identInfo.isUpvalue = true
@@ -716,10 +881,18 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 				c.emitLoadFree(currentValueReg, identInfo.upvalueIndex, line)
 			} else {
 				// Variable in outer block scope of same function (or at top level): access directly via register
-				identInfo.targetReg = symbolRef.Register
 				identInfo.isUpvalue = false
 				identInfo.isGlobal = false
-				currentValueReg = identInfo.targetReg // Current value is already in targetReg
+				if symbolRef.IsSpilled {
+					identInfo.isSpilled = true
+					identInfo.spillIndex = symbolRef.SpillIndex
+					currentValueReg = c.regAlloc.Alloc()
+					tempRegs = append(tempRegs, currentValueReg)
+					c.emitLoadSpill(currentValueReg, symbolRef.SpillIndex, line)
+				} else {
+					identInfo.targetReg = symbolRef.Register
+					currentValueReg = identInfo.targetReg // Current value is already in targetReg
+				}
 			}
 		}
 
@@ -868,7 +1041,7 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 	// internally (handling BigInt and coercion), so no compile-time type info is
 	// required. dest (hint) differs from targetReg for any result-used context,
 	// which is what postfix correctness needs.
-	if lvalueKind == lvalueIdentifier && !identInfo.isUpvalue && !identInfo.isGlobal {
+	if lvalueKind == lvalueIdentifier && !identInfo.isUpvalue && !identInfo.isGlobal && !identInfo.isCaller {
 		var op vm.OpCode
 		switch {
 		case node.Operator == "++" && node.Prefix:
@@ -879,6 +1052,15 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 			op = vm.OpDecPre
 		default: // "--" && postfix
 			op = vm.OpDecPost
+		}
+		// A spilled local has no register to update in place. Its current value is
+		// already loaded into currentValueReg above, so the fused opcode still
+		// applies — it just has to be written back to the slot afterwards rather
+		// than being the variable itself.
+		if identInfo.isSpilled {
+			c.emitFusedUpdate(op, hint, currentValueReg, line)
+			c.emitStoreSpill(identInfo.spillIndex, currentValueReg, line)
+			return hint, nil
 		}
 		c.emitFusedUpdate(op, hint, identInfo.targetReg, line)
 		return hint, nil
@@ -961,17 +1143,23 @@ func (c *Compiler) compileUpdateExpression(node *parser.UpdateExpression, hint R
 
 // compileTernaryExpression compiles condition ? consequence : alternative
 func (c *Compiler) compileTernaryExpression(node *parser.TernaryExpression, hint Register) (Register, errors.PaseratiError) {
-	// Manage temporary registers with automatic cleanup
-	var tempRegs []Register
+	// conditionReg is freed immediately after its one use (the conditional
+	// jump below) instead of being held live through the consequence/
+	// alternative - without this, a chain of nested ternaries
+	// (a ? b : c ? d : e ? ...) pins one register per level for the whole
+	// nested chain, the same class of bug as the nested-if case in
+	// paserati#426. condFreed guards the fallback defer (for the
+	// early-return error path below, before the jump is even emitted)
+	// against double-freeing.
+	conditionReg := c.regAlloc.Alloc()
+	condFreed := false
 	defer func() {
-		for _, reg := range tempRegs {
-			c.regAlloc.Free(reg)
+		if !condFreed {
+			c.regAlloc.Free(conditionReg)
 		}
 	}()
 
 	// 1. Compile condition (not in tail position)
-	conditionReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, conditionReg)
 	oldTailPos := c.inTailPosition
 	c.inTailPosition = false
 	_, err := c.compileNode(node.Condition, conditionReg)
@@ -982,6 +1170,8 @@ func (c *Compiler) compileTernaryExpression(node *parser.TernaryExpression, hint
 
 	// 2. Jump if false
 	jumpFalsePos := c.emitPlaceholderJump(vm.OpJumpIfFalse, conditionReg, node.Token.Line)
+	c.regAlloc.Free(conditionReg)
+	condFreed = true
 
 	// --- Consequence Path ---
 	// 3. Compile consequence directly to hint (may be in tail position)
@@ -1057,6 +1247,302 @@ func isSideEffectFreeOperand(node parser.Expression) bool {
 	return false
 }
 
+// emitStandardBinaryOp emits the three-address instruction for a non-logical
+// binary operator. Returns false if the operator has no standard encoding.
+func (c *Compiler) emitStandardBinaryOp(op string, dest, left, right Register, line int) bool {
+	switch op {
+	// Arithmetic
+	case "+":
+		c.emitAdd(dest, left, right, line)
+	case "-":
+		c.emitSubtract(dest, left, right, line)
+	case "*":
+		c.emitMultiply(dest, left, right, line)
+	case "/":
+		c.emitDivide(dest, left, right, line)
+	case "%":
+		c.emitRemainder(dest, left, right, line)
+	case "**":
+		c.emitExponent(dest, left, right, line)
+
+	// Comparison
+	case "<=":
+		c.emitLessEqual(dest, left, right, line)
+	case ">=":
+		c.emitGreaterEqual(dest, left, right, line)
+	case "==":
+		c.emitEqual(dest, left, right, line)
+	case "!=":
+		c.emitNotEqual(dest, left, right, line)
+	case "<":
+		c.emitLess(dest, left, right, line)
+	case ">":
+		c.emitGreater(dest, left, right, line)
+	case "in":
+		c.emitIn(dest, left, right, line)
+	case "instanceof":
+		c.emitInstanceof(dest, left, right, line)
+	case "===":
+		c.emitStrictEqual(dest, left, right, line)
+	case "!==":
+		c.emitStrictNotEqual(dest, left, right, line)
+
+	// Bitwise & shift
+	case "&":
+		c.emitBitwiseAnd(dest, left, right, line)
+	case "|":
+		c.emitBitwiseOr(dest, left, right, line)
+	case "^":
+		c.emitBitwiseXor(dest, left, right, line)
+	case "<<":
+		c.emitShiftLeft(dest, left, right, line)
+	case ">>":
+		c.emitShiftRight(dest, left, right, line)
+	case ">>>":
+		c.emitUnsignedShiftRight(dest, left, right, line)
+
+	default:
+		return false
+	}
+	return true
+}
+
+// foldableChainLink reports whether n, sitting as the LEFT operand of an
+// enclosing left-associative binary expression, compiles through the plain
+// "evaluate left, evaluate right, emit one three-address op" path of
+// compileInfixExpression. Only those nodes may be flattened into an iterative
+// fold; every other shape (logical operators, comma, the null/undefined
+// comparison peepholes, private-field `in`) has bespoke codegen and has to keep
+// going through the recursive path.
+func (c *Compiler) foldableChainLink(n *parser.InfixExpression) bool {
+	switch n.Operator {
+	case "+", "-", "*", "/", "%", "**",
+		"<=", ">=", "==", "!=", "<", ">", "in", "instanceof", "===", "!==",
+		"&", "|", "^", "<<", ">>", ">>>":
+	default:
+		return false
+	}
+	if n.Operator == "===" || n.Operator == "!==" {
+		if isNullLiteral(n.Left) || c.isUnshadowedUndefinedLiteral(n.Left) ||
+			isNullLiteral(n.Right) || c.isUnshadowedUndefinedLiteral(n.Right) {
+			return false
+		}
+	}
+	if n.Operator == "in" {
+		if _, ok := n.Left.(*parser.PrivateIdentifier); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// compileInfixChain compiles a left-associative run of standard binary
+// operators (`a + b + c + ...`, `a * b - c`, ...) as an iterative left fold
+// through a single accumulator register.
+//
+// The recursive path allocates a register for each level's left operand
+// *before* descending into that operand, and can only free it once the whole
+// recursive call returns, so for an N-term chain all N registers are live at
+// once when the recursion bottoms out. With 256 registers per function that
+// made chains past ~250 terms fail to compile at all, even though real source
+// produces them (issue #121). Folding iteratively keeps register use constant
+// no matter how long the chain is, while emitting the same instructions.
+func (c *Compiler) compileInfixChain(node *parser.InfixExpression, hint Register) (Register, errors.PaseratiError) {
+	// Flatten the left spine. chain[0] is the outermost (last-executed) step.
+	chain := []*parser.InfixExpression{node}
+	for {
+		left, ok := chain[len(chain)-1].Left.(*parser.InfixExpression)
+		if !ok || !c.foldableChainLink(left) {
+			break
+		}
+		chain = append(chain, left)
+	}
+
+	acc := c.regAlloc.Alloc()
+	defer c.regAlloc.Free(acc)
+
+	// Innermost step first; its left operand seeds the accumulator.
+	for i := len(chain) - 1; i >= 0; i-- {
+		step := chain[i]
+		line := step.Token.Line
+
+		// Every step but the first takes the accumulator as its left operand.
+		leftReg := acc
+		if i == len(chain)-1 {
+			// Seed step: same destination-driven read as the two-operand path.
+			// A plain local can be used in place, but only when the operand
+			// evaluated after it cannot mutate it before the operator reads it.
+			// The guard is on this step's right operand alone: once this step
+			// emits, the value lives in acc and later terms cannot disturb it.
+			if reg, ok := c.simpleLocalRegister(step.Left); ok && isSideEffectFreeOperand(step.Right) {
+				leftReg = reg
+			} else if _, err := c.compileNode(step.Left, acc); err != nil {
+				return BadRegister, err
+			}
+		}
+
+		var rightReg Register
+		rightIsTemp := false
+		if reg, ok := c.simpleLocalRegister(step.Right); ok {
+			rightReg = reg
+		} else {
+			rightReg = c.regAlloc.Alloc()
+			rightIsTemp = true
+			if _, err := c.compileNode(step.Right, rightReg); err != nil {
+				c.regAlloc.Free(rightReg)
+				return BadRegister, err
+			}
+		}
+
+		// Only the outermost step writes the caller's destination: hint may
+		// alias a live local that later terms still read, so it must not hold
+		// intermediate results.
+		dest := acc
+		if i == 0 {
+			dest = hint
+		}
+		known := c.emitStandardBinaryOp(step.Operator, dest, leftReg, rightReg, line)
+		if rightIsTemp {
+			// Freed per step rather than deferred: deferring would keep one
+			// register live per chain element and reintroduce issue #121.
+			c.regAlloc.Free(rightReg)
+		}
+		if !known {
+			return BadRegister, NewCompileError(step, fmt.Sprintf("unknown standard infix operator '%s'", step.Operator))
+		}
+	}
+	return hint, nil
+}
+
+// compileCommaChain compiles a left-associative run of comma expressions
+// (`a, b, c, ...`) by evaluating each operand in sequence, discarding every
+// result but the last. The naive recursive path (compile the two-operand
+// comma case, recursing into node.Left - itself another comma
+// InfixExpression for a long chain - *before* the recursive call returns)
+// holds one register live per chain element until the whole recursion
+// unwinds, exhausting the 255-register allocator on long chains: exactly
+// issue #121's pattern, just reached through the comma operator instead of
+// arithmetic (issue #242). Unlike compileInfixChain there's no accumulator
+// to fold - comma has no operator to apply - so every discarded term can
+// share one scratch register and only the last term's result is kept.
+//
+// This only bounds *register* use to O(1); flattenCommaExpression itself
+// recurses down node.Left's spine to build terms, so it still costs one Go
+// stack frame per chain element (fine well past any register-driven limit
+// - it's ordinary Go recursion over a flat list, not VM state - but worth
+// noting since it's the one place this fix isn't literally constant-space).
+func (c *Compiler) compileCommaChain(node *parser.InfixExpression, hint Register) (Register, errors.PaseratiError) {
+	terms := flattenCommaExpression(node)
+
+	// Only the last term is in tail position; every earlier one is a
+	// discarded side effect and must not be treated as a tail call.
+	oldTailPos := c.inTailPosition
+	defer func() { c.inTailPosition = oldTailPos }()
+
+	scratch := c.regAlloc.Alloc()
+	defer c.regAlloc.Free(scratch)
+
+	for i, term := range terms {
+		last := i == len(terms)-1
+		c.inTailPosition = oldTailPos && last
+		dest := scratch
+		if last {
+			// The final term writes the caller's destination directly -
+			// no separate temp-then-move needed.
+			dest = hint
+		}
+		if _, err := c.compileNode(term, dest); err != nil {
+			return BadRegister, err
+		}
+	}
+	return hint, nil
+}
+
+// compileLogicalChain compiles a left-associative run of the *same* logical
+// operator (`a && b && c && ...`) as an iterative fold into one accumulator,
+// for the same reason as compileInfixChain: the recursive path burns a register
+// per chain element and blows the 256-register budget (issue #121). Each step
+// short-circuits by jumping straight to the single move that publishes the
+// accumulator into the destination.
+//
+// Only runs of one operator may be folded. Mixing them is unsound with a flat
+// jump-to-end: in `(a && b) || c` a falsey `a` short-circuits the `&&`, but the
+// `||` must then still evaluate `c`, whereas a shared exit would yield `a`.
+func (c *Compiler) compileLogicalChain(node *parser.InfixExpression, hint Register) (Register, errors.PaseratiError) {
+	op := node.Operator
+
+	// Flatten the left spine of same-operator nodes, then reverse into
+	// evaluation order.
+	terms := []parser.Expression{node.Right}
+	cur := node
+	for {
+		left, ok := cur.Left.(*parser.InfixExpression)
+		if !ok || left.Operator != op {
+			break
+		}
+		terms = append(terms, left.Right)
+		cur = left
+	}
+	terms = append(terms, cur.Left)
+	for i, j := 0, len(terms)-1; i < j; i, j = i+1, j-1 {
+		terms[i], terms[j] = terms[j], terms[i]
+	}
+
+	// Every short-circuit exit lands on the trailing move. Patching runs from a
+	// defer as well so that an error return can never leave a 0xFFFF
+	// placeholder offset behind in the chunk.
+	var exits []int
+	patched := false
+	patchExits := func() {
+		if patched {
+			return
+		}
+		patched = true
+		for _, pos := range exits {
+			c.patchJump(pos)
+		}
+	}
+	defer patchExits()
+
+	acc := c.regAlloc.Alloc()
+	defer c.regAlloc.Free(acc)
+
+	line := node.Token.Line
+	oldTailPos := c.inTailPosition
+	defer func() { c.inTailPosition = oldTailPos }()
+
+	for i, term := range terms {
+		// Only the last term stays in tail position; every earlier one is
+		// followed by at least the accumulator move.
+		c.inTailPosition = oldTailPos && i == len(terms)-1
+		if _, err := c.compileNode(term, acc); err != nil {
+			return BadRegister, err
+		}
+		if i == len(terms)-1 {
+			break
+		}
+		switch op {
+		case "&&":
+			// Falsey short-circuits; acc already holds the result.
+			exits = append(exits, c.emitPlaceholderJump(vm.OpJumpIfFalse, acc, line))
+		case "||":
+			// There is no OpJumpIfTrue, so hop over an unconditional exit.
+			skip := c.emitPlaceholderJump(vm.OpJumpIfFalse, acc, line)
+			exits = append(exits, c.emitPlaceholderJump(vm.OpJump, 0, line))
+			c.patchJump(skip)
+		case "??":
+			// Nullish continues to the next term; anything else short-circuits.
+			skip := c.emitPlaceholderJump(vm.OpJumpIfNullish, acc, line)
+			exits = append(exits, c.emitPlaceholderJump(vm.OpJump, 0, line))
+			c.patchJump(skip)
+		}
+	}
+
+	patchExits()
+	c.emitMove(hint, acc, line)
+	return hint, nil
+}
+
 func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Register) (Register, errors.PaseratiError) {
 	line := node.Token.Line // Use operator token line number
 
@@ -1074,9 +1560,9 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 		if node.Operator == "===" || node.Operator == "!==" {
 			// Check if one operand is a null or undefined literal
 			leftIsNull := isNullLiteral(node.Left)
-			leftIsUndefined := isUndefinedLiteral(node.Left)
+			leftIsUndefined := c.isUnshadowedUndefinedLiteral(node.Left)
 			rightIsNull := isNullLiteral(node.Right)
-			rightIsUndefined := isUndefinedLiteral(node.Right)
+			rightIsUndefined := c.isUnshadowedUndefinedLiteral(node.Right)
 
 			if leftIsNull || leftIsUndefined || rightIsNull || rightIsUndefined {
 				// One side is null/undefined literal - use efficient opcodes!
@@ -1142,28 +1628,18 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			}
 		}
 
-		// For comma operator, only the right operand is in tail position
-		// Clear tail position for left operand
+		// Comma discards every operand's value but the last; see
+		// compileCommaChain for why a long chain needs iterative folding
+		// rather than the two-operand recursive path (issue #242).
 		if node.Operator == "," {
-			oldTailPos := c.inTailPosition
-			c.inTailPosition = false
-			leftReg := c.regAlloc.Alloc()
-			tempRegs = append(tempRegs, leftReg)
-			_, err := c.compileNode(node.Left, leftReg)
-			c.inTailPosition = oldTailPos
-			if err != nil {
-				return BadRegister, err
-			}
-			// Right operand keeps tail position
-			rightReg := c.regAlloc.Alloc()
-			tempRegs = append(tempRegs, rightReg)
-			_, err = c.compileNode(node.Right, rightReg)
-			if err != nil {
-				return BadRegister, err
-			}
-			// Comma operator: return the right one
-			c.emitMove(hint, rightReg, line)
-			return hint, nil
+			return c.compileCommaChain(node, hint)
+		}
+
+		// A long left-associative chain (`a + b + c + ...`) is compiled as an
+		// iterative fold instead of recursing once per term, which would keep a
+		// register live per level and exhaust the allocator (issue #121).
+		if left, ok := node.Left.(*parser.InfixExpression); ok && c.foldableChainLink(left) {
+			return c.compileInfixChain(node, hint)
 		}
 
 		// Destination-driven operand reads: when an operand is a plain local
@@ -1186,9 +1662,28 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			}
 		}
 
+		// A right-nested chain (`a + (b + (c + ...))`, however it arose -
+		// explicit parens, generated code, reduceRight-style codegen) puts an
+		// InfixExpression in the Right slot at every level. Compiling it into
+		// a freshly allocated rightReg the ordinary way would hold one
+		// register live per nesting level for the whole recursive descent
+		// (the temp isn't freed until this call's own emit, which only runs
+		// after the entire right subtree - including all its own nested
+		// rightRegs - has finished), exhausting the 255-register budget on
+		// long chains (issue #239). Threading hint straight down instead
+		// lets every level share the same destination register: safe as
+		// long as hint doesn't alias leftReg, since compiling the right
+		// subtree into hint would otherwise clobber leftReg's value before
+		// the operator below reads it. When it does alias, fall back to a
+		// real temp exactly as before.
 		var rightReg Register
 		if reg, ok := c.simpleLocalRegister(node.Right); ok {
 			rightReg = reg
+		} else if leftReg != hint {
+			rightReg = hint
+			if _, err := c.compileNode(node.Right, rightReg); err != nil {
+				return BadRegister, err
+			}
 		} else {
 			rightReg = c.regAlloc.Alloc()
 			tempRegs = append(tempRegs, rightReg)
@@ -1197,59 +1692,7 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			}
 		}
 
-		switch node.Operator {
-		// Arithmetic
-		case "+":
-			c.emitAdd(hint, leftReg, rightReg, line)
-		case "-":
-			c.emitSubtract(hint, leftReg, rightReg, line)
-		case "*":
-			c.emitMultiply(hint, leftReg, rightReg, line)
-		case "/":
-			c.emitDivide(hint, leftReg, rightReg, line)
-		case "%":
-			c.emitRemainder(hint, leftReg, rightReg, line)
-		case "**":
-			c.emitExponent(hint, leftReg, rightReg, line)
-
-		// Comparison
-		case "<=":
-			c.emitLessEqual(hint, leftReg, rightReg, line)
-		case ">=":
-			c.emitGreaterEqual(hint, leftReg, rightReg, line)
-		case "==":
-			c.emitEqual(hint, leftReg, rightReg, line)
-		case "!=":
-			c.emitNotEqual(hint, leftReg, rightReg, line)
-		case "<":
-			c.emitLess(hint, leftReg, rightReg, line)
-		case ">":
-			c.emitGreater(hint, leftReg, rightReg, line)
-		case "in":
-			c.emitIn(hint, leftReg, rightReg, line)
-		case "instanceof":
-			c.emitInstanceof(hint, leftReg, rightReg, line)
-		case "===":
-			c.emitStrictEqual(hint, leftReg, rightReg, line)
-		case "!==":
-			c.emitStrictNotEqual(hint, leftReg, rightReg, line)
-
-		// --- NEW: Bitwise & Shift ---
-		case "&":
-			c.emitBitwiseAnd(hint, leftReg, rightReg, line)
-		case "|":
-			c.emitBitwiseOr(hint, leftReg, rightReg, line)
-		case "^":
-			c.emitBitwiseXor(hint, leftReg, rightReg, line)
-		case "<<":
-			c.emitShiftLeft(hint, leftReg, rightReg, line)
-		case ">>":
-			c.emitShiftRight(hint, leftReg, rightReg, line)
-		case ">>>":
-			c.emitUnsignedShiftRight(hint, leftReg, rightReg, line)
-		// --- END NEW ---
-
-		default:
+		if !c.emitStandardBinaryOp(node.Operator, hint, leftReg, rightReg, line) {
 			return BadRegister, NewCompileError(node, fmt.Sprintf("unknown standard infix operator '%s'", node.Operator))
 		}
 
@@ -1257,6 +1700,13 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 	}
 
 	// --- Logical Operators (&&, ||, ??) with Short-Circuiting ---
+
+	// As above: fold a run of the same logical operator iteratively rather than
+	// recursing once per term (issue #121).
+	if left, ok := node.Left.(*parser.InfixExpression); ok && left.Operator == node.Operator {
+		return c.compileLogicalChain(node, hint)
+	}
+
 	// Manage temporary registers with automatic cleanup
 	var tempRegs []Register
 	defer func() {
@@ -1274,24 +1724,12 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			patchedEnd             = false
 		)
 		defer func() {
-			// Anchor to current end of code by default
-			endAnchor := len(c.chunk.Code)
 			if jumpToRightPlaceholder >= 0 && !patchedRight {
 				c.patchJump(jumpToRightPlaceholder)
 				patchedRight = true
 			}
 			if jumpToEndPlaceholder >= 0 && !patchedEnd {
-				// Manually patch OpJump to end if not already patched
-				op := vm.OpCode(c.chunk.Code[jumpToEndPlaceholder])
-				if op == vm.OpJump {
-					operandStartPos := jumpToEndPlaceholder + 1
-					jumpInstructionEndPos := operandStartPos + 2
-					offset := endAnchor - jumpInstructionEndPos
-					c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)
-					c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF)
-				} else {
-					c.patchJump(jumpToEndPlaceholder)
-				}
+				c.patchJump(jumpToEndPlaceholder)
 				patchedEnd = true
 			}
 		}()
@@ -1337,22 +1775,12 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			patchedSkip                  = false
 		)
 		defer func() {
-			endAnchor := len(c.chunk.Code)
 			if jumpToEndPlaceholder >= 0 && !patchedEnd {
 				c.patchJump(jumpToEndPlaceholder)
 				patchedEnd = true
 			}
 			if jumpSkipFalseMovePlaceholder >= 0 && !patchedSkip {
-				op := vm.OpCode(c.chunk.Code[jumpSkipFalseMovePlaceholder])
-				if op == vm.OpJump {
-					operandStartPos := jumpSkipFalseMovePlaceholder + 1
-					jumpInstructionEndPos := operandStartPos + 2
-					offset := endAnchor - jumpInstructionEndPos
-					c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)
-					c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF)
-				} else {
-					c.patchJump(jumpSkipFalseMovePlaceholder)
-				}
+				c.patchJump(jumpSkipFalseMovePlaceholder)
 				patchedSkip = true
 			}
 		}()
@@ -1398,22 +1826,12 @@ func (c *Compiler) compileInfixExpression(node *parser.InfixExpression, hint Reg
 			patchedEnd               = false
 		)
 		defer func() {
-			endAnchor := len(c.chunk.Code)
 			if jumpSkipRightPlaceholder >= 0 && !patchedSkip {
 				c.patchJump(jumpSkipRightPlaceholder)
 				patchedSkip = true
 			}
 			if jumpEndPlaceholder >= 0 && !patchedEnd {
-				op := vm.OpCode(c.chunk.Code[jumpEndPlaceholder])
-				if op == vm.OpJump {
-					operandStartPos := jumpEndPlaceholder + 1
-					jumpInstructionEndPos := operandStartPos + 2
-					offset := endAnchor - jumpInstructionEndPos
-					c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)
-					c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF)
-				} else {
-					c.patchJump(jumpEndPlaceholder)
-				}
+				c.patchJump(jumpEndPlaceholder)
 				patchedEnd = true
 			}
 		}()
@@ -1476,6 +1894,12 @@ func (c *Compiler) compilePrefixExpression(node *parser.PrefixExpression, hint R
 	// This must be checked BEFORE compiling the operand, as unresolvable identifiers would fail
 	if node.Operator == "delete" {
 		if ident, ok := node.Right.(*parser.Identifier); ok {
+			// Strict mode: delete of an unqualified (even parenthesized)
+			// identifier is an early SyntaxError (ECMA-262 13.5.1.1).
+			if c.chunk.IsStrict {
+				c.addError(ident, "SyntaxError: Delete of an unqualified identifier in strict mode.")
+				return BadRegister, nil
+			}
 			// Special case: 'arguments' is a non-configurable binding in function scope
 			// Per ECMAScript spec, delete arguments should return false
 			if ident.Value == "arguments" {
@@ -1544,13 +1968,13 @@ func (c *Compiler) compilePrefixExpression(node *parser.PrefixExpression, hint R
 			// Check if this is delete super.property - this must throw ReferenceError
 			if _, isSuper := operand.Object.(*parser.SuperExpression); isSuper {
 				// delete super.property always throws ReferenceError per ECMAScript spec
-				errorReg := c.regAlloc.Alloc()
-				tempRegs = append(tempRegs, errorReg)
+				// OpCall reads its argument from errorReg+1: allocate the pair contiguously.
+				errorReg := c.regAlloc.AllocContiguous(2)
+				msgReg := errorReg + 1
+				tempRegs = append(tempRegs, errorReg, msgReg)
 				refErrorGlobalIdx := c.GetOrAssignGlobalIndex("ReferenceError")
 				c.emitGetGlobal(errorReg, refErrorGlobalIdx, node.Token.Line)
 
-				msgReg := c.regAlloc.Alloc()
-				tempRegs = append(tempRegs, msgReg)
 				msgConstIdx := c.chunk.AddConstant(vm.String("Unsupported reference to 'super'"))
 				c.emitLoadConstant(msgReg, msgConstIdx, node.Token.Line)
 
@@ -1578,13 +2002,13 @@ func (c *Compiler) compilePrefixExpression(node *parser.PrefixExpression, hint R
 			// Check if this is delete super[key] - this must throw ReferenceError
 			if _, isSuper := operand.Left.(*parser.SuperExpression); isSuper {
 				// delete super[key] always throws ReferenceError per ECMAScript spec
-				errorReg := c.regAlloc.Alloc()
-				tempRegs = append(tempRegs, errorReg)
+				// OpCall reads its argument from errorReg+1: allocate the pair contiguously.
+				errorReg := c.regAlloc.AllocContiguous(2)
+				msgReg := errorReg + 1
+				tempRegs = append(tempRegs, errorReg, msgReg)
 				refErrorGlobalIdx := c.GetOrAssignGlobalIndex("ReferenceError")
 				c.emitGetGlobal(errorReg, refErrorGlobalIdx, node.Token.Line)
 
-				msgReg := c.regAlloc.Alloc()
-				tempRegs = append(tempRegs, msgReg)
 				msgConstIdx := c.chunk.AddConstant(vm.String("Unsupported reference to 'super'"))
 				c.emitLoadConstant(msgReg, msgConstIdx, node.Token.Line)
 
@@ -1732,15 +2156,25 @@ func (c *Compiler) compileTypeofExpression(node *parser.TypeofExpression, hint R
 		// Special handling: 'arguments' is available in function scope but not in symbol table
 		_, _, found := c.currentSymbolTable.Resolve(ident.Value)
 
-		if !found && ident.Value != "arguments" {
-			// Identifier doesn't exist (and it's not 'arguments') - emit special OpTypeofIdentifier that returns "undefined"
+		// Under skip-typecheck, imported bindings never make it into the compiler's
+		// symbol table (the checker normally defines them, and the checker never ran).
+		// Without this check, `typeof importedName` would wrongly take the "identifier
+		// doesn't exist" path below instead of resolving the real import binding.
+		isUnresolvedImport := !found && c.IsModuleMode() && c.moduleBindings != nil &&
+			c.moduleBindings.IsImported(ident.Value)
+
+		if !found && ident.Value != "arguments" && !isUnresolvedImport {
+			// Identifier doesn't exist (and it's not 'arguments' or an import) - emit
+			// special OpTypeofIdentifier that returns "undefined"
 			if hint == NoHint || hint == BadRegister {
 				hint = c.regAlloc.Alloc()
 			}
-			c.emitTypeofIdentifier(hint, ident.Value, node.Token.Line)
+			// Under the key the binding actually lives at, when it is one of this
+			// module's own not-yet-compiled top-level declarations (#192).
+			c.emitTypeofIdentifier(hint, c.unresolvedGlobalKey(ident.Value), node.Token.Line)
 			return hint, nil
 		}
-		// If identifier exists (or is 'arguments'), fall through to normal compilation
+		// If identifier exists (or is 'arguments'/an import), fall through to normal compilation
 	}
 
 	// For all other expressions, compile normally and then typeof
@@ -1826,70 +2260,46 @@ func (c *Compiler) hasSpreadArgument(arguments []parser.Expression) bool {
 	return false
 }
 
-// Helper function to determine total argument count including optional parameters
+// determineTotalArgCount returns the number of argument registers a call
+// site needs, expanding spread elements where their length is known at
+// compile time (see calculateEffectiveArgCount).
+//
+// This used to also pad the count up to the callee's declared parameter
+// count whenever the checker resolved a static function/signature type
+// with trailing optional parameters the call omitted - e.g. `f()` against
+// `function f(a?: string) {}` reported 1 argument, not 0, and emitted an
+// explicit Undefined into that phantom slot (see the sibling
+// compileArgumentsWithOptionalHandling, which had the identical padding
+// logic and has been simplified the same way). That padding was entirely
+// redundant for its actual purpose (making a default parameter value like
+// `function f(a = 5) {}` apply when the argument is omitted): prepareCall
+// (pkg/vm/call.go), OpNew's constructor setup, and OpTailCall/
+// OpTailCallMethod's frame-reuse path all ALREADY independently fill every
+// declared parameter register from the real argument count up to the
+// callee's Arity with Undefined, regardless of what count the call site
+// passes - which is exactly why default values already worked correctly
+// under --no-typecheck, where this padding never ran (no static function
+// type to consult there). The padding's only observable effect was
+// corrupting `arguments.length` (and the arguments object's own contents)
+// with a phantom argument the caller never actually passed. Removing it
+// makes a type-checked call site match the untyped one it already agreed
+// with for every other case.
 func (c *Compiler) determineTotalArgCount(node *parser.CallExpression) int {
-	// Calculate effective argument count, expanding spread elements
-	providedArgCount := c.calculateEffectiveArgCount(node.Arguments)
-
-	// Get function type to check for optional parameters
-	functionType := node.Function.GetComputedType()
-	var expectedParamCount int
-	var optionalParams []bool
-
-	if functionType != nil {
-		if objType, ok := functionType.(*types.ObjectType); ok && objType.IsCallable() && len(objType.CallSignatures) > 0 {
-			// TODO: This is a temporary solution. The checker should resolve overloads during type checking
-			// and attach the specific selected signature to the call expression.
-			// For now, try to pick the best matching signature based on argument count
-			sig := objType.CallSignatures[0] // Default to first signature
-			bestMatch := sig
-			bestScore := -1
-
-			for _, candidateSig := range objType.CallSignatures {
-				score := 0
-				// Prefer exact parameter count match
-				if len(candidateSig.ParameterTypes) == providedArgCount {
-					score += 10
-				}
-				// Or compatible with optional parameters
-				requiredParams := 0
-				for i, isOptional := range candidateSig.OptionalParams {
-					if i < len(candidateSig.ParameterTypes) && !isOptional {
-						requiredParams++
-					}
-				}
-				if providedArgCount >= requiredParams && providedArgCount <= len(candidateSig.ParameterTypes) {
-					score += 5
-				}
-
-				if score > bestScore {
-					bestScore = score
-					bestMatch = candidateSig
-				}
-			}
-
-			expectedParamCount = len(bestMatch.ParameterTypes)
-			optionalParams = bestMatch.OptionalParams
-		}
-	}
-
-	// Determine final argument count (provided args + undefined padding for optional params)
-	finalArgCount := providedArgCount
-	if len(optionalParams) == expectedParamCount && providedArgCount < expectedParamCount {
-		// Count how many optional parameters we need to pad
-		for i := providedArgCount; i < expectedParamCount; i++ {
-			if i < len(optionalParams) && optionalParams[i] {
-				finalArgCount++
-			} else {
-				break // Stop at first required parameter
-			}
-		}
-	}
-
-	return finalArgCount
+	return c.calculateEffectiveArgCount(node.Arguments)
 }
 
 func (c *Compiler) compileCallExpression(node *parser.CallExpression, hint Register) (Register, errors.PaseratiError) {
+	// Name this call site for "x is not a function" errors (#622). Calls in
+	// the arguments are emitted first, so the last call emitted while
+	// compiling this expression is its own.
+	callStart := len(c.chunk.Code)
+	defer func() {
+		if c.lastCallEnd > callStart {
+			if name := calleeDescription(node.Function); name != "" {
+				c.chunk.SetCallSiteName(c.lastCallEnd, name)
+			}
+		}
+	}()
 	// Manage temporary registers with automatic cleanup
 	var tempRegs []Register
 	defer func() {
@@ -1961,6 +2371,9 @@ func (c *Compiler) compileCallExpression(node *parser.CallExpression, hint Regis
 	if memberExpr, isMethodCall := node.Function.(*parser.MemberExpression); isMethodCall {
 		// Check if this is a super method call (super.method() or super['method']())
 		if _, isSuperMethod := memberExpr.Object.(*parser.SuperExpression); isSuperMethod {
+			if err := c.checkSuperPropertyAllowed(memberExpr.Object); err != nil {
+				return BadRegister, err
+			}
 			// Super method call: super.method(args...) or super['method'](args...)
 			// This requires special handling:
 			// 1. Load 'this' (for the this binding when calling the super method)
@@ -2028,6 +2441,9 @@ func (c *Compiler) compileCallExpression(node *parser.CallExpression, hint Regis
 	// Check if this is a super index call (super[expr]())
 	if indexExpr, isIndexCall := node.Function.(*parser.IndexExpression); isIndexCall {
 		if _, isSuperIndex := indexExpr.Left.(*parser.SuperExpression); isSuperIndex {
+			if err := c.checkSuperPropertyAllowed(indexExpr.Left); err != nil {
+				return BadRegister, err
+			}
 			// Super index call: super[expr](args...)
 			// Similar handling to super.method() but with computed property
 			// NOTE: Clear tail position when compiling key expression and arguments
@@ -2094,7 +2510,7 @@ func (c *Compiler) compileCallExpression(node *parser.CallExpression, hint Regis
 			return BadRegister, err
 		}
 
-		// 2. Allocate contiguous block for function + all arguments (including optional parameters)
+		// 2. Allocate contiguous block for function + all arguments
 		totalArgCount := c.determineTotalArgCount(node)
 		blockSize := 1 + totalArgCount // funcReg + arguments
 		funcReg := c.regAlloc.AllocContiguous(blockSize)
@@ -2275,10 +2691,36 @@ func (c *Compiler) compileCallExpression(node *parser.CallExpression, hint Regis
 	}
 
 	// --- Regular function call ---
-	// 1. Allocate contiguous block for function + all arguments (including optional parameters)
+	// 1. Allocate contiguous block for function + all arguments
 	totalArgCount := c.determineTotalArgCount(node)
 	blockSize := 1 + totalArgCount // funcReg + arguments
-	funcReg := c.regAlloc.AllocContiguous(blockSize)
+
+	// Overflow fallback (issue #455 follow-up): a call site's own argument
+	// count, on top of whatever registers the enclosing function already
+	// has live, can exceed what a single contiguous register run can
+	// provide - the register file is hard-capped at 255 addressable slots
+	// (Register is a uint8; see regalloc.go's registerLimit). Route such
+	// calls through the existing spread-call machinery instead of failing:
+	// see compileCallArgOverflow for how and why.
+	//
+	// This does not apply to a with-context identifier call (checked
+	// further below, once the callee has been compiled):
+	// OpCallFromWithContext has no spread counterpart, so that combination
+	// is left on the original AllocContiguous path, which turns register
+	// exhaustion into a normal compile error rather than a crash, same as
+	// before this fix.
+	_, isIdentCallee := node.Function.(*parser.Identifier)
+	inWithContextCall := isIdentCallee && c.currentFuncWithDepth > 0
+	funcReg, ok := c.regAlloc.TryAllocContiguous(blockSize)
+	if !ok {
+		if !inWithContextCall {
+			return c.compileCallArgOverflow(node, hint, &tempRegs)
+		}
+		// with-context edge case: reproduce the pre-existing panic (caught
+		// upstream and turned into a normal compile error) by calling the
+		// panicking allocator directly.
+		funcReg = c.regAlloc.AllocContiguous(blockSize)
+	}
 	// Mark the entire block for cleanup
 	for i := 0; i < blockSize; i++ {
 		tempRegs = append(tempRegs, funcReg+Register(i))
@@ -2403,11 +2845,29 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 	// Check if this is a method call (obj.fn`template` or obj[key]`template`)
 	// In this case, 'this' must be preserved as the object
 	if memberExpr, isMethodCall := node.Tag.(*parser.MemberExpression); isMethodCall {
+		// NOTE: Clear tail position while compiling the object/property and the
+		// substitutions below - matching every other call-compiling path in
+		// this file (see the super-method-call branch above). Without this,
+		// c.inTailPosition leaks into a substitution expression that's itself
+		// a call (e.g. tag`${makeValue()}` returned directly from a regular
+		// function): that inner call then gets compiled as its own tail call,
+		// which replaces the current frame and returns straight out of
+		// makeValue() - skipping the tag(...) call this whole expression was
+		// supposed to make - instead of merely supplying one of its
+		// arguments. Found chasing noderati#3 (real ajv's own bundled
+		// codegen silently losing scope-captured names): ajv's
+		// schemaRefOrVal is exactly `return tag\`${a}${b}${getProperty(c)}\`;`
+		// inside a plain function, isolated to this exact shape and filed as
+		// paserati#438.
+		oldTailPos := c.inTailPosition
+		c.inTailPosition = false
+
 		// Method call: obj.fn`template`
 		// 1. Compile the object part (this value)
 		thisReg := c.regAlloc.Alloc()
 		tempRegs = append(tempRegs, thisReg)
 		if _, err := c.compileNode(memberExpr.Object, thisReg); err != nil {
+			c.inTailPosition = oldTailPos
 			return BadRegister, err
 		}
 
@@ -2459,9 +2919,11 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 		// 5. Compile substitutions into subsequent registers
 		for i, expr := range substitutions {
 			if _, err := c.compileNode(expr, funcBase+Register(2+i)); err != nil {
+				c.inTailPosition = oldTailPos
 				return BadRegister, err
 			}
 		}
+		c.inTailPosition = oldTailPos // Restore after object, property, and substitutions
 
 		// 6. Emit method call with 'this' binding (or tail call if in tail position)
 		if enableTCO && c.inTailPosition && c.tryDepth == 0 {
@@ -2471,6 +2933,16 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 		}
 		return hint, nil
 	}
+
+	// NOTE: Clear tail position while compiling the tag and the substitutions
+	// below - see the identical comment in the method-call branch above for
+	// why (paserati#438 / noderati#3): without this, a substitution that's
+	// itself a call expression (e.g. tag`${makeValue()}` returned directly
+	// from a plain function) gets wrongly compiled as its own tail call,
+	// which replaces the current frame and returns straight out of
+	// makeValue() instead of actually invoking tag(...).
+	oldTailPos := c.inTailPosition
+	c.inTailPosition = false
 
 	// Non-method call (regular tagged template like tag`template`)
 	// Allocate contiguous block: function + [cookedStrings, ...subs]
@@ -2482,6 +2954,7 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 
 	// 1) Compile tag into funcBase
 	if _, err := c.compileNode(node.Tag, funcBase); err != nil {
+		c.inTailPosition = oldTailPos
 		return BadRegister, err
 	}
 
@@ -2510,9 +2983,11 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 	// 3) Compile substitutions into subsequent registers
 	for i, expr := range substitutions {
 		if _, err := c.compileNode(expr, funcBase+Register(2+i)); err != nil {
+			c.inTailPosition = oldTailPos
 			return BadRegister, err
 		}
 	}
+	c.inTailPosition = oldTailPos // Restore after tag and substitutions
 
 	// 4) Emit call: tag(cookedStrings, ...subs) (or tail call if in tail position)
 	// IMPORTANT: Do not reuse funcBase as the destination; use 'hint' only, leaving funcBase intact until after emit
@@ -2527,6 +3002,13 @@ func (c *Compiler) compileTaggedTemplate(node *parser.TaggedTemplateExpression, 
 
 // compileSpreadCallExpression handles function calls that contain spread syntax
 func (c *Compiler) compileSpreadCallExpression(node *parser.CallExpression, hint Register, tempRegs *[]Register) (Register, errors.PaseratiError) {
+	// There is no spread tail call, and nothing inside a spread call (callee,
+	// receiver, arguments) is in tail position: without this, the single
+	// spread method path compiled `return o.m(...mk())`'s inner mk() as an
+	// OpTailCall, which returned mk's array from the enclosing function.
+	oldTailPos := c.inTailPosition
+	c.inTailPosition = false
+	defer func() { c.inTailPosition = oldTailPos }()
 	// Check if this is the simple case: single spread argument with no regular args
 	isSingleSpread := len(node.Arguments) == 1
 	if isSingleSpread {
@@ -2547,6 +3029,48 @@ func (c *Compiler) compileSingleSpreadCall(node *parser.CallExpression, spreadEl
 	// Check if this is a method call
 	if memberExpr, isMethodCall := node.Function.(*parser.MemberExpression); isMethodCall {
 		// Method call with spread: obj.method(...args)
+
+		// Check if this is a super method call (super.method(...args))
+		if _, isSuperMethod := memberExpr.Object.(*parser.SuperExpression); isSuperMethod {
+			// 1. Load 'this' (for the this binding when calling the super method)
+			thisReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			c.emitLoadThis(thisReg, memberExpr.Token.Line)
+
+			// 2. Get the method from super using OpGetSuper/OpGetSuperComputed
+			funcReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, funcReg)
+			if computedKey, isComputed := memberExpr.Property.(*parser.ComputedPropertyName); isComputed {
+				propertyReg := c.regAlloc.Alloc()
+				*tempRegs = append(*tempRegs, propertyReg)
+				_, err := c.compileNode(computedKey.Expr, propertyReg)
+				if err != nil {
+					return BadRegister, err
+				}
+				c.chunk.WriteOpCode(vm.OpGetSuperComputed, memberExpr.Token.Line)
+				c.chunk.EmitByte(byte(funcReg))
+				c.chunk.EmitByte(byte(propertyReg))
+			} else {
+				propertyName := c.extractPropertyName(memberExpr.Property)
+				nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
+				c.chunk.WriteOpCode(vm.OpGetSuper, memberExpr.Token.Line)
+				c.chunk.EmitByte(byte(funcReg))
+				c.chunk.WriteUint16(nameConstIdx)
+			}
+
+			// 3. Compile the spread argument (array to spread)
+			spreadArgReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, spreadArgReg)
+			_, err := c.compileNode(spreadElement.Argument, spreadArgReg)
+			if err != nil {
+				return BadRegister, err
+			}
+
+			// 4. Emit OpSpreadCallMethod with the real 'this' binding
+			c.emitSpreadCallMethod(hint, funcReg, thisReg, spreadArgReg, node.Token.Line)
+
+			return hint, nil
+		}
 
 		// 1. Compile the object part (this value)
 		thisReg := c.regAlloc.Alloc()
@@ -2572,6 +3096,60 @@ func (c *Compiler) compileSingleSpreadCall(node *parser.CallExpression, spreadEl
 		}
 
 		// 4. Emit OpSpreadCallMethod
+		c.emitSpreadCallMethod(hint, funcReg, thisReg, spreadArgReg, node.Token.Line)
+
+		return hint, nil
+	} else if indexExpr, isIndexCall := node.Function.(*parser.IndexExpression); isIndexCall {
+		// Computed method call with spread: obj[key](...args) or super[key](...args)
+
+		var thisReg Register
+		funcReg := c.regAlloc.Alloc()
+		*tempRegs = append(*tempRegs, funcReg)
+
+		if _, isSuperIndex := indexExpr.Left.(*parser.SuperExpression); isSuperIndex {
+			// super[key](...args): 'this' is the actual instance, method comes from super
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			c.emitLoadThis(thisReg, indexExpr.Token.Line)
+
+			propertyReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, propertyReg)
+			_, err := c.compileNode(indexExpr.Index, propertyReg)
+			if err != nil {
+				return BadRegister, err
+			}
+			c.chunk.WriteOpCode(vm.OpGetSuperComputed, indexExpr.Token.Line)
+			c.chunk.EmitByte(byte(funcReg))
+			c.chunk.EmitByte(byte(propertyReg))
+		} else {
+			// Preserve 'this' binding: obj[key](...args)
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			_, err := c.compileNode(indexExpr.Left, thisReg)
+			if err != nil {
+				return BadRegister, err
+			}
+
+			propertyReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, propertyReg)
+			_, err = c.compileNode(indexExpr.Index, propertyReg)
+			if err != nil {
+				return BadRegister, err
+			}
+			c.chunk.WriteOpCode(vm.OpGetIndex, indexExpr.Token.Line)
+			c.chunk.EmitByte(byte(funcReg))
+			c.chunk.EmitByte(byte(thisReg))
+			c.chunk.EmitByte(byte(propertyReg))
+		}
+
+		// Compile the spread argument (array to spread)
+		spreadArgReg := c.regAlloc.Alloc()
+		*tempRegs = append(*tempRegs, spreadArgReg)
+		_, err := c.compileNode(spreadElement.Argument, spreadArgReg)
+		if err != nil {
+			return BadRegister, err
+		}
+
 		c.emitSpreadCallMethod(hint, funcReg, thisReg, spreadArgReg, node.Token.Line)
 
 		return hint, nil
@@ -2622,19 +3200,85 @@ func (c *Compiler) compileMultiSpreadCall(node *parser.CallExpression, hint Regi
 	// Check if this is a method call
 	var thisReg Register = BadRegister
 	if memberExpr, isMethodCall := node.Function.(*parser.MemberExpression); isMethodCall {
-		// Method call: obj.method(args)
-		// Compile the object (this value)
-		thisReg = c.regAlloc.Alloc()
-		*tempRegs = append(*tempRegs, thisReg)
-		_, err := c.compileNode(memberExpr.Object, thisReg)
-		if err != nil {
-			return BadRegister, err
-		}
+		// Check if this is a super method call (super.method(args...))
+		if _, isSuperMethod := memberExpr.Object.(*parser.SuperExpression); isSuperMethod {
+			// Load 'this' (for the this binding when calling the super method)
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			c.emitLoadThis(thisReg, memberExpr.Token.Line)
 
-		// Compile the method function
-		propertyName := c.extractPropertyName(memberExpr.Property)
-		nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
-		c.emitGetProp(funcReg, thisReg, nameConstIdx, line)
+			// Get the method from super using OpGetSuper/OpGetSuperComputed
+			if computedKey, isComputed := memberExpr.Property.(*parser.ComputedPropertyName); isComputed {
+				propertyReg := c.regAlloc.Alloc()
+				*tempRegs = append(*tempRegs, propertyReg)
+				_, err := c.compileNode(computedKey.Expr, propertyReg)
+				if err != nil {
+					c.inTailPosition = oldTailPos
+					return BadRegister, err
+				}
+				c.chunk.WriteOpCode(vm.OpGetSuperComputed, memberExpr.Token.Line)
+				c.chunk.EmitByte(byte(funcReg))
+				c.chunk.EmitByte(byte(propertyReg))
+			} else {
+				propertyName := c.extractPropertyName(memberExpr.Property)
+				nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
+				c.chunk.WriteOpCode(vm.OpGetSuper, memberExpr.Token.Line)
+				c.chunk.EmitByte(byte(funcReg))
+				c.chunk.WriteUint16(nameConstIdx)
+			}
+		} else {
+			// Method call: obj.method(args)
+			// Compile the object (this value)
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			_, err := c.compileNode(memberExpr.Object, thisReg)
+			if err != nil {
+				return BadRegister, err
+			}
+
+			// Compile the method function
+			propertyName := c.extractPropertyName(memberExpr.Property)
+			nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
+			c.emitGetProp(funcReg, thisReg, nameConstIdx, line)
+		}
+	} else if indexExpr, isIndexCall := node.Function.(*parser.IndexExpression); isIndexCall {
+		// Computed method call: obj[key](args) or super[key](args)
+		if _, isSuperIndex := indexExpr.Left.(*parser.SuperExpression); isSuperIndex {
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			c.emitLoadThis(thisReg, indexExpr.Token.Line)
+
+			propertyReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, propertyReg)
+			_, err := c.compileNode(indexExpr.Index, propertyReg)
+			if err != nil {
+				c.inTailPosition = oldTailPos
+				return BadRegister, err
+			}
+			c.chunk.WriteOpCode(vm.OpGetSuperComputed, indexExpr.Token.Line)
+			c.chunk.EmitByte(byte(funcReg))
+			c.chunk.EmitByte(byte(propertyReg))
+		} else {
+			thisReg = c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, thisReg)
+			_, err := c.compileNode(indexExpr.Left, thisReg)
+			if err != nil {
+				c.inTailPosition = oldTailPos
+				return BadRegister, err
+			}
+
+			propertyReg := c.regAlloc.Alloc()
+			*tempRegs = append(*tempRegs, propertyReg)
+			_, err = c.compileNode(indexExpr.Index, propertyReg)
+			if err != nil {
+				c.inTailPosition = oldTailPos
+				return BadRegister, err
+			}
+			c.chunk.WriteOpCode(vm.OpGetIndex, indexExpr.Token.Line)
+			c.chunk.EmitByte(byte(funcReg))
+			c.chunk.EmitByte(byte(thisReg))
+			c.chunk.EmitByte(byte(propertyReg))
+		}
 	} else {
 		// Regular function call
 		_, err := c.compileNode(node.Function, funcReg)
@@ -2671,6 +3315,80 @@ func (c *Compiler) compileMultiSpreadCall(node *parser.CallExpression, hint Regi
 		c.emitSpreadCall(hint, funcReg, arrayReg, line)
 	}
 
+	return hint, nil
+}
+
+// compileCallArgOverflow compiles a plain (non-spread) function call whose
+// "funcReg + arguments" block is too large for a single contiguous register
+// run to hold (issue #455 follow-up). The register file is hard-capped at
+// 255 addressable slots (Register is a uint8; see regalloc.go's
+// registerLimit), so once a call site's argument count - on top of whatever
+// registers the enclosing function already has live - approaches that
+// budget, AllocContiguous can no longer find room for the block, even
+// though before this fix that was fatal to compiling the call at all.
+//
+// The fix reuses two pieces of machinery that already exist for exactly
+// this kind of overflow:
+//   - compileArrayLiteral's "large literal" path (compile_literal.go)
+//     builds an array without ever needing all N element registers live at
+//     once: it pre-allocates the array on the heap via OpAllocArray and
+//     fills it in small contiguous chunks (falling back to one-by-one via
+//     OpArrayCopy when even a chunk can't get contiguous registers).
+//   - OpSpreadCall's VM handler (extractSpreadArguments) turns that heap
+//     array into a plain Go slice with no register-count limit at all;
+//     prepareCall then copies it into the callee's new frame the same way
+//     it would any other argument slice.
+//
+// Together these move the argument list off the register file entirely for
+// the call, so no new opcode is needed - this is the same strategy
+// compileMultiSpreadCall already uses for calls with `...spread` arguments,
+// applied here to a plain, spread-free argument list instead.
+//
+// Two behaviors the normal OpCall path supports are intentionally not
+// emulated here:
+//   - Tail-call optimization: there is no OpSpreadTailCall, so a call that
+//     would otherwise be compiled as a tail call is emitted as a plain
+//     (non-tail) OpSpreadCall instead. This only affects calls that could
+//     not compile at all before this change, so it's a strict improvement,
+//     not a regression.
+//   - with-context identifier calls (OpCallFromWithContext): the caller
+//     (compileCallExpression) does not route those here, leaving them on
+//     the original AllocContiguous path and its pre-existing
+//     register-exhaustion-becomes-a-compile-error behavior, rather than
+//     silently changing 'this' resolution semantics inside a with block.
+func (c *Compiler) compileCallArgOverflow(node *parser.CallExpression, hint Register, tempRegs *[]Register) (Register, errors.PaseratiError) {
+	line := node.Token.Line
+
+	// NOTE: Clear tail position when compiling the callee AND arguments,
+	// as they are NOT in tail position - only the result of THIS call can
+	// be (see the identical comment on the normal path above).
+	oldTailPos := c.inTailPosition
+	c.inTailPosition = false
+
+	funcReg := c.regAlloc.Alloc()
+	*tempRegs = append(*tempRegs, funcReg)
+	if _, err := c.compileNode(node.Function, funcReg); err != nil {
+		c.inTailPosition = oldTailPos
+		return BadRegister, err
+	}
+
+	// Build an array containing all (spread-free - hasSpreadArgument was
+	// already checked before compileCallExpression ever reaches this point)
+	// arguments, using the same chunked machinery a large array literal
+	// uses.
+	arrayReg := c.regAlloc.Alloc()
+	*tempRegs = append(*tempRegs, arrayReg)
+	arrayLiteral := &parser.ArrayLiteral{
+		Elements: node.Arguments,
+		Token:    node.Token,
+	}
+	_, err := c.compileArrayLiteral(arrayLiteral, arrayReg)
+	c.inTailPosition = oldTailPos // Restore after callee and arguments are compiled
+	if err != nil {
+		return BadRegister, err
+	}
+
+	c.emitSpreadCall(hint, funcReg, arrayReg, line)
 	return hint, nil
 }
 
@@ -2711,40 +3429,35 @@ func (c *Compiler) compileIfExpression(node *parser.IfExpression, hint Register)
 				anchor = len(c.chunk.Code)
 			}
 			// Compute and write offset
-			op := vm.OpCode(c.chunk.Code[jumpIfFalsePos])
-			operandStartPos := jumpIfFalsePos + 1
-			if op == vm.OpJumpIfFalse || op == vm.OpJumpIfUndefined || op == vm.OpJumpIfNull || op == vm.OpJumpIfNullish {
-				operandStartPos = jumpIfFalsePos + 2 // skip register byte
-			}
-			jumpInstructionEndPos := operandStartPos + 2
-			offset := anchor - jumpInstructionEndPos
-			c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)
-			c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF)
+			c.patchJumpToTarget(jumpIfFalsePos, anchor)
 			patchedIfFalse = true
-			debugPrintf("[IfExpr][defer] Patched OpJumpIfFalse at pos=%d to anchor=%d (offset=%d)", jumpIfFalsePos, anchor, offset)
+			debugPrintf("[IfExpr][defer] Patched OpJumpIfFalse at pos=%d to anchor=%d", jumpIfFalsePos, anchor)
 		}
 		if hasElse && jumpElsePos >= 0 && !patchedElseJump {
 			// Patch else-jump to end of else (current end)
-			oprandPos := jumpElsePos + 1
-			jumpInstructionEndPos := oprandPos + 2
-			offset := len(c.chunk.Code) - jumpInstructionEndPos
-			c.chunk.Code[oprandPos] = byte(int16(offset) >> 8)
-			c.chunk.Code[oprandPos+1] = byte(int16(offset) & 0xFF)
+			c.patchJump(jumpElsePos)
 			patchedElseJump = true
-			debugPrintf("[IfExpr][defer] Patched OpJump (over else) at pos=%d to end (offset=%d)", jumpElsePos, offset)
+			debugPrintf("[IfExpr][defer] Patched OpJump (over else) at pos=%d to end", jumpElsePos)
 		}
 	}()
-	// Manage temporary registers with automatic cleanup
-	var tempRegs []Register
+	// conditionReg is freed immediately after its one use (the conditional
+	// jump below), not deferred to this function's own return, so a deeply
+	// nested if-statement doesn't hold it live for the entire nested chain
+	// underneath it - see paserati#426, where 150+ nested ifs exhausted the
+	// 255-register budget this way even though conditionReg is dead well
+	// before the function returns. condFreed guards the fallback defer (for
+	// the early-return error path below, before the jump is even emitted)
+	// against double-freeing a register that was already freed and possibly
+	// reallocated to something else.
+	conditionReg := c.regAlloc.Alloc()
+	condFreed := false
 	defer func() {
-		for _, reg := range tempRegs {
-			c.regAlloc.Free(reg)
+		if !condFreed {
+			c.regAlloc.Free(conditionReg)
 		}
 	}()
 
 	// 1. Compile the condition
-	conditionReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, conditionReg)
 	_, err := c.compileNode(node.Condition, conditionReg)
 	if err != nil {
 		return BadRegister, err
@@ -2763,21 +3476,30 @@ func (c *Compiler) compileIfExpression(node *parser.IfExpression, hint Register)
 	debugPrintf("[IfExpr] Before OpJumpIfFalse emit: codeLen=%d", len(c.chunk.Code))
 	jumpIfFalsePos = c.emitPlaceholderJump(vm.OpJumpIfFalse, conditionReg, node.Token.Line)
 	debugPrintf("[IfExpr] Emitted OpJumpIfFalse at pos=%d; codeLen now=%d", jumpIfFalsePos, len(c.chunk.Code))
+	// conditionReg's only use was as the jump's operand above - free it now
+	// rather than holding it live through the (possibly deeply nested)
+	// consequence/alternative below.
+	c.regAlloc.Free(conditionReg)
+	condFreed = true
 
-	// 3. Compile the consequence block
-	// Allocate temporary register for consequence compilation and initialize to undefined.
-	// This is important for break/continue inside the block - they copy hint to the loop's
-	// completion register, so hint must have a defined value (undefined if no prior statement).
-	consequenceReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, consequenceReg)
-	c.emitLoadUndefined(consequenceReg, node.Token.Line)
-	consResult, err := c.compileNode(node.Consequence, consequenceReg)
+	// 3. Compile the consequence block directly into hint, rather than into a
+	// separate scratch register that gets copied to hint afterward. hint was
+	// already pre-initialized to undefined above (or is BadRegister, meaning
+	// the caller has no use for a completion value at all - the
+	// overwhelmingly common case for an if-statement not in tail/completion
+	// position), so if the consequence itself produces no completion value,
+	// hint correctly keeps holding that default - exactly the same contract
+	// the old "compile into a scratch register, then conditionally copy to
+	// hint" two-step provided, just without the scratch register. That
+	// register had to stay live for the *entire* nested compilation (a
+	// further-nested if writes into it in turn), so a chain of N nested
+	// if-statements previously pinned N live registers simultaneously for a
+	// value that was always going to end up equal to hint anyway. See
+	// paserati#426 (150+ nested ifs exhausting the 255-register budget at
+	// ~1-2 registers held per nesting level for no reason).
+	_, err = c.compileNode(node.Consequence, hint)
 	if err != nil {
 		return BadRegister, err
-	}
-	// If consequence produced a value, copy it to hint
-	if hint != BadRegister && consResult != BadRegister {
-		c.emitMove(hint, consequenceReg, node.Token.Line)
 	}
 	// Dump disassembly after consequence compilation, before any patching
 	if debugCompiler {
@@ -2803,19 +3525,11 @@ func (c *Compiler) compileIfExpression(node *parser.IfExpression, hint Register)
 			debugPrintf("[IfExpr] Disassembly after patchJumpIfFalse (else path entry):\n%s", c.chunk.DisassembleChunk("<if-else-entry>"))
 		}
 
-		// 6a. Compile the alternative block
-		// Allocate temporary register for alternative compilation and initialize to undefined.
-		// This is important for break/continue inside the block.
-		alternativeReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, alternativeReg)
-		c.emitLoadUndefined(alternativeReg, node.Token.Line)
-		altResult, err := c.compileNode(node.Alternative, alternativeReg)
+		// 6a. Compile the alternative block directly into hint - same
+		// rationale as the consequence above (paserati#426).
+		_, err := c.compileNode(node.Alternative, hint)
 		if err != nil {
 			return BadRegister, err
-		}
-		// If alternative produced a value, copy it to hint
-		if hint != BadRegister && altResult != BadRegister {
-			c.emitMove(hint, alternativeReg, node.Token.Line)
 		}
 
 		// 7a. Backpatch the OpJump to jump *here* (end of else block)
@@ -2846,96 +3560,25 @@ func (c *Compiler) compileIfExpression(node *parser.IfExpression, hint Register)
 	return BadRegister, nil
 }
 
-// Helper function to determine total argument count for NewExpression including optional parameters
+// determineTotalArgCountForNew is the `new` expression counterpart of
+// determineTotalArgCount - see that function's comment for why it no
+// longer pads the count up to the constructor's declared parameter count
+// for omitted trailing optional parameters. OpNew's own constructor-frame
+// setup (pkg/vm/vm.go, the "Copy fixed arguments (up to Arity)" loop)
+// already independently fills every declared parameter register up to
+// Arity with Undefined regardless of the real argument count, so the
+// padding here was equally redundant and had the same
+// arguments.length-corrupting effect.
 func (c *Compiler) determineTotalArgCountForNew(node *parser.NewExpression) int {
-	// Calculate effective argument count, expanding spread elements
-	providedArgCount := c.calculateEffectiveArgCount(node.Arguments)
-
-	// Get constructor type to check for optional parameters
-	constructorType := node.Constructor.GetComputedType()
-	var expectedParamCount int
-	var optionalParams []bool
-
-	if constructorType != nil {
-		if objType, ok := constructorType.(*types.ObjectType); ok && objType.IsConstructable() && len(objType.ConstructSignatures) > 0 {
-			// For constructors, use construct signatures instead of call signatures
-			sig := objType.ConstructSignatures[0] // Default to first signature
-			bestMatch := sig
-			bestScore := -1
-
-			for _, candidateSig := range objType.ConstructSignatures {
-				score := 0
-				// Prefer exact parameter count match
-				if len(candidateSig.ParameterTypes) == providedArgCount {
-					score += 10
-				}
-				// Or compatible with optional parameters
-				requiredParams := 0
-				for i, isOptional := range candidateSig.OptionalParams {
-					if i < len(candidateSig.ParameterTypes) && !isOptional {
-						requiredParams++
-					}
-				}
-				if providedArgCount >= requiredParams && providedArgCount <= len(candidateSig.ParameterTypes) {
-					score += 5
-				}
-
-				if score > bestScore {
-					bestScore = score
-					bestMatch = candidateSig
-				}
-			}
-
-			expectedParamCount = len(bestMatch.ParameterTypes)
-			optionalParams = bestMatch.OptionalParams
-		}
-	}
-
-	// Determine final argument count (provided args + undefined padding for optional params)
-	finalArgCount := providedArgCount
-	if len(optionalParams) == expectedParamCount && providedArgCount < expectedParamCount {
-		// Count how many optional parameters we need to pad
-		for i := providedArgCount; i < expectedParamCount; i++ {
-			if i < len(optionalParams) && optionalParams[i] {
-				finalArgCount++
-			} else {
-				break // Stop at first required parameter
-			}
-		}
-	}
-
-	return finalArgCount
+	return c.calculateEffectiveArgCount(node.Arguments)
 }
 
-// Helper function to compile arguments for NewExpression with optional parameter handling
+// compileArgumentsWithOptionalHandlingForNew compiles `new` expression
+// arguments - see determineTotalArgCountForNew for why it no longer pads
+// the count for omitted trailing optional constructor parameters.
 func (c *Compiler) compileArgumentsWithOptionalHandlingForNew(node *parser.NewExpression, firstArgReg Register) ([]Register, int, errors.PaseratiError) {
-	// Get constructor type information for optional parameter analysis
-	constructorType := node.Constructor.GetComputedType()
-	var expectedParamCount int
-	var optionalParams []bool
-
-	if constructorType != nil {
-		if objType, ok := constructorType.(*types.ObjectType); ok && objType.IsConstructable() && len(objType.ConstructSignatures) > 0 {
-			sig := objType.ConstructSignatures[0] // Use first construct signature for now
-			expectedParamCount = len(sig.ParameterTypes)
-			optionalParams = sig.OptionalParams
-		}
-	}
-
-	// Determine final argument count (with padding for optional parameters)
 	providedArgCount := len(node.Arguments)
 	finalArgCount := providedArgCount
-
-	if len(optionalParams) == expectedParamCount && providedArgCount < expectedParamCount {
-		// Count how many optional parameters we need to pad
-		for i := providedArgCount; i < expectedParamCount; i++ {
-			if i < len(optionalParams) && optionalParams[i] {
-				finalArgCount++
-			} else {
-				break // Stop at first required parameter
-			}
-		}
-	}
 
 	// Ensure argument registers exist (same fix as compileArgumentsWithOptionalHandling)
 	if finalArgCount > 0 {
@@ -2968,12 +3611,6 @@ func (c *Compiler) compileArgumentsWithOptionalHandlingForNew(node *parser.NewEx
 				return nil, 0, err
 			}
 		}
-	}
-
-	// Pad missing optional parameters with undefined
-	for i := providedArgCount; i < finalArgCount; i++ {
-		targetReg := argRegs[i]
-		c.emitLoadUndefined(targetReg, node.Token.Line)
 	}
 
 	return argRegs, finalArgCount, nil
@@ -3203,7 +3840,7 @@ func (c *Compiler) compileSuperConstructorCall(node *parser.CallExpression, hint
 	*tempRegs = append(*tempRegs, superConstructorReg)
 	c.emitGetSuperConstructor(superConstructorReg, node.Token.Line)
 
-	// Determine total argument count including optional parameters
+	// Determine total argument count
 	totalArgCount := c.determineTotalArgCount(node)
 
 	// Allocate contiguous registers for the call: [function, arg1, arg2, ...]
@@ -3232,6 +3869,13 @@ func (c *Compiler) compileSuperConstructorCall(node *parser.CallExpression, hint
 
 	// Update 'this' to be the newly created instance
 	c.emitSetThis(resultReg, node.Token.Line)
+
+	// Per spec, instance field initializers run as part of evaluating the
+	// SuperCall itself, immediately once 'this' is bound - not at some fixed
+	// point relative to the statement super() happens to sit in. See #504.
+	if err := c.emitPendingFieldInitializers(node.Token.Line); err != nil {
+		return BadRegister, err
+	}
 
 	// Now load the current 'this' (which may have been updated) into hint
 	c.emitLoadThis(hint, node.Token.Line)
@@ -3291,10 +3935,38 @@ func (c *Compiler) compileSpreadSuperCall(node *parser.CallExpression, hint Regi
 	// Update 'this' to be the newly created instance
 	c.emitSetThis(resultReg, node.Token.Line)
 
+	// See the matching comment in compileSuperConstructorCall (#504).
+	if err := c.emitPendingFieldInitializers(node.Token.Line); err != nil {
+		return BadRegister, err
+	}
+
 	// Now load the current 'this' (which has been updated) into hint
 	c.emitLoadThis(hint, node.Token.Line)
 
 	return hint, nil
+}
+
+// emitPendingFieldInitializers compiles this constructor's pending derived-
+// class instance field/private-method/accessor initializers (see
+// pendingFieldInitStatements), if any, at the current position - called
+// right after a super()/super(...) call binds 'this' to the newly
+// constructed instance, wherever in the constructor body that call actually
+// is. A no-op when nothing is pending (a base class constructor, or a
+// derived class with no instance fields - the overwhelmingly common case).
+func (c *Compiler) emitPendingFieldInitializers(line int) errors.PaseratiError {
+	if len(c.pendingFieldInitStatements) == 0 {
+		return nil
+	}
+	// Reuse one scratch register across all of them, the same way a
+	// BlockStatement compiles its own statement list into a shared hint.
+	scratch := c.regAlloc.Alloc()
+	defer c.regAlloc.Free(scratch)
+	for _, stmt := range c.pendingFieldInitStatements {
+		if _, err := c.compileNode(stmt, scratch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // compileSpreadNewExpression compiles new Foo(...args) with spread arguments
@@ -3378,7 +4050,7 @@ func (c *Compiler) compileSuperMemberExpression(node *parser.MemberExpression, h
 	nameConstIdx := c.chunk.AddConstant(vm.String(propertyName))
 
 	c.chunk.WriteOpCode(vm.OpGetSuper, node.Token.Line)
-	c.chunk.EmitByte(byte(hint))     // Destination register
+	c.chunk.EmitByte(byte(hint))      // Destination register
 	c.chunk.WriteUint16(nameConstIdx) // Property name constant index
 
 	return hint, nil
@@ -3413,6 +4085,13 @@ func (c *Compiler) compileYieldExpression(node *parser.YieldExpression, hint Reg
 		valueReg = c.regAlloc.Alloc()
 		tempRegs = append(tempRegs, valueReg)
 		c.emitLoadUndefined(valueReg, node.Token.Line)
+	}
+
+	// In an async generator, `yield v` yields Await(v).
+	if c.isAsync && c.isGenerator {
+		c.emitOpCode(vm.OpAwait, node.Token.Line)
+		c.emitByte(byte(valueReg))
+		c.emitByte(byte(valueReg))
 	}
 
 	// 2. Emit OpYield instruction with both input and output registers
@@ -3469,8 +4148,11 @@ func (c *Compiler) compileYieldDelegation(node *parser.YieldExpression, hint Reg
 		return BadRegister, err
 	}
 
-	// 2. Get the Symbol.iterator or Symbol.asyncIterator method (depending on context)
-	// Per spec: async generators try asyncIterator first, fall back to iterator if undefined
+	if c.isAsync && c.isGenerator {
+		return c.compileAsyncYieldDelegation(iterableReg, hint, node.Token.Line), nil
+	}
+
+	// 2. Get the Symbol.iterator method
 	symbolObjReg := c.regAlloc.Alloc()
 	tempRegs = append(tempRegs, symbolObjReg)
 	symIdx := c.GetOrAssignGlobalIndex("Symbol")
@@ -3479,58 +4161,7 @@ func (c *Compiler) compileYieldDelegation(node *parser.YieldExpression, hint Reg
 	iteratorMethodReg := c.regAlloc.Alloc()
 	tempRegs = append(tempRegs, iteratorMethodReg)
 
-	if c.isAsync && c.isGenerator {
-		// Async generator: try asyncIterator, fall back to iterator
-		// asyncIteratorKey = Symbol.asyncIterator
-		asyncPropNameReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, asyncPropNameReg)
-		c.emitLoadNewConstant(asyncPropNameReg, vm.String("asyncIterator"), node.Token.Line)
-		asyncIteratorKeyReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, asyncIteratorKeyReg)
-		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-		c.emitByte(byte(asyncIteratorKeyReg))
-		c.emitByte(byte(symbolObjReg))
-		c.emitByte(byte(asyncPropNameReg))
-
-		// method = iterable[asyncIteratorKey]
-		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-		c.emitByte(byte(iteratorMethodReg))
-		c.emitByte(byte(iterableReg))
-		c.emitByte(byte(asyncIteratorKeyReg))
-
-		// if method === undefined, fall back to Symbol.iterator
-		checkReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, checkReg)
-		c.emitLoadUndefined(checkReg, node.Token.Line)
-		cmpReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, cmpReg)
-		c.emitOpCode(vm.OpEqual, node.Token.Line)
-		c.emitByte(byte(cmpReg))
-		c.emitByte(byte(iteratorMethodReg))
-		c.emitByte(byte(checkReg))
-
-		// Jump past fallback if asyncIterator was defined
-		skipFallbackJump := c.emitPlaceholderJump(vm.OpJumpIfFalse, cmpReg, node.Token.Line)
-
-		// Fallback: use Symbol.iterator
-		syncPropNameReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, syncPropNameReg)
-		c.emitLoadNewConstant(syncPropNameReg, vm.String("iterator"), node.Token.Line)
-		syncIteratorKeyReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, syncIteratorKeyReg)
-		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-		c.emitByte(byte(syncIteratorKeyReg))
-		c.emitByte(byte(symbolObjReg))
-		c.emitByte(byte(syncPropNameReg))
-
-		c.emitOpCode(vm.OpGetIndex, node.Token.Line)
-		c.emitByte(byte(iteratorMethodReg))
-		c.emitByte(byte(iterableReg))
-		c.emitByte(byte(syncIteratorKeyReg))
-
-		// Patch the jump
-		c.patchJump(skipFallbackJump)
-	} else {
+	{
 		// Sync generator: use Symbol.iterator
 		propNameReg := c.regAlloc.Alloc()
 		tempRegs = append(tempRegs, propNameReg)
@@ -3561,15 +4192,18 @@ func (c *Compiler) compileYieldDelegation(node *parser.YieldExpression, hint Reg
 	// 5. Loop: call iterator.next(sentValue) and yield the result
 	loopStart := len(c.chunk.Code)
 
-	// Get iterator.next method
-	nextMethodReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, nextMethodReg)
+	// Get iterator.next method. OpCallMethod reads its arguments from funcReg+1
+	// onwards, so the method register and the argument register MUST be
+	// adjacent. Two separate Alloc() calls do not guarantee that: Alloc() pops
+	// a LIFO free list, so once earlier statements in the generator have freed
+	// registers, the "argument" would be read from whatever stale value happens
+	// to live at nextMethodReg+1 (#267).
+	nextMethodReg := c.regAlloc.AllocContiguous(2)
+	argReg := nextMethodReg + 1
+	tempRegs = append(tempRegs, nextMethodReg, argReg)
 	nextConstIdx := c.chunk.AddConstant(vm.String("next"))
 	c.emitGetProp(nextMethodReg, iteratorReg, nextConstIdx, node.Token.Line)
 
-	// Allocate argument register for the call (must be nextMethodReg+1 per calling convention)
-	argReg := c.regAlloc.Alloc()
-	tempRegs = append(tempRegs, argReg)
 	// Copy sentValue into the argument register
 	c.emitOpCode(vm.OpMove, node.Token.Line)
 	c.emitByte(byte(argReg))
@@ -3580,17 +4214,6 @@ func (c *Compiler) compileYieldDelegation(node *parser.YieldExpression, hint Reg
 	resultReg := c.regAlloc.Alloc()
 	tempRegs = append(tempRegs, resultReg)
 	c.emitCallMethod(resultReg, nextMethodReg, iteratorReg, 1, node.Token.Line)
-
-	// For async generators: iterator.next() returns Promise<IteratorResult>
-	// We must await it per ECMAScript spec §27.6.3.8
-	if c.isAsync && c.isGenerator {
-		awaitedResultReg := c.regAlloc.Alloc()
-		tempRegs = append(tempRegs, awaitedResultReg)
-		c.emitOpCode(vm.OpAwait, node.Token.Line)
-		c.emitByte(byte(awaitedResultReg)) // Where to store awaited value
-		c.emitByte(byte(resultReg))        // Promise to await
-		resultReg = awaitedResultReg       // Use awaited result going forward
-	}
 
 	// Validate that iterator result is an object (required by ECMAScript spec)
 	// Per §27.5.3.7 step 7: If Type(innerResult) is not Object, throw a TypeError exception.
@@ -3622,11 +4245,7 @@ func (c *Compiler) compileYieldDelegation(node *parser.YieldExpression, hint Reg
 	c.emitByte(byte(iteratorReg))  // Delegated iterator for .return()/.throw() forwarding
 
 	// Jump back to loop start
-	c.emitOpCode(vm.OpJump, node.Token.Line)
-	// The jump offset is relative to the position AFTER the jump instruction
-	currentPos := len(c.chunk.Code) + 2 // Position after the 2-byte offset
-	jumpBackOffset := loopStart - currentPos
-	c.emitUint16(uint16(int16(jumpBackOffset)))
+	c.emitBackwardJump(loopStart, node.Token.Line)
 
 	// Done label: iterator is exhausted - patch the exit jump to come here
 	c.patchJump(exitLoopJump)
@@ -3697,8 +4316,11 @@ func (c *Compiler) compileOptionalIndexExpression(node *parser.OptionalIndexExpr
 	c.emitByte(byte(indexReg))       // Index register
 
 	// 5. Apply continuation chain if present
+	// Pass objectReg as the receiver for method calls in the continuation (e.g.,
+	// a?.[k]() needs `a` as `this`) - mirrors compileOptionalChainingExpression,
+	// which does the same for the dot-access form (a?.b()).
 	if node.Continuation != nil {
-		_, err := c.compileOptionalContinuation(node.Continuation, indexResultReg, hint, &tempRegs, node.Token.Line)
+		_, err := c.compileOptionalContinuationWithReceiver(node.Continuation, indexResultReg, objectReg, hint, &tempRegs, node.Token.Line)
 		if err != nil {
 			return BadRegister, err
 		}
@@ -3708,6 +4330,51 @@ func (c *Compiler) compileOptionalIndexExpression(node *parser.OptionalIndexExpr
 	c.patchJump(endJumpPos)
 
 	return hint, nil
+}
+
+// compileOptionalMethodCallArgs compiles the arguments of a method-style optional call
+// (i.e. one with a `this` binding: obj.method?.(...), obj[key]?.(...), super.method?.(...))
+// and emits the call itself. When any argument is a spread element, the arguments are
+// collected into an array at runtime and OpSpreadCallMethod is used - mirroring how
+// compileMultiSpreadCall handles the non-optional `obj.method(...args)` case; without this,
+// a spread argument here would either fail to compile (a *parser.SpreadElement isn't a plain
+// expression) or, in the array/index-callee shape, be silently mishandled.
+func (c *Compiler) compileOptionalMethodCallArgs(node *parser.OptionalCallExpression, methodReg, thisReg, callResultReg Register, tempRegs *[]Register, line int) errors.PaseratiError {
+	if c.hasSpreadArgument(node.Arguments) {
+		arrayReg := c.regAlloc.Alloc()
+		*tempRegs = append(*tempRegs, arrayReg)
+
+		arrayLiteral := &parser.ArrayLiteral{
+			Elements: node.Arguments,
+			Token:    node.Token,
+		}
+		_, err := c.compileArrayLiteral(arrayLiteral, arrayReg)
+		if err != nil {
+			return NewCompileError(node, "error compiling spread arguments in optional call expression").CausedBy(err)
+		}
+
+		c.emitSpreadCallMethod(callResultReg, methodReg, thisReg, arrayReg, line)
+		return nil
+	}
+
+	totalArgCount := len(node.Arguments)
+	blockSize := 1 + totalArgCount
+	funcCallReg := c.regAlloc.AllocContiguous(blockSize)
+	for i := 0; i < blockSize; i++ {
+		*tempRegs = append(*tempRegs, funcCallReg+Register(i))
+	}
+	c.emitMove(funcCallReg, methodReg, line)
+
+	for i, arg := range node.Arguments {
+		argReg := funcCallReg + Register(1+i)
+		_, err := c.compileNode(arg, argReg)
+		if err != nil {
+			return NewCompileError(arg, "error compiling argument in optional call expression").CausedBy(err)
+		}
+	}
+
+	c.emitCallMethod(callResultReg, funcCallReg, thisReg, byte(totalArgCount), line)
+	return nil
 }
 
 // compileOptionalCallExpression compiles optional function calls (e.g., func?.())
@@ -3758,32 +4425,14 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 			// Method is not null/undefined - do method call with this binding
 			c.patchJump(jumpToCallPos)
 
-			// 4. Allocate contiguous block for function + arguments
-			totalArgCount := len(node.Arguments)
-			blockSize := 1 + totalArgCount
-			funcCallReg := c.regAlloc.AllocContiguous(blockSize)
-			for i := 0; i < blockSize; i++ {
-				tempRegs = append(tempRegs, funcCallReg+Register(i))
-			}
-
-			// 5. Move method to call block
-			c.emitMove(funcCallReg, methodReg, node.Token.Line)
-
-			// 6. Compile arguments
-			for i, arg := range node.Arguments {
-				argReg := funcCallReg + Register(1+i)
-				_, err := c.compileNode(arg, argReg)
-				if err != nil {
-					c.inTailPosition = oldTailPos
-					return BadRegister, NewCompileError(arg, "error compiling argument in super optional call expression").CausedBy(err)
-				}
+			// 4. Compile arguments (spread-aware) and emit the call
+			if err := c.compileOptionalMethodCallArgs(node, methodReg, thisReg, hint, &tempRegs, node.Token.Line); err != nil {
+				c.inTailPosition = oldTailPos
+				return BadRegister, err
 			}
 			c.inTailPosition = oldTailPos
 
-			// 7. Emit method call with proper this binding
-			c.emitCallMethod(hint, funcCallReg, thisReg, byte(totalArgCount), node.Token.Line)
-
-			// 8. Patch end jump
+			// 5. Patch end jump
 			c.patchJump(endJumpPos)
 
 			return hint, nil
@@ -3828,32 +4477,14 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 			tempRegs = append(tempRegs, callResultReg)
 		}
 
-		// 4. Allocate contiguous block for function + arguments
-		totalArgCount := len(node.Arguments)
-		blockSize := 1 + totalArgCount
-		funcCallReg := c.regAlloc.AllocContiguous(blockSize)
-		for i := 0; i < blockSize; i++ {
-			tempRegs = append(tempRegs, funcCallReg+Register(i))
-		}
-
-		// 5. Move method to call block
-		c.emitMove(funcCallReg, methodReg, node.Token.Line)
-
-		// 6. Compile arguments
-		for i, arg := range node.Arguments {
-			argReg := funcCallReg + Register(1+i)
-			_, err := c.compileNode(arg, argReg)
-			if err != nil {
-				c.inTailPosition = oldTailPos
-				return BadRegister, NewCompileError(arg, "error compiling argument in optional call expression").CausedBy(err)
-			}
+		// 4. Compile arguments (spread-aware) and emit the call with proper this binding
+		if err := c.compileOptionalMethodCallArgs(node, methodReg, thisReg, callResultReg, &tempRegs, node.Token.Line); err != nil {
+			c.inTailPosition = oldTailPos
+			return BadRegister, err
 		}
 		c.inTailPosition = oldTailPos
 
-		// 7. Emit method call with proper this binding
-		c.emitCallMethod(callResultReg, funcCallReg, thisReg, byte(totalArgCount), node.Token.Line)
-
-		// 8. Apply continuation if present (e.g., the .c in obj.method?.().c)
+		// 5. Apply continuation if present (e.g., the .c in obj.method?.().c)
 		if node.Continuation != nil {
 			_, err := c.compileOptionalContinuation(node.Continuation, callResultReg, hint, &tempRegs, node.Token.Line)
 			if err != nil {
@@ -3861,7 +4492,7 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 			}
 		}
 
-		// 9. Patch end jump
+		// 6. Patch end jump
 		c.patchJump(endJumpPos)
 
 		return hint, nil
@@ -3911,32 +4542,14 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 		// Method is not null/undefined - do method call with this binding
 		c.patchJump(jumpToCallPos)
 
-		// 5. Allocate contiguous block for function + arguments
-		totalArgCount := len(node.Arguments)
-		blockSize := 1 + totalArgCount
-		funcCallReg := c.regAlloc.AllocContiguous(blockSize)
-		for i := 0; i < blockSize; i++ {
-			tempRegs = append(tempRegs, funcCallReg+Register(i))
-		}
-
-		// 6. Move method to call block
-		c.emitMove(funcCallReg, methodReg, node.Token.Line)
-
-		// 7. Compile arguments
-		for i, arg := range node.Arguments {
-			argReg := funcCallReg + Register(1+i)
-			_, err := c.compileNode(arg, argReg)
-			if err != nil {
-				c.inTailPosition = oldTailPos
-				return BadRegister, NewCompileError(arg, "error compiling argument in optional call expression").CausedBy(err)
-			}
+		// 5. Compile arguments (spread-aware) and emit the call with proper this binding
+		if err := c.compileOptionalMethodCallArgs(node, methodReg, thisReg, hint, &tempRegs, node.Token.Line); err != nil {
+			c.inTailPosition = oldTailPos
+			return BadRegister, err
 		}
 		c.inTailPosition = oldTailPos
 
-		// 8. Emit method call with proper this binding
-		c.emitCallMethod(hint, funcCallReg, thisReg, byte(totalArgCount), node.Token.Line)
-
-		// 9. Patch end jump
+		// 6. Patch end jump
 		c.patchJump(endJumpPos)
 
 		return hint, nil
@@ -3974,27 +4587,12 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 			tempRegs = append(tempRegs, callResultReg)
 		}
 
-		// 5. Method is not nullish - do the method call with this binding
-		totalArgCount := len(node.Arguments)
-		blockSize := 1 + totalArgCount
-		funcCallReg := c.regAlloc.AllocContiguous(blockSize)
-		for i := 0; i < blockSize; i++ {
-			tempRegs = append(tempRegs, funcCallReg+Register(i))
-		}
-
-		c.emitMove(funcCallReg, methodReg, node.Token.Line)
-
-		for i, arg := range node.Arguments {
-			argReg := funcCallReg + Register(1+i)
-			_, err := c.compileNode(arg, argReg)
-			if err != nil {
-				c.inTailPosition = oldTailPos
-				return BadRegister, NewCompileError(arg, "error compiling argument in optional call expression").CausedBy(err)
-			}
+		// 5. Method is not nullish - compile arguments (spread-aware) and call with this binding
+		if err := c.compileOptionalMethodCallArgs(node, methodReg, thisReg, callResultReg, &tempRegs, node.Token.Line); err != nil {
+			c.inTailPosition = oldTailPos
+			return BadRegister, err
 		}
 		c.inTailPosition = oldTailPos
-
-		c.emitCallMethod(callResultReg, funcCallReg, thisReg, byte(totalArgCount), node.Token.Line)
 
 		// Apply continuation if present (e.g., the .c in a?.b?.().c)
 		if node.Continuation != nil {
@@ -4121,6 +4719,12 @@ func (c *Compiler) compileOptionalCallExpression(node *parser.OptionalCallExpres
 func (c *Compiler) compileDirectEval(node *parser.CallExpression, hint Register, tempRegs *[]Register) (Register, errors.PaseratiError) {
 	line := node.Token.Line
 
+	// `eval` itself may be a binding a direct eval created (`eval("var eval
+	// = f")`); calling that is an ordinary call (compile_eval_env.go).
+	if res, handled, err := c.compileEvalCalleeFromEnv(node, hint); handled {
+		return res, err
+	}
+
 	// Mark that this function contains direct eval - needs scope descriptor
 	c.hasDirectEval = true
 	// If we're in a default parameter expression, mark it specially
@@ -4170,6 +4774,7 @@ func (c *Compiler) compileDirectEval(node *parser.CallExpression, hint Register,
 		c.emitByte(byte(zeroReg))      // index
 
 		// Emit OpDirectEval with the first element
+		c.recordEvalSiteLexicals()
 		c.chunk.WriteOpCode(vm.OpDirectEval, line)
 		c.chunk.EmitByte(byte(hint))
 		c.chunk.EmitByte(byte(codeReg))
@@ -4195,9 +4800,62 @@ func (c *Compiler) compileDirectEval(node *parser.CallExpression, hint Register,
 	}
 
 	// Emit OpDirectEval: result in hint, code string in codeReg
+	c.recordEvalSiteLexicals()
 	c.chunk.WriteOpCode(vm.OpDirectEval, line)
 	c.chunk.EmitByte(byte(hint))
 	c.chunk.EmitByte(byte(codeReg))
 
 	return hint, nil
+}
+
+// calleeDescription renders a callee the way V8's "is not a function"
+// message does: identifiers, `this` and dotted member chains as written,
+// anything else as "(intermediate value)". Empty when the result would be
+// unhelpfully long.
+func calleeDescription(expr parser.Expression) string {
+	var b strings.Builder
+	var walk func(e parser.Expression) bool
+	walk = func(e parser.Expression) bool {
+		switch n := e.(type) {
+		case *parser.Identifier:
+			b.WriteString(n.Value)
+		case *parser.ThisExpression:
+			b.WriteString("this")
+		case *parser.SuperExpression:
+			b.WriteString("super")
+		case *parser.MemberExpression:
+			if !walk(n.Object) {
+				return false
+			}
+			switch prop := n.Property.(type) {
+			case *parser.Identifier:
+				b.WriteString("." + prop.Value)
+			default:
+				return false
+			}
+		case *parser.IndexExpression:
+			if !walk(n.Left) {
+				return false
+			}
+			switch idx := n.Index.(type) {
+			case *parser.StringLiteral:
+				b.WriteString("." + idx.Value)
+			case *parser.Identifier:
+				b.WriteString("[" + idx.Value + "]")
+			case *parser.NumberLiteral:
+				b.WriteString(fmt.Sprintf("[%v]", idx.Value))
+			default:
+				b.WriteString("[...]")
+			}
+		case *parser.TypeAssertionExpression, *parser.NonNullExpression, *parser.SatisfiesExpression:
+			return walk(parser.UnwrapTypeAssertions(e))
+		default:
+			b.WriteString("(intermediate value)")
+		}
+		return true
+	}
+	if !walk(expr) || b.Len() > 80 {
+		return ""
+	}
+	return b.String()
 }

@@ -2,8 +2,10 @@ package vm
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/source"
 )
 
 // --- Exception State ---
@@ -42,11 +44,40 @@ func (vm *VM) findAllExceptionHandlers(pc int) []*ExceptionHandler {
 	return handlers
 }
 
+// findPendingHandler returns the first handler in exception-table order that
+// covers pc and is a finally block (or, when includeIterCleanup is set, an
+// iterator-cleanup block). It selects the same handler the
+// OpReturn/OpReturnUndefined/OpReturnFinally/OpHandlePending sites used to
+// pick, but without allocating a slice — this runs on every return, where the
+// common case is an empty table.
+//
+// Not a drop-in for every findAllExceptionHandlers caller: the generator-resume
+// path keeps the LAST covering finally and prefers a finally over an earlier
+// iterator-cleanup handler, which is not "first match". That site stays on
+// findAllExceptionHandlers deliberately.
+func (vm *VM) findPendingHandler(pc int, includeIterCleanup bool) *ExceptionHandler {
+	if vm.frameCount == 0 {
+		return nil
+	}
+	frame := &vm.frames[vm.frameCount-1]
+	if frame.closure == nil {
+		return nil
+	}
+	table := frame.closure.Fn.Chunk.ExceptionTable
+	for i := range table {
+		h := &table[i]
+		if pc >= h.TryStart && pc < h.TryEnd && (h.IsFinally || (includeIterCleanup && h.IsIteratorCleanup)) {
+			return h
+		}
+	}
+	return nil
+}
+
 // throwException initiates exception unwinding with the given value
 func (vm *VM) throwException(value Value) {
 	if debugExceptions {
 		fmt.Printf("[DEBUG exceptions.go] throwException called, exception=%s, frameCount=%d, unwinding=%v, crossedNative=%v\n",
-			value.ToString(), vm.frameCount, vm.unwinding, vm.unwindingCrossedNative)
+			value.Inspect(), vm.frameCount, vm.unwinding, vm.unwindingCrossedNative)
 	}
 	// Avoid double-throwing the same value in a single unwinding sequence
 	// EXCEPT when crossing native boundaries (unwindingCrossedNative=true)
@@ -63,17 +94,23 @@ func (vm *VM) throwException(value Value) {
 		vm.unwindingCrossedNative = false
 		// Capture throw location from current frame before unwinding starts
 		if vm.frameCount > 0 {
-			vm.lastThrowLine, vm.lastThrowFuncName = vm.getFrameLineInfo(&vm.frames[vm.frameCount-1])
-			vm.lastThrowColumn = 1 // Column tracking not implemented yet
+			vm.lastThrowLine, vm.lastThrowColumn, vm.lastThrowFuncName = vm.getFrameLineAndColumnInfo(&vm.frames[vm.frameCount-1])
+			// Capture the file too, not just the line. lastThrowLine is a line
+			// in the *throwing* frame's own source, which for a throw inside an
+			// imported module is not the entry script - reporting the one
+			// without the other made DisplayErrors quote that line number out
+			// of the wrong file (#148).
+			vm.lastThrowSource = frameSource(&vm.frames[vm.frameCount-1])
 		} else {
 			vm.lastThrowLine = 1
 			vm.lastThrowColumn = 1
 			vm.lastThrowFuncName = "<script>"
+			vm.lastThrowSource = nil
 		}
 	}
 	// If already unwinding, keep the flag and location (we're re-throwing after native propagation)
 
-	vm.currentException = value
+	vm.setException(value)
 	vm.unwinding = true
 	vm.lastThrownException = value
 
@@ -142,7 +179,15 @@ func (vm *VM) unwindException() bool {
 
 		// Look for handlers covering the current IP FIRST
 		// Even in direct call frames (generators/async), we want to handle exceptions within the frame
-		handlers := vm.findAllExceptionHandlers(frame.ip)
+		// frame.ip is the address of the NEXT instruction (a caller's return
+		// address, or just past the throwing op), so look up the byte that
+		// belongs to the faulting instruction. Using ip itself attributed a
+		// throw by the last instruction before a try to that try.
+		lookupPC := frame.ip
+		if lookupPC > 0 {
+			lookupPC--
+		}
+		handlers := vm.findAllExceptionHandlers(lookupPC)
 
 		if debugExceptions {
 			fmt.Printf("[DEBUG unwindException] Looking for handlers at IP %d, found %d handlers\n", frame.ip, len(handlers))
@@ -199,14 +244,41 @@ func (vm *VM) unwindException() bool {
 				return true // Stop here, let native code handle it
 			} else {
 				if debugExceptions {
-					fmt.Printf("[DEBUG unwindException] Hit native boundary at frame %d on RE-THROW PASS; continuing unwinding\n", vm.frameCount-1)
+					fmt.Printf("[DEBUG unwindException] Hit native boundary at frame %d on RE-THROW PASS; popping past it\n", vm.frameCount-1)
 				}
-				// On RE-THROW (already crossed native), don't stop - continue unwinding
+				// On RE-THROW (already crossed native once), pop past this boundary
+				// without stopping again. A native call is represented by either one
+				// frame (isDirectCall only - e.g. a generator prologue frame set up by
+				// executeGeneratorPrologue) or two (a sentinel frame plus the real
+				// closure frame marked isDirectCall right below it - e.g. every call
+				// made through executeUserFunctionSafe/executeUserFunctionWithNewTarget/
+				// the generator- and async-resume entry points). Only a sentinel frame
+				// unambiguously marks the true outer edge of its call region, so only
+				// popping past ONE resets the flag - giving the NEXT native boundary up
+				// the stack (a different, unrelated native caller) its own independent
+				// first chance to stop. Resetting on every isDirectCall frame instead
+				// would also reset while still inside a sentinel+isDirectCall pair
+				// (after popping the inner one but before reaching its own sentinel),
+				// wrongly granting a second "first chance" to a boundary that was
+				// already accounted for.
+				if frame.isSentinelFrame {
+					vm.unwindingCrossedNative = false
+				}
 			}
 		}
 
 		// fmt.Printf("[DEBUG] unwindException: No handler in frame %d, unwinding to caller\n", vm.frameCount-1)
-		// No handler in current frame and not a direct call boundary, unwind to caller
+		// No handler in current frame and not a direct call boundary, unwind to caller.
+		// Close the frame's open upvalues first, exactly as OpReturn does: a
+		// closure created inside this frame that escaped (stored on an outer
+		// variable, registered as a callback) still aliases this frame's
+		// register slots through them, and the handler frame we resume in -
+		// or the next call made from it - reuses those slots straight away.
+		// Skipping this made `let x = 1; h = () => x; throw ...` observe
+		// whatever the next function call wrote into x's slot.
+		if frame.openUpvalues != nil {
+			vm.closeFrameUpvalues(frame)
+		}
 		vm.frameCount--
 		// For register-based VM, just decrement frame count
 		// Register cleanup is handled by the frame management
@@ -215,6 +287,46 @@ func (vm *VM) unwindException() bool {
 	// fmt.Printf("[DEBUG] unwindException: No handler found in any frame\n")
 	// No handler found in any frame
 	return false
+}
+
+// reclaimUnwoundRegisters restores the register-directory invariant after
+// unwindException has popped one or more frames to reach a handler.
+//
+// unwindException's pop loop decrements vm.frameCount without giving back the
+// popped frames' register windows (doing it there risks double-counting against
+// the ad-hoc reclamation in the native-boundary error paths - see issue #61 /
+// the note in truncateFramesTo). Instead, once we've settled on the frame that
+// will actually resume bytecode execution, snap vm.regDir's cursor back to the
+// top of that frame's window. This only ever *lowers* the cursor (reclaiming
+// leaked windows); it never raises it, and it no-ops for frames whose
+// registers aren't carved from vm.regDir (sentinel/native).
+//
+// B4 note: this used to reconstruct the frame's window base via
+// `len(vm.registerStack) - cap(frame.registers)`, a pointer-arithmetic trick
+// that made sense for one flat backing array but has no equivalent once
+// storage is split across many separately-allocated blocks. regSlotBeforePush
+// (recorded at push time for exactly this kind of reclamation - see
+// checkRegWindowRelease) already carries the same information directly and
+// unambiguously, so this is simpler now, not just adapted.
+func (vm *VM) reclaimUnwoundRegisters() {
+	if vm.frameCount == 0 {
+		return
+	}
+	frame := &vm.frames[vm.frameCount-1]
+	if frame.closure == nil || frame.isSentinelFrame || frame.isNativeFrame {
+		return
+	}
+	if len(frame.registers) == 0 {
+		return
+	}
+	windowEnd := registerMark{
+		block:  frame.regWindowStart.block,
+		offset: frame.regWindowStart.offset + frame.allocatedRegSize,
+	}
+	cur := vm.regDir.mark()
+	if cur.block > windowEnd.block || (cur.block == windowEnd.block && cur.offset > windowEnd.offset) {
+		vm.regDir.popTo(windowEnd)
+	}
 }
 
 // handleCatchBlock transfers control to a catch block
@@ -239,8 +351,11 @@ func (vm *VM) handleCatchBlock(handler *ExceptionHandler) {
 		fmt.Printf("[DEBUG handleCatchBlock] Jumped to catch handler at PC %d\n", handler.HandlerPC)
 	}
 
+	// Reclaim register windows of any frames unwindException popped to get here.
+	vm.reclaimUnwoundRegisters()
+
 	// Clear exception state
-	vm.currentException = Null
+	vm.clearException()
 	vm.unwinding = false
 	vm.unwindingCrossedNative = false // NEW: Reset flag
 	// Only set handlerFound when we're inside a helper function call
@@ -264,7 +379,7 @@ func (vm *VM) handleFinallyBlock(handler *ExceptionHandler) {
 		vm.pendingValue = vm.currentException
 		// Temporarily clear unwinding so finally block executes normally
 		vm.unwinding = false
-		vm.currentException = Null
+		vm.clearException()
 	} else {
 		// fmt.Printf("[DEBUG] handleFinallyBlock: Not unwinding, just jumping to finally\n")
 	}
@@ -273,17 +388,33 @@ func (vm *VM) handleFinallyBlock(handler *ExceptionHandler) {
 	frame.ip = handler.HandlerPC
 	vm.finallyDepth++
 
+	// Reclaim register windows of any frames unwindException popped to get here.
+	vm.reclaimUnwoundRegisters()
+
 	// fmt.Printf("[DEBUG] handleFinallyBlock: Set IP to %d, finallyDepth=%d\n", handler.HandlerPC, vm.finallyDepth)
 
 	// Note: After the finally block executes, the main VM loop will
 	// check for pending actions and execute them appropriately.
 }
 
-// getFrameLineInfo extracts the line number from a frame at the current instruction position
-// Returns (line, functionName) where line is 1 if no info available
-func (vm *VM) getFrameLineInfo(frame *CallFrame) (int, string) {
+// frameSource returns the source file the frame's bytecode was compiled from,
+// or nil when the chunk has none (hand-assembled chunks, host-built functions).
+func frameSource(frame *CallFrame) *source.SourceFile {
+	if frame == nil || frame.closure == nil || frame.closure.Fn == nil || frame.closure.Fn.Chunk == nil {
+		return nil
+	}
+	return frame.closure.Fn.Chunk.Source
+}
+
+// getFrameLineAndColumnInfo extracts the line and column a frame's current
+// instruction position maps to (line, functionName) where line is 1 if no
+// info is available. The column comes from the chunk's sparse Columns table
+// (#153) at whichever offset actually supplied the line - approximate, like
+// runtimeError's frame-synthesized column, but real position data beats the
+// hardcoded column 1 a fresh throw used to report unconditionally.
+func (vm *VM) getFrameLineAndColumnInfo(frame *CallFrame) (int, int, string) {
 	if frame == nil || frame.closure == nil || frame.closure.Fn == nil {
-		return 1, "<script>"
+		return 1, 1, "<script>"
 	}
 
 	fn := frame.closure.Fn
@@ -293,26 +424,33 @@ func (vm *VM) getFrameLineInfo(frame *CallFrame) (int, string) {
 	}
 
 	if fn.Chunk == nil {
-		return 1, funcName
+		return 1, 1, funcName
 	}
 
 	chunk := fn.Chunk
 	// IP points to the NEXT instruction, error occurred at ip-1
 	instructionPos := frame.ip - 1
 
-	if instructionPos >= 0 && instructionPos < len(chunk.Lines) {
-		return chunk.GetLine(instructionPos), funcName
-	}
-	// Fallback to ip itself if ip-1 is invalid
-	if frame.ip >= 0 && frame.ip < len(chunk.Lines) {
-		return chunk.GetLine(frame.ip), funcName
-	}
-	// Last resort: first line in chunk
-	if len(chunk.Lines) > 0 {
-		return chunk.Lines[0], funcName
+	lineOffset := -1
+	line := 1
+	if instructionPos >= 0 && instructionPos < chunk.LineBytes() {
+		line, lineOffset = chunk.GetLine(instructionPos), instructionPos
+	} else if frame.ip >= 0 && frame.ip < chunk.LineBytes() {
+		// Fallback to ip itself if ip-1 is invalid
+		line, lineOffset = chunk.GetLine(frame.ip), frame.ip
+	} else if chunk.LineBytes() > 0 {
+		// Last resort: first line in chunk
+		line, lineOffset = chunk.GetLine(0), 0
 	}
 
-	return 1, funcName
+	column := 0
+	if lineOffset >= 0 {
+		column = chunk.GetColumn(lineOffset)
+	}
+	if column == 0 {
+		column = 1
+	}
+	return line, column, funcName
 }
 
 // handleUncaughtException handles uncaught exceptions by terminating execution
@@ -343,8 +481,8 @@ func (vm *VM) handleUncaughtException() {
 
 			// Check if this looks like an Error object (has name or message properties)
 			// First try to get name and message
-			nameVal, hasName := obj.GetOwn("name")
-			messageVal, hasMessage := obj.GetOwn("message")
+			nameVal, hasName := obj.Get("name")
+			messageVal, hasMessage := obj.Get("message")
 
 			if hasName || hasMessage {
 				// If we have name and/or message, format like Error.prototype.toString()
@@ -366,9 +504,7 @@ func (vm *VM) handleUncaughtException() {
 				}
 
 				// Try to get stack trace from Error object
-				if stackVal, hasStack := obj.GetOwn("stack"); hasStack {
-					stackTrace = stackVal.ToString()
-				}
+				stackTrace = vm.errorStackFramesForDisplay(obj)
 			} else {
 				displayStr = vm.currentException.ToString()
 			}
@@ -381,17 +517,33 @@ func (vm *VM) handleUncaughtException() {
 
 	// Add the uncaught exception as a runtime error (with stack trace if available)
 	// Format: "Uncaught exception: ErrorType: message" with proper location info
-	errorMsg := fmt.Sprintf("Uncaught exception: %s", displayStr)
+	prefix := "Uncaught exception"
+	if vm.unhandledRejectionPrefix != "" {
+		prefix = vm.unhandledRejectionPrefix
+		vm.unhandledRejectionPrefix = ""
+	}
+	errorMsg := fmt.Sprintf("%s: %s", prefix, displayStr)
 	if stackTrace != "" {
 		errorMsg += "\n" + stackTrace
 	}
+	if vm.cancelled.Load() {
+		// A builtin aborted by CheckCancelled throws on its way out; the host
+		// asked for a cancellation, so report that, the same as the
+		// dispatch loop's own check does.
+		errorMsg = errCancelled.Error()
+	}
 
 	// Create runtime error with actual line and function information
+	fileName := "<script>"
+	if vm.lastThrowSource != nil {
+		fileName = vm.lastThrowSource.DisplayPath()
+	}
 	runtimeErr := &errors.RuntimeError{
-		Position:     errors.Position{Line: line, Column: column, StartPos: 0, EndPos: 0},
+		Position:     errors.Position{Line: line, Column: column, StartPos: 0, EndPos: 0, Source: vm.lastThrowSource},
 		Msg:          errorMsg,
 		FunctionName: funcName,
-		FileName:     "<script>", // TODO: Add actual filename tracking
+		FileName:     fileName,
+		Thrown:       vm.currentException,
 	}
 	vm.errors = append(vm.errors, runtimeErr)
 
@@ -407,8 +559,8 @@ func (vm *VM) handleUncaughtException() {
 func (vm *VM) formatExceptionDisplay(exception Value) string {
 	if exception.IsObject() && exception.Type() == TypeObject {
 		obj := exception.AsPlainObject()
-		nameVal, hasName := obj.GetOwn("name")
-		messageVal, hasMessage := obj.GetOwn("message")
+		nameVal, hasName := obj.Get("name")
+		messageVal, hasMessage := obj.Get("message")
 
 		if hasName || hasMessage {
 			var name, message string
@@ -427,6 +579,27 @@ func (vm *VM) formatExceptionDisplay(exception Value) string {
 		}
 	}
 	return exception.ToString()
+}
+
+// FormatUncaughtCallError formats an error returned from Call/executeUserFunctionSafe
+// the same way a genuinely uncaught top-level exception is reported (see
+// handleUncaughtException). It exists for host callback dispatch sites - timers,
+// nextTick, and anything else invoking JS callbacks with no catching JS context
+// above them - that receive the thrown exception as a Go error rather than
+// having the VM's own unwind loop print it automatically.
+func (vm *VM) FormatUncaughtCallError(err error) string {
+	ee, ok := err.(ExceptionError)
+	if !ok {
+		return "Uncaught exception: " + err.Error()
+	}
+	exception := ee.GetExceptionValue()
+	msg := "Uncaught exception: " + vm.formatExceptionDisplay(exception)
+	if exception.IsObject() && exception.Type() == TypeObject {
+		if stackTrace := vm.errorStackFramesForDisplay(exception.AsPlainObject()); stackTrace != "" {
+			msg += "\n" + stackTrace
+		}
+	}
+	return msg
 }
 
 // --- OpThrow Implementation ---
@@ -466,27 +639,82 @@ type StackFrame struct {
 
 // CaptureStackTrace captures the current call stack and returns it as a formatted string
 func (vm *VM) CaptureStackTrace() string {
-	frames := vm.getStackFrames()
+	return vm.formatStackFrames(vm.getStackFrames())
+}
+
+// CaptureStackTraceExcluding captures the current call stack like CaptureStackTrace,
+// but - mirroring V8's Error.captureStackTrace(targetObject, constructorOpt) -
+// omits the frame for constructorOpt and every frame more recent than it (i.e.
+// everything from the top of the stack down through constructorOpt's own call).
+// If target is nil, or isn't found on the current stack at all, this behaves
+// exactly like CaptureStackTrace.
+func (vm *VM) CaptureStackTraceExcluding(target *FunctionObject) string {
+	return vm.formatStackFrames(vm.getStackFramesExcluding(target))
+}
+
+func (vm *VM) formatStackFrames(frames []StackFrame) string { return formatFrames(frames) }
+
+// formatFrames is formatStackFrames without a VM, for Value.Inspect.
+func formatFrames(frames []StackFrame) string {
 	if len(frames) == 0 {
 		return ""
 	}
 
-	result := ""
+	var b strings.Builder
 	for i, frame := range frames {
 		if i > 0 {
-			result += "\n"
+			b.WriteByte('\n')
 		}
-		result += fmt.Sprintf("    at %s (%s:%d:%d)", frame.FunctionName, frame.FileName, frame.Line, frame.Column)
+		fmt.Fprintf(&b, "    at %s (%s:%d:%d)", frame.FunctionName, frame.FileName, frame.Line, frame.Column)
 	}
-	return result
+	return b.String()
 }
 
 // getStackFrames extracts stack frame information from the current VM call stack
 func (vm *VM) getStackFrames() []StackFrame {
+	return vm.getStackFramesExcluding(nil)
+}
+
+// getStackFramesExcluding is getStackFrames, but starts collecting one frame
+// further out (older) than the most recent frame whose closure targets
+// `target` (see CaptureStackTraceExcluding) - i.e. target's own frame and
+// everything more recent than it (called from inside it, or after it but
+// before this capture) are omitted. Pass nil to skip nothing. If target
+// doesn't actually appear on the current stack, nothing is skipped -
+// matching V8, where passing a constructorOpt that was never called leaves
+// the trace untouched rather than swallowing it entirely.
+func (vm *VM) getStackFramesExcluding(target *FunctionObject) []StackFrame {
+	return vm.getStackFramesExcludingLimited(target, -1)
+}
+
+// getStackFramesExcludingLimited is getStackFramesExcluding, but stops once
+// `limit` frames have been collected (a negative limit means unlimited) -
+// letting Error.stackTraceLimit bound the walk itself on a deep call stack,
+// rather than walking every live frame just to discard all but the first
+// few afterward.
+func (vm *VM) getStackFramesExcludingLimited(target *FunctionObject, limit int) []StackFrame {
+	startIdx := vm.frameCount - 1
+	if target != nil {
+		for i := vm.frameCount - 1; i >= 0; i-- {
+			f := &vm.frames[i]
+			if f.isNativeFrame {
+				continue
+			}
+			if f.closure != nil && f.closure.Fn == target {
+				startIdx = i - 1
+				break
+			}
+		}
+	}
+
 	var frames []StackFrame
 
-	// Walk through all active frames
-	for i := vm.frameCount - 1; i >= 0; i-- {
+	// Walk through all active frames, starting below target's own frame (if found)
+	for i := startIdx; i >= 0; i-- {
+		if limit >= 0 && len(frames) >= limit {
+			break
+		}
+
 		frame := &vm.frames[i]
 
 		// Skip native frames - they don't have meaningful source location info
@@ -495,32 +723,15 @@ func (vm *VM) getStackFrames() []StackFrame {
 		}
 
 		if frame.closure != nil && frame.closure.Fn != nil {
-			fn := frame.closure.Fn
+			// Reuse the same line/column/name resolution used for thrown
+			// runtime errors, rather than the coarser (and in the filename's
+			// case, nonsensical - it wrapped the function name, not a path)
+			// logic this used to duplicate.
+			line, column, funcName := vm.getFrameLineAndColumnInfo(frame)
 
-			// Get function name
-			funcName := fn.Name
-			if funcName == "" {
-				funcName = "<anonymous>"
-			}
-
-			// Get current line number from chunk's line info
-			// IP points to the NEXT instruction, so use ip-1 for the current/error instruction
-			line := 1
-			column := 1
-			if fn.Chunk != nil {
-				instructionPos := frame.ip - 1
-				if instructionPos >= 0 && instructionPos < len(fn.Chunk.Lines) {
-					line = fn.Chunk.GetLine(instructionPos)
-				} else if frame.ip >= 0 && frame.ip < len(fn.Chunk.Lines) {
-					// Fallback to ip if ip-1 is invalid
-					line = fn.Chunk.GetLine(frame.ip)
-				}
-			}
-
-			// For now, use a placeholder filename - could be enhanced with source mapping
 			fileName := "<script>"
-			if funcName != "<script>" && funcName != "<anonymous>" {
-				fileName = "<" + funcName + ">"
+			if src := frameSource(frame); src != nil {
+				fileName = src.DisplayPath()
 			}
 
 			frames = append(frames, StackFrame{
@@ -533,4 +744,18 @@ func (vm *VM) getStackFrames() []StackFrame {
 	}
 
 	return frames
+}
+
+// setException records v as the in-flight exception. Presence is tracked by
+// hasException rather than by currentException's value, because JS code may
+// throw null or undefined (#566).
+func (vm *VM) setException(v Value) {
+	vm.currentException = v
+	vm.hasException = true
+}
+
+// clearException forgets the in-flight exception value.
+func (vm *VM) clearException() {
+	vm.currentException = Null
+	vm.hasException = false
 }

@@ -2,8 +2,15 @@ package checker
 
 import (
 	"fmt"
+	"maps"
+	"math/big"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 
+	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/lexer"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
@@ -20,6 +27,9 @@ func (c *Checker) checkTypeRefDefined(node parser.Expression) {
 	}
 	switch n := node.(type) {
 	case *parser.Identifier:
+		if n.Value == c.typeRefSelfName {
+			return
+		}
 		// Skip built-in primitive names and type parameters
 		if _, found := c.env.ResolveTypeParameter(n.Value); found {
 			return
@@ -36,10 +46,13 @@ func (c *Checker) checkTypeRefDefined(node parser.Expression) {
 			"null", "undefined", "object", "symbol", "bigint":
 			return
 		}
-		c.addError(n, fmt.Sprintf("Cannot find name '%s'.", n.Value))
+		c.addCannotFindTypeNameError(n, c.env, n.Value)
 	case *parser.GenericTypeRef:
-		// Check the base name
-		c.checkTypeRefDefined(n.Name)
+		// Check the base name. A qualified one (`core.T<X>`) names a member
+		// of its namespace, which resolving the reference checks.
+		if n.Qualifier == nil {
+			c.checkTypeRefDefined(n.Name)
+		}
 		// Check type arguments recursively
 		for _, arg := range n.TypeArguments {
 			c.checkTypeRefDefined(arg)
@@ -50,6 +63,345 @@ func (c *Checker) checkTypeRefDefined(node parser.Expression) {
 // resolveTypeAnnotation converts a parser node representing a type annotation
 // into a types.Type representation.
 func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
+	t := c.resolveTypeAnnotationNode(node)
+	if t != nil {
+		t = c.resolveDeferredTypeofIndex(t, false)
+	}
+	// Parts left deferred by an alias resolved before the classes it mentions
+	// are evaluated where the alias is used.
+	return c.settleType(t)
+}
+
+// settleType re-evaluates the parts of t that were deferred because their
+// inputs did not exist yet: aliases resolve in Pass 1, before classes are
+// filled in, so `ZodNumber["_output"]` met the empty class placeholder and
+// `ZodType extends ZodTypeAny ? ...` met no ZodType at all. The placeholders
+// are filled in place, so by the time a type is used these compute. It walks
+// unions, intersections, indexed accesses, conditionals and forward
+// references; object members are settled where they are read.
+func (c *Checker) settleType(t types.Type) types.Type {
+	return c.settleTypeDepth(t, 0)
+}
+
+func (c *Checker) settleTypeDepth(t types.Type, depth int) types.Type {
+	if t == nil || depth > 16 {
+		return t
+	}
+	switch tt := t.(type) {
+	case *types.IndexedAccessType:
+		obj := c.settleTypeDepth(tt.ObjectType, depth+1)
+		idx := c.settleTypeDepth(tt.IndexType, depth+1)
+		_, objIsParam := obj.(*types.TypeParameterType)
+		_, idxIsParam := idx.(*types.TypeParameterType)
+		if !objIsParam && !idxIsParam {
+			if resolved := c.computeIndexedAccessType(obj, idx); resolved != nil {
+				return c.settleTypeDepth(resolved, depth+1)
+			}
+		}
+		if obj != tt.ObjectType || idx != tt.IndexType {
+			return &types.IndexedAccessType{ObjectType: obj, IndexType: idx}
+		}
+	case *types.ConditionalType:
+		check := c.settleTypeDepth(tt.CheckType, depth+1)
+		ext := c.settleTypeDepth(tt.ExtendsType, depth+1)
+		if resolved := c.computeConditionalType(check, ext, tt.TrueType, tt.FalseType); resolved != nil {
+			if _, still := resolved.(*types.ConditionalType); !still {
+				return c.settleTypeDepth(resolved, depth+1)
+			}
+		}
+	case *types.GenericTypeAliasForwardReference:
+		if awaitsInference(tt) {
+			return t
+		}
+		if inst := c.instantiateAliasReference(tt); inst != nil {
+			return c.settleTypeDepth(inst, depth+1)
+		}
+	case *types.UnionType:
+		changed := false
+		members := make([]types.Type, len(tt.Types))
+		for i, m := range tt.Types {
+			members[i] = c.settleTypeDepth(m, depth+1)
+			changed = changed || members[i] != m
+		}
+		if changed {
+			return types.NewUnionType(members...)
+		}
+	case *types.IntersectionType:
+		changed := false
+		members := make([]types.Type, len(tt.Types))
+		for i, m := range tt.Types {
+			members[i] = c.settleTypeDepth(m, depth+1)
+			changed = changed || members[i] != m
+		}
+		if changed {
+			return types.NewIntersectionType(members...)
+		}
+	case *types.KeyofType:
+		if tof, ok := tt.OperandType.(*types.TypeofType); ok {
+			// `keyof typeof C` written before C was declared.
+			if r := c.resolveTypeofTypeIfNeeded(tof); r != types.Any {
+				if _, still := r.(*types.TypeofType); !still {
+					tt.OperandType = r // in place: signatures captured it
+					return c.computeKeyofType(r)
+				}
+			}
+			return t
+		}
+		// Stays a keyof, so a mapped type over it remains homomorphic.
+		if operand := c.settleTypeDepth(tt.OperandType, depth+1); operand != tt.OperandType {
+			return &types.KeyofType{OperandType: operand}
+		}
+	case *types.MappedType:
+		// The key set may be a deferred `{ ... }[keyof T]` (zod's requiredKeys).
+		if constraint := c.settleTypeDepth(tt.ConstraintType, depth+1); constraint != tt.ConstraintType {
+			cp := *tt
+			cp.ConstraintType = constraint
+			return &cp
+		}
+	case *types.ObjectType:
+		// Only properties that are themselves deferred are settled, so an
+		// ordinary (possibly recursive) class type is returned as is.
+		// Settling a member may settle the object again (tailwind's
+		// `backdropBlur: ThemeConfig['blur']` inside ThemeConfig): each
+		// round settles every member anew, exponentially, so an object is
+		// settled once at a time.
+		if c.settlingObjects[tt] {
+			return t
+		}
+		if c.settlingObjects == nil {
+			c.settlingObjects = map[*types.ObjectType]bool{}
+		}
+		c.settlingObjects[tt] = true
+		defer delete(c.settlingObjects, tt)
+		var settled map[string]types.Type
+		for _, name := range tt.PropertyNames() {
+			prop := tt.Props()[name]
+			// Forward references in members (`owner: OwnerList<T>`) resolve
+			// where they are read; copying a recursive interface to settle
+			// them would lose its identity.
+			if !isDeferredComputation(prop) {
+				continue
+			}
+			if np := c.settleTypeDepth(prop, depth+1); np != prop {
+				if settled == nil {
+					settled = map[string]types.Type{}
+				}
+				settled[name] = np
+			}
+		}
+		if settled != nil {
+			return cloneObjectTypeWithTypes(tt, func(p types.Type) types.Type {
+				for name, np := range settled {
+					if tt.Props()[name] == p {
+						return np
+					}
+				}
+				return p
+			})
+		}
+	}
+	return t
+}
+
+// reachesPending reports whether a class or interface placeholder not filled
+// in yet is reachable from t through members, base types, type arguments or
+// union and intersection members (a few levels deep).
+func reachesPending(t types.Type, depth int, seen map[types.Type]bool) bool {
+	if t == nil || depth > 4 {
+		return false
+	}
+	if seen == nil {
+		seen = map[types.Type]bool{}
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch tt := t.(type) {
+	case *types.ObjectType:
+		if tt.Pending {
+			return true
+		}
+		for _, p := range tt.Props() {
+			if reachesPending(p, depth+1, seen) {
+				return true
+			}
+		}
+		for _, b := range tt.Bases() {
+			if reachesPending(b, depth+1, seen) {
+				return true
+			}
+		}
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if reachesPending(m, depth+1, seen) {
+				return true
+			}
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if reachesPending(m, depth+1, seen) {
+				return true
+			}
+		}
+	case *types.ArrayType:
+		return reachesPending(tt.ElementType, depth+1, seen)
+	}
+	return false
+}
+
+// awaitsUndeclaredAlias reports whether t is an indexed access whose base
+// constraint indexes a generic its module has not declared yet (an import
+// cycle still declaring it): TRouter['_def']['_config'] reads
+// RootConfig<...>['$types'] until rootConfig.ts declares RootConfig.
+func (c *Checker) awaitsUndeclaredAlias(t types.Type) bool {
+	if _, ok := t.(*types.IndexedAccessType); !ok {
+		return false
+	}
+	base := c.baseConstraint(t, 0)
+	for {
+		ia, ok := base.(*types.IndexedAccessType)
+		if !ok {
+			break
+		}
+		base = ia.ObjectType
+	}
+	ref, ok := base.(*types.GenericTypeAliasForwardReference)
+	if ok && c.instantiateAliasReference(ref) == nil {
+		return true
+	}
+	// TConfig['EventSource'] whose TConfig extends an interface declared
+	// further down: the constraint is a placeholder until then.
+	obj := t
+	for {
+		ia, ok := obj.(*types.IndexedAccessType)
+		if !ok {
+			break
+		}
+		obj = ia.ObjectType
+	}
+	for depth := 0; depth < 8; depth++ {
+		tp, ok := obj.(*types.TypeParameterType)
+		if !ok || tp.Parameter == nil || tp.Parameter.Constraint == nil {
+			break
+		}
+		obj = tp.Parameter.Constraint
+	}
+	return reachesPending(obj, 0, nil)
+}
+
+// reachesUnresolvedTypeof reports whether t reaches a `typeof x` whose x has
+// no type yet (a const declared after the interface whose heritage names
+// `(typeof xs)[number]`): a check against t waits for it.
+func (c *Checker) reachesUnresolvedTypeof(t types.Type, depth int) bool {
+	if t == nil || depth > 6 {
+		return false
+	}
+	switch tt := t.(type) {
+	case *types.TypeofType:
+		_, unresolved := c.resolveTypeofTypeIfNeeded(tt).(*types.TypeofType)
+		return unresolved
+	case *types.IndexedAccessType:
+		return c.reachesUnresolvedTypeof(tt.ObjectType, depth+1) || c.reachesUnresolvedTypeof(tt.IndexType, depth+1)
+	case *types.KeyofType:
+		return c.reachesUnresolvedTypeof(tt.OperandType, depth+1)
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if c.reachesUnresolvedTypeof(m, depth+1) {
+				return true
+			}
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if c.reachesUnresolvedTypeof(m, depth+1) {
+				return true
+			}
+		}
+	case *types.ArrayType:
+		return c.reachesUnresolvedTypeof(tt.ElementType, depth+1)
+	}
+	return false
+}
+
+// mentionsUndeclared reports whether t refers to a class not filled in yet or
+// a generic the program declares later and that cannot be instantiated yet.
+func (c *Checker) mentionsUndeclared(t types.Type, depth int) bool {
+	if t == nil || depth > 8 {
+		return false
+	}
+	switch tt := t.(type) {
+	case *types.ObjectType:
+		return tt.Pending
+	case *types.GenericTypeAliasForwardReference:
+		if !c.declaredTypeNames[tt.AliasName] {
+			return false
+		}
+		_, isGeneric := c.lookupTypeNoPending(tt.AliasName).(*types.GenericType)
+		return !isGeneric
+	case *types.ParameterizedForwardReferenceType:
+		return true
+	case *types.IndexedAccessType:
+		return c.mentionsUndeclared(tt.ObjectType, depth+1) || c.mentionsUndeclared(tt.IndexType, depth+1)
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if c.mentionsUndeclared(m, depth+1) {
+				return true
+			}
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if c.mentionsUndeclared(m, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isDeferredComputation reports whether t holds an indexed access or a
+// conditional that settleType can evaluate later.
+func isDeferredComputation(t types.Type) bool {
+	switch tt := t.(type) {
+	case *types.IndexedAccessType, *types.ConditionalType:
+		return true
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if isDeferredComputation(m) {
+				return true
+			}
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if isDeferredComputation(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isDeferredType reports whether t is a type settleType can evaluate later.
+func isDeferredType(t types.Type) bool {
+	switch tt := t.(type) {
+	case *types.IndexedAccessType, *types.ConditionalType, *types.GenericTypeAliasForwardReference:
+		return true
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if isDeferredType(m) {
+				return true
+			}
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if isDeferredType(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Checker) resolveTypeAnnotationNode(node parser.Expression) types.Type {
 	if node == nil {
 		// No annotation provided, perhaps default to any or handle elsewhere?
 		// For now, returning nil might be okay, caller decides default.
@@ -61,6 +413,11 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 	case *parser.ThisExpression:
 		if c.currentThisType != nil {
 			return c.currentThisType
+		}
+		if c.currentClassInstanceType != nil {
+			// A member's declared type: `this` is the receiver's type,
+			// substituted where the member is read.
+			return &types.TypeParameterType{Parameter: types.PolymorphicThis}
 		}
 		return types.Any
 
@@ -76,6 +433,14 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 		// --- NEW: Check if this is a type parameter first ---
 		if typeParam, found := c.env.ResolveTypeParameter(node.Value); found {
 			debugPrintf("// [Checker resolveTypeAnno Ident] Resolved '%s' as type parameter\n", node.Value)
+			for _, own := range c.forbiddenTypeParams {
+				if own == typeParam {
+					// tsc's resolveName: a class's member key is outside the
+					// scope of the class's type parameters.
+					c.addErrorWithCode(node, errors.TS2467, "A computed property name cannot reference a type parameter from its containing type.")
+					return types.Any
+				}
+			}
 			return &types.TypeParameterType{Parameter: typeParam}
 		}
 
@@ -90,8 +455,13 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 			debugPrintf("// [Checker resolveTypeAnno Ident] Detected recursive reference to '%s', creating placeholder\n", node.Value)
 			// Create a placeholder type for forward reference
 			// This will be resolved later when the full type is available
+			env, name := c.env, node.Value
 			return &types.TypeAliasForwardReference{
-				AliasName: node.Value,
+				AliasName: name,
+				Resolve: func() types.Type {
+					t, _ := env.ResolveType(name)
+					return t
+				},
 			}
 		}
 
@@ -104,16 +474,19 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 			if genericType, ok := resolvedAlias.(*types.GenericType); ok {
 				debugPrintf("// [Checker resolveTypeAnno Ident] Found generic type '%s', instantiating with defaults\n", node.Value)
 				// Instantiate with no explicit type arguments - will use defaults
+				c.typeRefNode = node
 				return c.instantiateGenericType(genericType, []types.Type{}, []parser.Expression{})
 			}
-			return resolvedAlias
+			return c.settleAliasTypeofs(resolvedAlias)
 		}
 
 		// Special case: 'Object' (capital O) as a type annotation means the Object interface,
 		// not the Object constructor. The constructor is callable returning 'any', but in type
 		// position we want an empty object type so assignment checking works correctly.
 		if node.Value == "Object" {
-			return types.NewObjectType()
+			obj := types.NewObjectType()
+			obj.LibName = "Object"
+			return obj
 		}
 
 		// --- Check if this is a forward reference or constructor defined as a regular value ---
@@ -127,12 +500,16 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 
 			// Check if this is a constructor type (like Date, Array, String builtins)
 			if objType, ok := value.(*types.ObjectType); ok {
-				debugPrintf("// [Checker resolveTypeAnno Ident] '%s' is ObjectType, IsCallable: %v, IsConstructable: %v\n", node.Value, objType.IsCallable(), objType.IsConstructable())
+				if checkerDebug {
+					debugPrintf("// [Checker resolveTypeAnno Ident] '%s' is ObjectType, IsCallable: %v, IsConstructable: %v\n", node.Value, objType.IsCallable(), objType.IsConstructable())
+				}
 
 				// Check for construct signatures first (preferred for type annotations)
 				if objType.IsConstructable() {
 					constructSigs := objType.GetConstructSignatures()
-					debugPrintf("// [Checker resolveTypeAnno Ident] '%s' has %d construct signatures\n", node.Value, len(constructSigs))
+					if checkerDebug {
+						debugPrintf("// [Checker resolveTypeAnno Ident] '%s' has %d construct signatures\n", node.Value, len(constructSigs))
+					}
 					if len(constructSigs) > 0 {
 						returnType := constructSigs[0].ReturnType
 						debugPrintf("// [Checker resolveTypeAnno Ident] Found constructor type '%s', using return type: %T\n", node.Value, returnType)
@@ -143,7 +520,9 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				// Check for call signatures (for builtins that are callable as constructors)
 				if objType.IsCallable() {
 					callSigs := objType.GetCallSignatures()
-					debugPrintf("// [Checker resolveTypeAnno Ident] '%s' has %d call signatures\n", node.Value, len(callSigs))
+					if checkerDebug {
+						debugPrintf("// [Checker resolveTypeAnno Ident] '%s' has %d call signatures\n", node.Value, len(callSigs))
+					}
 					if len(callSigs) > 0 {
 						returnType := callSigs[0].ReturnType
 						debugPrintf("// [Checker resolveTypeAnno Ident] Found callable constructor type '%s', using return type: %T\n", node.Value, returnType)
@@ -165,6 +544,7 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 			if genericType, ok := resolvedAlias.(*types.GenericType); ok {
 				debugPrintf("// [Checker resolveTypeAnno Ident] Found generic type '%s', instantiating with defaults\n", node.Value)
 				// Instantiate with no explicit type arguments - will use defaults
+				c.typeRefNode = node
 				return c.instantiateGenericType(genericType, []types.Type{}, []parser.Expression{})
 			}
 
@@ -230,22 +610,53 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 			// 4. If neither alias, primitive, nor imported type, it's an unknown type name
 			debugPrintf("// [Checker resolveTypeAnno Ident] Primitive check failed for '%s', reporting error.\n", node.Value) // ADDED DEBUG
 			// Use the Identifier node itself for error reporting
-			c.addError(node, fmt.Sprintf("unknown type name: %s", node.Value))
+			if c.isLibGlobalValue(node.Value) {
+				// lib.d.ts declares an interface of this name (JSON, Atomics,
+				// IArguments, ...) that Paserati models only as a value.
+				return types.Any
+			}
+			if c.resolvePendingAlias(node.Value) {
+				if t, found := c.env.ResolveType(node.Value); found {
+					return t
+				}
+			}
+			if c.declaredTypeNames[node.Value] {
+				// A generic declared later whose type parameters all have
+				// defaults (`e: ZodError[]` before `class ZodError<T = any>`):
+				// a forward reference, instantiated with the defaults on use.
+				return &types.GenericTypeAliasForwardReference{AliasName: node.Value, Scope: c.env.ResolveType}
+			}
+			c.addCannotFindTypeNameError(node, c.env, node.Value)
 			return nil // Indicate error
 		}
 
-	case *parser.UnionTypeExpression: // Added
-		leftType := c.resolveTypeAnnotation(node.Left)
-		rightType := c.resolveTypeAnnotation(node.Right)
-
-		if leftType == nil || rightType == nil {
-			// Error occurred resolving one of the sides
+	case *parser.UnionTypeExpression:
+		// `A | B | C` parses as ((A | B) | C); building and de-duplicating a
+		// union at every level made a long union cost a cube of its length
+		// in comparisons. Its members are resolved left to right and made
+		// into one union instead.
+		var operands []parser.Expression
+		var collect func(e parser.Expression)
+		collect = func(e parser.Expression) {
+			if u, ok := e.(*parser.UnionTypeExpression); ok {
+				collect(u.Left)
+				collect(u.Right)
+				return
+			}
+			operands = append(operands, e)
+		}
+		collect(node)
+		members := make([]types.Type, len(operands))
+		failed := false
+		for i, operand := range operands {
+			members[i] = c.resolveTypeAnnotation(operand)
+			failed = failed || members[i] == nil
+		}
+		if failed {
+			// Error occurred resolving a member
 			return nil
 		}
-
-		// --- UPDATED: Use NewUnionType constructor ---
-		// This handles flattening and duplicate removal automatically.
-		return types.NewUnionType(leftType, rightType)
+		return types.NewUnionType(members...)
 
 	case *parser.IntersectionTypeExpression: // NEW: Handle intersection types
 		leftType := c.resolveTypeAnnotation(node.Left)
@@ -297,13 +708,48 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				return nil // Error resolving rest element type
 			}
 
-			// Validate that rest element type is an array type
-			if _, isArrayType := restType.(*types.ArrayType); !isArrayType {
-				c.addError(node.RestElement, fmt.Sprintf("rest element in tuple type must be an array type, got '%s'", restType.String()))
-				// Use any[] as fallback
+			if ro, ok := restType.(*types.ReadonlyType); ok {
+				if _, isArray := ro.InnerType.(*types.ArrayType); isArray {
+					restType = ro.InnerType
+				}
+			}
+			switch rt := restType.(type) {
+			case *types.ArrayType:
+				restElementType = rt
+			case *types.TupleType:
+				// A spread tuple contributes its elements: [...[A, B?], ...C[]].
+				flags := make([]bool, len(elementTypes))
+				copy(flags, node.OptionalFlags)
+				for i, et := range rt.ElementTypes {
+					elementTypes = append(elementTypes, et)
+					flags = append(flags, i < len(rt.OptionalElements) && rt.OptionalElements[i])
+				}
+				tupleType := &types.TupleType{ElementTypes: elementTypes, OptionalElements: flags, RestElementType: rt.RestElementType}
+				node.SetComputedType(tupleType)
+				return tupleType
+			case *types.InferType:
+				// A conditional's pattern ([infer H, ...infer T]): T takes
+				// the rest of the matched tuple (tryInferTuple).
+				restElementType = rt
+			case *types.TypeParameterType:
+				// [...T] is T (a variadic rest parameter's `...l: [...T]`).
+				if len(elementTypes) == 0 {
+					node.SetComputedType(rt)
+					return rt
+				}
 				restElementType = &types.ArrayType{ElementType: types.Any}
-			} else {
-				restElementType = restType
+			default:
+				// Variadic tuple elements (a type parameter, a generic
+				// alias) are not modelled; they widen to any[]. tsc only
+				// refuses a rest type that cannot be an array (TS2574).
+				if isConcreteNonArrayType(restType) {
+					var at parser.Node = node.RestElement
+					if node.RestToken != nil {
+						at = &parser.Identifier{Token: node.RestToken}
+					}
+					c.addErrorWithCode(at, errors.TS2574, "A rest element type must be an array type.")
+				}
+				restElementType = &types.ArrayType{ElementType: types.Any}
 			}
 		}
 
@@ -319,6 +765,12 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 		return &types.LiteralType{Value: vm.String(node.Value)}
 	case *parser.NumberLiteral:
 		return &types.LiteralType{Value: vm.Number(node.Value)}
+	case *parser.BigIntLiteral:
+		// A bigint literal type: `1n`.
+		if v, ok := new(big.Int).SetString(node.Value, 0); ok {
+			return &types.LiteralType{Value: vm.NewBigInt(v)}
+		}
+		return types.BigInt
 	case *parser.BooleanLiteral:
 		return &types.LiteralType{Value: vm.BooleanValue(node.Value)}
 	case *parser.NullLiteral:
@@ -330,6 +782,11 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 		if node.Operator == "-" {
 			if numLit, ok := node.Right.(*parser.NumberLiteral); ok {
 				return &types.LiteralType{Value: vm.Number(-numLit.Value)}
+			}
+			if bigLit, ok := node.Right.(*parser.BigIntLiteral); ok {
+				if v, ok := new(big.Int).SetString(bigLit.Value, 0); ok {
+					return &types.LiteralType{Value: vm.NewBigInt(v.Neg(v))}
+				}
 			}
 		}
 		c.addError(node, fmt.Sprintf("unsupported type annotation node: %T", node))
@@ -346,9 +803,24 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 
 	// --- NEW: Handle GenericTypeRef ---
 	case *parser.GenericTypeRef:
-		debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Processing GenericTypeRef: %s with %d type args\n", node.Name.Value, len(node.TypeArguments))
-		// For Phase 1, we only support built-in generic types
-		switch node.Name.Value {
+		if checkerDebug {
+			debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Processing GenericTypeRef: %s with %d type args\n", node.Name.Value, len(node.TypeArguments))
+		}
+		// A qualified reference (N.Array<T>) never names a builtin.
+		builtinName := node.Name.Value
+		if node.Qualifier != nil {
+			builtinName = ""
+		}
+		// Intrinsic string mappings, unless the program declares the name.
+		if types.IsStringMappingName(builtinName) && len(node.TypeArguments) == 1 {
+			if _, declared := c.env.ResolveType(builtinName); !declared {
+				if arg := c.resolveTypeAnnotation(node.TypeArguments[0]); arg != nil {
+					return types.NewStringMappingType(builtinName, arg)
+				}
+				return nil
+			}
+		}
+		switch builtinName {
 		case "Array":
 			if len(node.TypeArguments) != 1 {
 				c.addError(node, "Array requires exactly one type argument")
@@ -359,6 +831,17 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				return nil // Error already reported
 			}
 			return &types.ArrayType{ElementType: elemType}
+
+		case "ReadonlyArray":
+			// ReadonlyArray<T> is `readonly T[]` (#637).
+			if len(node.TypeArguments) != 1 {
+				c.addError(node, "ReadonlyArray requires exactly one type argument")
+				return nil
+			}
+			if elemType := c.resolveTypeAnnotation(node.TypeArguments[0]); elemType != nil {
+				return types.NewReadonlyType(&types.ArrayType{ElementType: elemType})
+			}
+			return nil
 
 		case "Promise":
 			if len(node.TypeArguments) != 1 {
@@ -384,7 +867,21 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 			var baseType types.Type
 			var exists bool
 
-			if c.currentForwardRef != nil && node.Name.Value == c.currentForwardRef.ClassName {
+			if node.Qualifier != nil {
+				// N.G<T> / z.infer<T>: look G up in the namespace or module.
+				baseType = c.resolveEnumMemberTypeExpression(&parser.MemberExpression{
+					Token:    node.Token,
+					Object:   node.Qualifier,
+					Property: node.Name,
+				})
+				if baseType == nil {
+					for _, arg := range node.TypeArguments {
+						c.resolveTypeAnnotation(arg)
+					}
+					return nil
+				}
+				exists = true
+			} else if c.currentForwardRef != nil && node.Name.Value == c.currentForwardRef.ClassName {
 				debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Resolved '%s' as forward reference to current generic class\n", node.Name.Value)
 				baseType = c.currentForwardRef
 				exists = true
@@ -394,9 +891,24 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 					debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Detected recursive generic reference to '%s', creating placeholder\n", node.Name.Value)
 					// Create a placeholder for the recursive reference
 					// We'll use a special GenericForwardReference type that includes type arguments
+					// Keep the arguments: they mention the alias's own type
+					// parameters (`DeepReadonly<T[K]>`), which instantiation
+					// substitutes, so the reference can be expanded later (#613).
+					// Speculative: an argument naming an `infer` variable that
+					// isn't in scope here would report TS2304; keep the
+					// placeholders then.
+					args := make([]types.Type, len(node.TypeArguments))
+					if !c.speculate(func() {
+						for i, arg := range node.TypeArguments {
+							args[i] = c.resolveTypeAnnotation(arg)
+						}
+					}) {
+						args = make([]types.Type, len(node.TypeArguments))
+					}
 					return &types.GenericTypeAliasForwardReference{
 						AliasName:     node.Name.Value,
-						TypeArguments: make([]types.Type, len(node.TypeArguments)), // Placeholder args
+						Scope:         c.env.ResolveType,
+						TypeArguments: args,
 					}
 				}
 
@@ -404,22 +916,64 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 
 				// Check if this is a user-defined generic type
 				baseType, exists = c.env.ResolveType(node.Name.Value)
+				if !exists && c.resolvePendingAlias(node.Name.Value) {
+					baseType, exists = c.env.ResolveType(node.Name.Value)
+				}
+				if exists && c.laterGenerics[node.Name.Value] {
+					// `Request<P>` in a module declaring `interface Request<P>`
+					// further down: not the non-generic global Request.
+					switch baseType.(type) {
+					case *types.GenericType, *types.TypeParameterType, *types.GenericTypeAliasForwardReference:
+					default:
+						exists = false
+					}
+				}
+			}
+
+			if !exists && node.Qualifier == nil {
+				if inst := c.typedArrayInstanceType(node.Name.Value); inst != nil {
+					for _, arg := range node.TypeArguments {
+						c.resolveTypeAnnotation(arg)
+					}
+					return inst
+				}
 			}
 
 			if !exists {
-				// Create a forward reference placeholder (may be resolved later or reported
-				// as an error by the caller in strict contexts like generic constraints)
+				// A generic declared later in the program (or imported, or from a
+				// lib Paserati does not model) is only a forward reference; a name
+				// nothing declares is TS2304.
+				if !c.mayBeDeclaredGeneric(node.Name.Value) {
+					c.addCannotFindTypeNameError(node.Name, c.env, node.Name.Value)
+					for _, arg := range node.TypeArguments {
+						c.resolveTypeAnnotation(arg)
+					}
+					return nil
+				}
 				debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Creating forward reference for unknown type '%s'\n", node.Name.Value)
+				// Keep the arguments when they resolve, so the reference can be
+				// instantiated once the generic is declared.
+				args := make([]types.Type, len(node.TypeArguments))
+				if !c.speculate(func() {
+					for i, arg := range node.TypeArguments {
+						args[i] = c.resolveTypeAnnotation(arg)
+					}
+				}) {
+					args = make([]types.Type, len(node.TypeArguments))
+				}
 				return &types.GenericTypeAliasForwardReference{
 					AliasName:     node.Name.Value,
-					TypeArguments: make([]types.Type, len(node.TypeArguments)),
+					Scope:         c.env.ResolveType,
+					TypeArguments: args,
 				}
 			}
 
 			// Check if it's a ForwardReferenceType (self-reference during class definition)
 			if _, ok := baseType.(*types.ForwardReferenceType); ok {
 				// Create a parameterized forward reference that preserves type arguments
-				debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Creating ParameterizedForwardReferenceType for '%s' with %d type args\n", node.Name.Value, len(node.TypeArguments))
+				if checkerDebug {
+					debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Creating ParameterizedForwardReferenceType for '%s' with %d type args\n", node.Name.Value, len(node.TypeArguments))
+				}
 
 				// Resolve type arguments
 				typeArgs := make([]types.Type, len(node.TypeArguments))
@@ -435,6 +989,28 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				return &types.ParameterizedForwardReferenceType{
 					ClassName:     node.Name.Value,
 					TypeArguments: typeArgs,
+					Scope:         c.valueScope(),
+				}
+			}
+
+			// An import from a module still being checked (an import cycle)
+			// is a reference resolved in that module's scope: the generic
+			// itself once it is declared, else a reference keeping the
+			// arguments.
+			if ref, ok := baseType.(*types.GenericTypeAliasForwardReference); ok && len(ref.TypeArguments) == 0 && ref.Scope != nil {
+				if t, ok := ref.Scope(ref.AliasName); ok {
+					if _, generic := t.(*types.GenericType); generic {
+						baseType = t
+					}
+				}
+				if _, generic := baseType.(*types.GenericType); !generic {
+					args := make([]types.Type, len(node.TypeArguments))
+					for i, argExpr := range node.TypeArguments {
+						if args[i] = c.resolveTypeAnnotation(argExpr); args[i] == nil {
+							return nil
+						}
+					}
+					return &types.GenericTypeAliasForwardReference{AliasName: ref.AliasName, Scope: ref.Scope, TypeArguments: args}
 				}
 			}
 
@@ -473,12 +1049,15 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				}
 
 				// Instantiate the generic type
+				c.typeRefNode = node
 				return c.instantiateGenericType(genericType, typeArgs, node.TypeArguments)
 			} else if baseType == types.Any {
 				// Special case: if baseType is Any (unresolved import) and we have type arguments,
 				// allow it and create a placeholder generic instantiation
 				// This is common for type-only imports where we don't have the full type information
-				debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Allowing generic syntax on unresolved type '%s' with %d type args\n", node.Name.Value, len(node.TypeArguments))
+				if checkerDebug {
+					debugPrintf("// [Checker resolveTypeAnno GenericTypeRef] Allowing generic syntax on unresolved type '%s' with %d type args\n", node.Name.Value, len(node.TypeArguments))
+				}
 
 				// Resolve type arguments even though we don't know the base type
 				typeArgs := make([]types.Type, len(node.TypeArguments))
@@ -494,10 +1073,15 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 				// This allows interface inheritance and other generic type usage to work
 				return &types.GenericTypeAliasForwardReference{
 					AliasName:     node.Name.Value,
+					Scope:         c.env.ResolveType,
 					TypeArguments: typeArgs,
 				}
 			} else {
-				c.addError(node, fmt.Sprintf("Type '%s' is not a generic type", node.Name.Value))
+				c.addErrorWithCode(node, errors.TS2315, fmt.Sprintf("Type '%s' is not generic.", node.Name.Value))
+				// tsc's checkTypeReferenceNode checks the arguments all the same.
+				for _, arg := range node.TypeArguments {
+					c.resolveTypeAnnotation(arg)
+				}
 				return nil
 			}
 		}
@@ -506,11 +1090,26 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 	case *parser.ConstructorTypeExpression:
 		return c.resolveConstructorTypeSignature(node)
 
+	case *parser.ReadonlyTypeExpression:
+		inner := c.resolveTypeAnnotation(node.Type)
+		switch inner.(type) {
+		case *types.ArrayType, *types.TupleType:
+			return types.NewReadonlyType(inner)
+		}
+		return inner
+
 	case *parser.KeyofTypeExpression:
 		return c.resolveKeyofTypeExpression(node)
 
 	case *parser.TypeofTypeExpression:
 		return c.resolveTypeofTypeExpression(node)
+
+	case *parser.ImportTypeExpression:
+		// A module is not a type: `typeof import("x")` is.
+		if c.importTypeNamespace(node) != nil {
+			c.addErrorWithCode(node, errors.TS1340, fmt.Sprintf("Module '%s' does not refer to a type, but is used as a type here. Did you mean 'typeof import('%s')'?", node.Specifier, node.Specifier))
+		}
+		return types.Any
 
 	case *parser.InferTypeExpression:
 		return c.resolveInferTypeExpression(node)
@@ -531,7 +1130,13 @@ func (c *Checker) resolveTypeAnnotation(node parser.Expression) types.Type {
 		return c.resolveTemplateLiteralTypeExpression(node)
 
 	case *parser.MemberExpression:
-		return c.resolveEnumMemberTypeExpression(node)
+		resolved := c.resolveEnumMemberTypeExpression(node)
+		if g, ok := resolved.(*types.GenericType); ok {
+			// `z.Base` without type arguments: the defaults (TS2314 when a
+			// parameter has none).
+			return c.instantiateGenericType(g, nil, nil)
+		}
+		return resolved
 
 	default:
 		// If we get here, the parser created a node type that resolveTypeAnnotation doesn't handle yet.
@@ -565,7 +1170,7 @@ func (c *Checker) resolveFunctionTypeSignature(node *parser.FunctionTypeExpressi
 		if resolvedRestType != nil {
 			// Validate that rest parameter type is an array or tuple type
 			if !isValidRestParameterType(resolvedRestType) {
-				c.addError(node.RestParameter, fmt.Sprintf("rest parameter type must be an array type, got '%s'", resolvedRestType.String()))
+				c.addErrorWithCode(node.RestParameter, errors.TS2370, "A rest parameter must be of an array type.")
 				resolvedRestType = &types.ArrayType{ElementType: types.Any}
 			}
 		} else {
@@ -587,12 +1192,16 @@ func (c *Checker) resolveFunctionTypeSignature(node *parser.FunctionTypeExpressi
 
 	// Create signature
 	sig := &types.Signature{
-		ParameterNames:    functionTypeParameterNameStrings(node.Parameters),
+		ParameterNames:    node.ParameterNames,
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
 		OptionalParams:    node.OptionalParams,
 		IsVariadic:        node.RestParameter != nil,
 		RestParameterType: restParameterType,
+		StrictVariance:    !node.IsMethodSignature,
+	}
+	if node.ThisType != nil {
+		sig.ThisType = c.resolveTypeAnnotation(node.ThisType)
 	}
 
 	// Create a unified ObjectType with call signature
@@ -647,7 +1256,7 @@ func (c *Checker) resolveGenericFunctionType(node *parser.FunctionTypeExpression
 		resolvedRestType := c.resolveTypeAnnotation(node.RestParameter)
 		if resolvedRestType != nil {
 			if !isValidRestParameterType(resolvedRestType) {
-				c.addError(node.RestParameter, fmt.Sprintf("rest parameter type must be an array type, got '%s'", resolvedRestType.String()))
+				c.addErrorWithCode(node.RestParameter, errors.TS2370, "A rest parameter must be of an array type.")
 				resolvedRestType = &types.ArrayType{ElementType: types.Any}
 			}
 		} else {
@@ -672,12 +1281,19 @@ func (c *Checker) resolveGenericFunctionType(node *parser.FunctionTypeExpression
 	// Create the function signature
 	sig := &types.Signature{
 		TypeParameters:    typeParams,
-		ParameterNames:    functionTypeParameterNameStrings(node.Parameters),
+		ParameterNames:    node.ParameterNames,
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
 		OptionalParams:    node.OptionalParams,
 		IsVariadic:        node.RestParameter != nil,
 		RestParameterType: restParameterType,
+		StrictVariance:    !node.IsMethodSignature,
+	}
+	if node.ThisType != nil {
+		originalEnvForThis := c.env
+		c.env = typeParamEnv
+		sig.ThisType = c.resolveTypeAnnotation(node.ThisType)
+		c.env = originalEnvForThis
 	}
 
 	// Create the function type
@@ -693,15 +1309,19 @@ func (c *Checker) resolveGenericFunctionType(node *parser.FunctionTypeExpression
 	return genericType
 }
 
+// extractCallSignaturesFromType returns the call signatures of a function type
+// used as a call-signature member. Such signatures are not methods, so they
+// are compared contravariantly under strictFunctionTypes, and a generic
+// function's type parameters are recorded on its signatures.
 func (c *Checker) extractCallSignaturesFromType(typ types.Type) []*types.Signature {
 	switch t := typ.(type) {
 	case *types.ObjectType:
-		if len(t.CallSignatures) > 0 {
-			return t.CallSignatures
+		if len(t.CallSigs()) > 0 {
+			return strictSignatureCopies(t.CallSigs(), nil)
 		}
 	case *types.GenericType:
-		if bodyObj, ok := t.Body.(*types.ObjectType); ok && len(bodyObj.CallSignatures) > 0 {
-			return bodyObj.CallSignatures
+		if bodyObj, ok := t.Body.(*types.ObjectType); ok && len(bodyObj.CallSigs()) > 0 {
+			return strictSignatureCopies(bodyObj.CallSigs(), t.TypeParameters)
 		}
 	}
 	return nil
@@ -710,20 +1330,40 @@ func (c *Checker) extractCallSignaturesFromType(typ types.Type) []*types.Signatu
 func (c *Checker) extractConstructSignaturesFromType(typ types.Type) []*types.Signature {
 	switch t := typ.(type) {
 	case *types.ObjectType:
-		if len(t.ConstructSignatures) > 0 {
-			return t.ConstructSignatures
+		if len(t.ConstructSigs()) > 0 {
+			return strictSignatureCopies(t.ConstructSigs(), nil)
 		}
 	case *types.GenericType:
-		if bodyObj, ok := t.Body.(*types.ObjectType); ok && len(bodyObj.ConstructSignatures) > 0 {
-			return bodyObj.ConstructSignatures
+		if bodyObj, ok := t.Body.(*types.ObjectType); ok && len(bodyObj.ConstructSigs()) > 0 {
+			return strictSignatureCopies(bodyObj.ConstructSigs(), t.TypeParameters)
 		}
 	}
 	return nil
 }
 
+// strictSignatureCopies copies signatures marking them as non-method (strict
+// variance) and, when typeParams is given, records them as the signatures' own
+// type parameters.
+func strictSignatureCopies(sigs []*types.Signature, typeParams []*types.TypeParameter) []*types.Signature {
+	out := make([]*types.Signature, len(sigs))
+	for i, sig := range sigs {
+		cp := *sig
+		cp.StrictVariance = true
+		if len(typeParams) > 0 && len(cp.TypeParameters) == 0 {
+			cp.TypeParameters = append([]*types.TypeParameter(nil), typeParams...)
+		}
+		out[i] = &cp
+	}
+	return out
+}
+
 // --- NEW: Helper to resolve ObjectTypeExpression nodes ---
 func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) types.Type {
+	c.checkImplicitAnyTypeLiteralMembers(node.Properties)
+	c.checkDuplicateTypeLiteralMembers(node)
 	properties := make(map[string]types.Type)
+	var propertyOrder []string
+	propertyDocs := make(map[string]string)
 	optionalProperties := make(map[string]bool)
 	readOnlyProperties := make(map[string]bool)
 	var callSignatures []*types.Signature
@@ -759,6 +1399,7 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 			sig := &types.Signature{
 				ParameterTypes: paramTypes,
 				ReturnType:     returnType,
+				StrictVariance: true,
 				// Note: Object type call signatures don't track optional parameters for now
 			}
 
@@ -785,20 +1426,34 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 			indexSig := &types.IndexSignature{
 				KeyType:   keyType,
 				ValueType: valueType,
+				Readonly:  prop.Readonly,
+				ParamName: identName(prop.KeyName),
 			}
 
 			// We'll add this to the ObjectType's IndexSignatures field
-			debugPrintf("// [Checker ObjectType] Index signature [%s: %s]: %s\n",
-				prop.KeyName.Value, keyType.String(), valueType.String())
+			if checkerDebug {
+				debugPrintf("// [Checker ObjectType] Index signature [%s: %s]: %s\n",
+					prop.KeyName.Value, keyType.String(), valueType.String())
+			}
 
 			// Add to our collected index signatures
-			c.reportDuplicateIndexSignature(prop.KeyName, indexSignatures, keyType)
+			c.reportDuplicateIndexSignature(prop.KeyName, indexSignatures, indexSig)
 			indexSignatures = append(indexSignatures, indexSig)
 
 		} else if prop.IsComputedProperty {
 			// This is a computed property: [expr]: Type
 			if prop.ComputedName != nil {
-				c.visit(prop.ComputedName) // check for undefined identifiers in computed key
+				// check for undefined identifiers in computed key; before
+				// the declarations are hoisted (a top-level alias), later.
+				// A type member's key may name a type-only import.
+				if c.computedKeysChecked {
+					savedTypeOnly := c.typeOnlyUseAllowed
+					c.typeOnlyUseAllowed = true
+					c.visit(prop.ComputedName)
+					c.typeOnlyUseAllowed = savedTypeOnly
+				} else {
+					c.deferredComputedKeyChecks = append(c.deferredComputedKeyChecks, deferredComputedKeyCheck{expr: prop.ComputedName, env: c.env, typeLiteral: true, typeContext: true, typeOnlyOK: true})
+				}
 			}
 			propType := c.resolveTypeAnnotation(prop.Type)
 			if propType == nil {
@@ -809,17 +1464,26 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 			computedName := c.extractConstantPropertyName(prop.ComputedName)
 			if computedName != "" {
 				// We can resolve this to a concrete property name
-				properties[computedName] = propType
+				types.SetOrdered(properties, &propertyOrder, computedName, propType)
 				if prop.Optional {
 					optionalProperties[computedName] = true
 				}
-				debugPrintf("// [Checker ObjectType] Computed property '%s': %s\n",
-					computedName, propType.String())
+				if checkerDebug {
+					debugPrintf("// [Checker ObjectType] Computed property '%s': %s\n",
+						computedName, propType.String())
+				}
 			} else {
 				// Dynamic computed property - treat as index signature for now
 				debugPrintf("// [Checker ObjectType] Dynamic computed property, treating as index signature\n")
+				keyType := types.String // Assume string keys for now
+				if c.computedKeyIsSymbol(prop.ComputedName) {
+					// FIXME: approximates the unique symbol member (see the
+					// interface case).
+					keyType = types.Symbol
+				}
 				indexSignature := &types.IndexSignature{
-					KeyType:   types.String, // Assume string keys for now
+					KeyType:   keyType,
+					Synthetic: true,
 					ValueType: propType,
 				}
 				indexSignatures = append(indexSignatures, indexSignature)
@@ -835,23 +1499,42 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 					c.addError(prop.Name, fmt.Sprintf("All declarations of '%s' must have identical optionality.", prop.Name.Value))
 				}
 			}
-			properties[prop.Name.Value] = propType
+			// Method overloads: `m(x: number): number; m(s: string): string;`
+			// accumulate into one callable type with several call signatures.
+			if prev, exists := properties[prop.Name.Value]; exists {
+				prevSigs, prevOk := overloadableCallSignatures(prev)
+				curSigs, curOk := overloadableCallSignatures(propType)
+				if prevOk && curOk {
+					merged := &types.ObjectType{}
+					merged.Materialize()
+					merged.CallSignatures = append(merged.CallSigs(), prevSigs...)
+					merged.Materialize()
+					merged.CallSignatures = append(merged.CallSigs(), curSigs...)
+					propType = merged
+				}
+			}
+			types.SetOrdered(properties, &propertyOrder, prop.Name.Value, propType)
+			if prop.Doc != "" {
+				propertyDocs[prop.Name.Value] = prop.Doc
+			}
 			if prop.Optional {
 				optionalProperties[prop.Name.Value] = true
 			}
 			if prop.Readonly {
 				readOnlyProperties[prop.Name.Value] = true
 			}
-			debugPrintf("// [Checker ObjectType] Property '%s'%s: %s\n",
-				prop.Name.Value,
-				func() string {
-					if prop.Optional {
-						return "?"
-					} else {
-						return ""
-					}
-				}(),
-				propType.String())
+			if checkerDebug {
+				debugPrintf("// [Checker ObjectType] Property '%s'%s: %s\n",
+					prop.Name.Value,
+					func() string {
+						if prop.Optional {
+							return "?"
+						} else {
+							return ""
+						}
+					}(),
+					propType.String())
+			}
 		}
 		// Skip properties with nil names that aren't call signatures
 	}
@@ -859,11 +1542,32 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 	// Create a unified ObjectType
 	objectType := &types.ObjectType{
 		Properties:          properties,
+		PropertyOrder:       propertyOrder,
+		PropertyDocs:        propertyDocs,
 		OptionalProperties:  optionalProperties,
 		ReadOnlyProperties:  readOnlyProperties,
 		CallSignatures:      callSignatures,
 		ConstructSignatures: constructSignatures,
 		IndexSignatures:     indexSignatures,
+	}
+
+	// Properties of a type literal are constrained by its index signatures.
+	if len(indexSignatures) > 0 {
+		for _, prop := range node.Properties {
+			if prop.IsCallSignature || prop.IsConstructSignature || prop.IsIndexSignature {
+				continue
+			}
+			if prop.IsComputedProperty && prop.ComputedName != nil {
+				if name := c.extractConstantPropertyName(prop.ComputedName); name != "" {
+					c.checkPropertyAgainstIndexSignatures(nil, prop.ComputedName, name, properties[name], indexSignatures)
+				}
+				continue
+			}
+			if prop.Name == nil {
+				continue
+			}
+			c.checkPropertyAgainstIndexSignaturesNamed(nil, prop.Name, prop.Name.Value, numericLiteralKey(prop.Name), properties[prop.Name.Value], indexSignatures)
+		}
 	}
 
 	// If it's a pure callable object with no properties and exactly one signature,
@@ -880,9 +1584,11 @@ func (c *Checker) resolveObjectTypeSignature(node *parser.ObjectTypeExpression) 
 // --- NEW: Helper to resolve ConstructorTypeExpression nodes ---
 func (c *Checker) resolveConstructorTypeSignature(node *parser.ConstructorTypeExpression) types.Type {
 	originalEnv := c.env
+	var sigTypeParams []*types.TypeParameter
 	if len(node.TypeParameters) > 0 {
 		typeParamEnv := NewEnclosedEnvironment(c.env)
 		typeParams := make([]*types.TypeParameter, len(node.TypeParameters))
+		sigTypeParams = typeParams
 		for i, paramNode := range node.TypeParameters {
 			typeParam := &types.TypeParameter{
 				Name:       paramNode.Name.Value,
@@ -926,7 +1632,7 @@ func (c *Checker) resolveConstructorTypeSignature(node *parser.ConstructorTypeEx
 		resolvedRestType := c.resolveTypeAnnotation(node.RestParameter)
 		if resolvedRestType != nil {
 			if !isValidRestParameterType(resolvedRestType) {
-				c.addError(node.RestParameter, fmt.Sprintf("rest parameter type must be an array type, got '%s'", resolvedRestType.String()))
+				c.addErrorWithCode(node.RestParameter, errors.TS2370, "A rest parameter must be of an array type.")
 				resolvedRestType = &types.ArrayType{ElementType: types.Any}
 			}
 		} else {
@@ -947,11 +1653,15 @@ func (c *Checker) resolveConstructorTypeSignature(node *parser.ConstructorTypeEx
 
 	// Create signature
 	sig := &types.Signature{
+		TypeParameters:    sigTypeParams,
+		ParameterNames:    node.ParameterNames,
 		ParameterTypes:    paramTypes,
 		ReturnType:        constructedType,
+		OptionalParams:    node.OptionalParams,
 		IsVariadic:        node.RestParameter != nil,
 		RestParameterType: restParameterType,
-		// Note: Constructor type expressions don't track optional parameters
+		StrictVariance:    true,
+		IsAbstract:        node.IsAbstract,
 	}
 
 	// Create a unified ObjectType with constructor signature
@@ -1021,13 +1731,15 @@ func (c *Checker) resolveFunctionLiteralSignature(node *parser.FunctionLiteral, 
 			defaultValueType := paramNode.DefaultValue.GetComputedType()
 			if defaultValueType != nil {
 				// Widen literal types for parameter inference (like let/const inference)
-				resolvedParamType = types.GetWidenedType(defaultValueType)
+				resolvedParamType = c.rel.GetWidenedType(defaultValueType)
 				paramName := "<destructuring>"
 				if paramNode.Name != nil {
 					paramName = paramNode.Name.Value
 				}
-				debugPrintf("// [Checker resolveFuncLitType] Inferred parameter '%s' type from default value: %s -> %s\n",
-					paramName, defaultValueType.String(), resolvedParamType.String())
+				if checkerDebug {
+					debugPrintf("// [Checker resolveFuncLitType] Inferred parameter '%s' type from default value: %s -> %s\n",
+						paramName, defaultValueType.String(), resolvedParamType.String())
+				}
 			}
 		}
 
@@ -1049,13 +1761,19 @@ func (c *Checker) resolveFunctionLiteralSignature(node *parser.FunctionLiteral, 
 			// Only validate if we had an explicit annotation (inference case already visited above)
 			// Use the temporary environment that includes previously defined parameters
 			originalEnv := c.env
-			c.env = tempEnv                 // Use progressive environment that includes earlier parameters
-			c.visit(paramNode.DefaultValue) // This will set the computed type
-			c.env = originalEnv             // Restore original environment
+			c.env = tempEnv // Use progressive environment that includes earlier parameters
+			// The declared type is the default's contextual type: `path:
+			// readonly string[] = []` is not an unknown[].
+			c.visitWithContext(paramNode.DefaultValue, &ContextualType{ExpectedType: resolvedParamType, IsContextual: true})
+			c.env = originalEnv // Restore original environment
 
 			defaultValueType := paramNode.DefaultValue.GetComputedType()
-			if defaultValueType != nil && !types.IsAssignable(defaultValueType, resolvedParamType) {
-				c.addError(paramNode.DefaultValue, fmt.Sprintf("default value type '%s' is not assignable to parameter type '%s'", defaultValueType.String(), resolvedParamType.String()))
+			if defaultValueType != nil && !c.assignableToFresh(paramNode.DefaultValue, defaultValueType, resolvedParamType) {
+				var errNode parser.Node = paramNode.DefaultValue
+				if paramNode.Name != nil {
+					errNode = paramNode.Name
+				}
+				c.reportNotAssignable(errNode, paramNode.DefaultValue, defaultValueType, resolvedParamType, headAssign)
 			}
 		}
 
@@ -1077,7 +1795,7 @@ func (c *Checker) resolveFunctionLiteralSignature(node *parser.FunctionLiteral, 
 			// Rest parameter type should be an array or tuple type
 			if resolvedRestType != nil {
 				if !isValidRestParameterType(resolvedRestType) {
-					c.addError(node.RestParameter.TypeAnnotation, fmt.Sprintf("rest parameter type must be an array type, got '%s'", resolvedRestType.String()))
+					c.addErrorWithCode(node.RestParameter.TypeAnnotation, errors.TS2370, "A rest parameter must be of an array type.")
 					resolvedRestType = &types.ArrayType{ElementType: types.Any}
 				}
 			}
@@ -1127,26 +1845,27 @@ func (c *Checker) resolveFunctionLiteralSignature(node *parser.FunctionLiteral, 
 	}
 
 	// Return a unified Signature
-	return &types.Signature{
-		ParameterNames:    parameterNameStrings(node.Parameters),
+	sig := &types.Signature{
+		ParameterNames:    parameterNameStrings(node.Parameters, node.RestParameter),
 		ParameterTypes:    paramTypes,
 		ReturnType:        resolvedReturnType, // Use the value assigned outside the if
 		OptionalParams:    optionalParams,
 		IsVariadic:        node.RestParameter != nil,
 		RestParameterType: restParameterType,
 	}
+	dropThisParam(sig, node.Parameters)
+	return sig
 }
 
-func functionTypeParameterNameStrings(params []parser.Expression) []string {
-	return nil
-}
 
 // instantiateGenericType creates a concrete type by substituting type arguments
 // into a GenericType's body type
 func (c *Checker) instantiateGenericType(genericType *types.GenericType, typeArgs []types.Type, typeArgNodes []parser.Expression) types.Type {
 	debugPrintf("// [InstantiateGeneric] === INSTANTIATING GENERIC TYPE ===\n")
 	debugPrintf("// [InstantiateGeneric] Generic name: %s\n", genericType.Name)
-	debugPrintf("// [InstantiateGeneric] Body type: %s (Go type: %T)\n", genericType.Body.String(), genericType.Body)
+	if checkerDebug {
+		debugPrintf("// [InstantiateGeneric] Body type: %s (Go type: %T)\n", genericType.Body.String(), genericType.Body)
+	}
 	// Handle default type parameters when fewer arguments are provided
 	finalTypeArgs := make([]types.Type, len(genericType.TypeParameters))
 
@@ -1159,24 +1878,46 @@ func (c *Checker) instantiateGenericType(genericType *types.GenericType, typeArg
 	for i := len(typeArgs); i < len(genericType.TypeParameters); i++ {
 		typeParam := genericType.TypeParameters[i]
 		if typeParam.Default != nil {
-			finalTypeArgs[i] = typeParam.Default
-			debugPrintf("// [Checker] Using default type '%s' for parameter '%s'\n",
-				typeParam.Default.String(), typeParam.Name)
+			// A default may name earlier parameters (`B = A`): substitute
+			// the arguments chosen so far (#616).
+			earlier := make(map[string]types.Type, i)
+			for j := 0; j < i; j++ {
+				earlier[genericType.TypeParameters[j].Name] = finalTypeArgs[j]
+			}
+			finalTypeArgs[i] = c.substituteTypes(typeParam.Default, earlier)
+			if checkerDebug {
+				debugPrintf("// [Checker] Using default type '%s' for parameter '%s'\n",
+					typeParam.Default.String(), typeParam.Name)
+			}
 		} else {
-			// Error: no type argument provided and no default
-			errorMsg := fmt.Sprintf("Type parameter '%s' requires a type argument or default type", typeParam.Name)
-			c.addGenericError(errorMsg)
+			// Error: no type argument provided and no default (TS2314 / TS2707)
+			minArgs := len(genericType.TypeParameters)
+			for minArgs > 0 && genericType.TypeParameters[minArgs-1].Default != nil {
+				minArgs--
+			}
+			if minArgs < len(genericType.TypeParameters) {
+				c.reportGenericArity(errors.TS2707, fmt.Sprintf("Generic type '%s' requires between %d and %d type arguments.", genericType.Name, minArgs, len(genericType.TypeParameters)))
+			} else {
+				c.reportGenericArity(errors.TS2314, fmt.Sprintf("Generic type '%s' requires %d type argument(s).", genericType.Name, minArgs))
+			}
 			return types.Any
 		}
 	}
 
-	// Create debug string for final type arguments
-	var typeStrs []string
-	for _, t := range finalTypeArgs {
-		typeStrs = append(typeStrs, t.String())
+	if checkerDebug {
+		var typeStrs []string
+		for _, t := range finalTypeArgs {
+			typeStrs = append(typeStrs, t.String())
+		}
+		debugPrintf("// [Checker] Instantiating generic type '%s' with args [%s]\n",
+			genericType.Name, strings.Join(typeStrs, ", "))
 	}
-	debugPrintf("// [Checker] Instantiating generic type '%s' with args [%s]\n",
-		genericType.Name, strings.Join(typeStrs, ", "))
+
+	for i, typeParam := range genericType.TypeParameters {
+		if it, ok := finalTypeArgs[i].(*types.InferType); ok && typeParam.Constraint != nil && !c.typeContainsTypeParameter(typeParam.Constraint) {
+			c.noteImpliedInferConstraint(it, typeParam.Constraint)
+		}
+	}
 
 	// Create substitution map from type parameters to concrete types. Use it for
 	// constraint validation too, since constraints may reference sibling type
@@ -1186,26 +1927,85 @@ func (c *Checker) instantiateGenericType(genericType *types.GenericType, typeArg
 		substitution[typeParam.Name] = finalTypeArgs[i]
 	}
 
-	// Validate constraints before instantiation
+	// Validate constraints before instantiation (not in a library file under
+	// skipLibCheck). Only a reference written here is checked (typeArgNodes
+	// non-nil, empty for one taking every default): an instantiation made
+	// while expanding a declaration (`or<T>(o: T): ZodUnion<[this, T]>`
+	// reached through an alias) was checked where it was declared.
 	for i, typeParam := range genericType.TypeParameters {
-		if typeParam.Constraint != nil {
-			argType := finalTypeArgs[i]
+		if typeParam.Constraint != nil && !c.skipValidation() && typeArgNodes != nil {
+			argType := c.resolveTypeofTypeIfNeeded(finalTypeArgs[i])
+			if _, deferred := argType.(*types.TypeofType); deferred {
+				// `typeof X` before X has a type (a hoisted alias): there is
+				// nothing to check yet.
+				continue
+			}
+			origArg := argType
+			// A type parameter argument satisfies the constraint through its
+			// own: PassthroughType<UnknownKeys> inside a generic whose
+			// UnknownKeys extends UnknownKeysParam.
+			for depth := 0; depth < 8; depth++ {
+				tp, ok := argType.(*types.TypeParameterType)
+				if !ok || tp.Parameter == nil || tp.Parameter.Constraint == nil {
+					break
+				}
+				argType = tp.Parameter.Constraint
+			}
 			constraintType := c.substituteTypes(typeParam.Constraint, substitution)
 
-			debugPrintf("// [Checker] Checking constraint: %s extends %s\n",
-				argType.String(), constraintType.String())
+			if checkerDebug {
+				debugPrintf("// [Checker] Checking constraint: %s extends %s\n",
+					argType.String(), constraintType.String())
+			}
+
+			if reachesPending(argType, 0, nil) || reachesPending(constraintType, 0, nil) || c.reachesUnresolvedTypeof(constraintType, 0) || c.awaitsUndeclaredAlias(argType) {
+				// A class or interface not filled in yet is reachable (a
+				// hoisted alias names it, or `interface BB extends AA<BB>`
+				// names BB in its own heritage): its members are filled in
+				// place later, so the check runs once all declarations are
+				// done.
+				var argNode parser.Node
+				if i < len(typeArgNodes) && typeArgNodes[i] != nil {
+					argNode = typeArgNodes[i]
+				} else if c.typeRefNode != nil {
+					argNode = c.typeRefNode
+				}
+				arg, constraint := argType, constraintType
+				satisfied := c.satisfiesTypeArgConstraint(origArg, constraintType)
+				c.deferRelationCheck(func() {
+					if satisfied() {
+						return
+					}
+					// `(typeof xs)[number]` reads as its value once xs is typed.
+					if ia, ok := constraint.(*types.IndexedAccessType); ok && !c.reachesUnresolvedTypeof(constraint, 0) {
+						if _, wasTypeof := ia.ObjectType.(*types.TypeofType); wasTypeof {
+							if computed := c.computeIndexedAccessType(c.resolveTypeofTypeIfNeeded(ia.ObjectType), ia.IndexType); computed != nil {
+								constraint = computed
+							}
+						}
+					}
+					msg := fmt.Sprintf("Type '%s' does not satisfy the constraint '%s'.", arg.String(), constraint.String())
+					if argNode != nil {
+						c.addErrorWithCode(argNode, errors.TS2344, msg)
+					} else {
+						c.addGenericError(msg)
+					}
+				})
+				continue
+			}
 
 			// Check if the type argument satisfies the constraint
-			if !types.IsAssignable(argType, constraintType) {
+			if !c.satisfiesTypeArgConstraint(origArg, constraintType)() {
 				// Create a more detailed error message with proper node position
-				errorMsg := fmt.Sprintf("Type '%s' does not satisfy constraint '%s' for type parameter '%s'",
-					argType.String(), constraintType.String(), typeParam.Name)
+				errorMsg := fmt.Sprintf("Type '%s' does not satisfy the constraint '%s'.",
+					argType.String(), constraintType.String())
 
 				// Use the specific type argument node for accurate error positioning
 				if i < len(typeArgNodes) && typeArgNodes[i] != nil {
-					c.addConstraintError(typeArgNodes[i], errorMsg)
+					c.addErrorWithCode(typeArgNodes[i], errors.TS2344, errorMsg)
+				} else if c.typeRefNode != nil {
+					c.addErrorWithCode(c.typeRefNode, errors.TS2344, errorMsg)
 				} else {
-					// Fallback to generic error if node is not available
 					c.addGenericError(errorMsg)
 				}
 				return types.Any // Return any type to allow compilation to continue
@@ -1213,11 +2013,75 @@ func (c *Checker) instantiateGenericType(genericType *types.GenericType, typeArg
 		}
 	}
 
-	// Perform type substitution on the body type
+	// Perform type substitution on the body type. Once the generic's own
+	// declaration is complete its body no longer changes, so the result is
+	// cached per argument identities (the arguments are referenced, not
+	// copied, so they may still be filling in).
+	cacheable := c.instCache.complete[genericType]
+	if !cacheable && isOwnTypeParameters(genericType, finalTypeArgs) {
+		// `next?: Node<T>` inside `interface Node<T>`: the declared type
+		// itself. Substituting would copy the body as declared so far,
+		// without the members after this one.
+		return genericType.Body
+	}
+	key := genericInstKey{generic: genericType, args: typeListKey(finalTypeArgs)}
+	if cacheable {
+		if cached, hit := c.instCache.inst[key]; hit {
+			return cached
+		}
+	}
 	instantiatedType := c.substituteTypes(genericType.Body, substitution)
+	if !cacheable {
+		if obj, ok := instantiatedType.(*types.ObjectType); ok && obj != genericType.Body {
+			if _, bodyIsObject := genericType.Body.(*types.ObjectType); bodyIsObject {
+				c.instCache.early[genericType] = append(c.instCache.early[genericType], earlyInstance{obj, substitution})
+			}
+		}
+	}
+	if obj, ok := instantiatedType.(*types.ObjectType); ok && obj != genericType.Body {
+		if genericType.InstanceType != nil {
+			// A class constructor: the instances it constructs instantiate
+			// the class's instance generic (`extends ZodType<string, ...>`
+			// instantiates the constructor).
+			for _, sig := range obj.ConstructSigs() {
+				if inst, ok := sig.ReturnType.(*types.ObjectType); ok && inst.Instantiates == nil &&
+					len(inst.GenericArgs) == len(genericType.InstanceType.TypeParameters) {
+					inst.Instantiates = genericType.InstanceType
+				}
+			}
+		} else if obj.Instantiates == nil && len(obj.GenericArgs) == len(genericType.TypeParameters) {
+			obj.Instantiates = genericType
+		}
+		if cacheable && obj.Instantiates == genericType && c.genericClosed(genericType) {
+			obj.ClosedInstance = true
+		}
+	}
+	if cacheable {
+		if len(c.instCache.inst) > 1<<18 {
+			clear(c.instCache.inst)
+		}
+		c.instCache.inst[key] = instantiatedType
+	}
 
-	debugPrintf("// [Checker] Instantiated type: %s\n", instantiatedType.String())
+	if checkerDebug {
+		debugPrintf("// [Checker] Instantiated type: %s\n", instantiatedType.String())
+	}
 	return instantiatedType
+}
+
+// isOwnTypeParameters reports whether args are the generic's own type
+// parameters, in order.
+func isOwnTypeParameters(generic *types.GenericType, args []types.Type) bool {
+	if len(args) != len(generic.TypeParameters) || generic.Body == nil {
+		return false
+	}
+	for i, arg := range args {
+		tp, ok := arg.(*types.TypeParameterType)
+		if !ok || tp.Parameter != generic.TypeParameters[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // substituteTypes recursively substitutes TypeParameterType with concrete types
@@ -1231,10 +2095,24 @@ func (c *Checker) substituteTypesWithVisited(t types.Type, substitution map[stri
 	}
 
 	switch typ := t.(type) {
+	case *types.TypePredicateType:
+		// `x is S` instantiates its tested type, as tsc's
+		// instantiateTypePredicate does.
+		if inner := c.substituteTypesWithVisited(typ.Type, substitution, visited); inner != typ.Type {
+			return &types.TypePredicateType{ParameterName: typ.ParameterName, Type: inner, Asserts: typ.Asserts}
+		}
+		return typ
+	case *types.InferType:
+		if replacement, exists := substitution[inferKey(typ.TypeParameter)]; exists {
+			return replacement
+		}
+		return typ
 	case *types.TypeParameterType:
 		// Replace type parameter with concrete type
 		if replacement, exists := substitution[typ.Parameter.Name]; exists {
-			debugPrintf("// [Checker] Substituting %s -> %s\n", typ.Parameter.Name, replacement.String())
+			if checkerDebug {
+				debugPrintf("// [Checker] Substituting %s -> %s\n", typ.Parameter.Name, replacement.String())
+			}
 			return replacement
 		}
 		// Type parameter not found in substitution - this shouldn't happen if validation is correct
@@ -1258,110 +2136,156 @@ func (c *Checker) substituteTypesWithVisited(t types.Type, substitution map[stri
 		return &types.ParameterizedForwardReferenceType{
 			ClassName:     typ.ClassName,
 			TypeArguments: newTypeArgs,
+			Scope:         typ.Scope,
 		}
 
+	case *types.InstantiatedType:
+		// `Promise<T>` inside a generic alias body: substitute the arguments
+		newArgs := make([]types.Type, len(typ.TypeArguments))
+		changed := false
+		for i, arg := range typ.TypeArguments {
+			newArgs[i] = c.substituteTypesWithVisited(arg, substitution, visited)
+			if newArgs[i] != arg {
+				changed = true
+			}
+		}
+		if !changed {
+			return typ
+		}
+		return types.NewInstantiatedType(typ.Generic, newArgs)
+
+	case *types.GenericTypeAliasForwardReference:
+		changed := false
+		args := make([]types.Type, len(typ.TypeArguments))
+		for k, arg := range typ.TypeArguments {
+			if arg == nil {
+				return typ
+			}
+			args[k] = c.substituteTypesWithVisited(arg, substitution, visited)
+			changed = changed || args[k] != arg
+		}
+		if !changed {
+			return typ
+		}
+		return &types.GenericTypeAliasForwardReference{AliasName: typ.AliasName, TypeArguments: args, Scope: typ.Scope}
+	case *types.ReadonlyType:
+		inner := c.substituteTypesWithVisited(typ.InnerType, substitution, visited)
+		if inner == typ.InnerType {
+			return typ
+		}
+		return types.NewReadonlyType(inner)
 	case *types.ArrayType:
 		// Recursively substitute element type
 		newElementType := c.substituteTypesWithVisited(typ.ElementType, substitution, visited)
 		return &types.ArrayType{ElementType: newElementType}
 
+	case *types.GenericType:
+		// A generic method (`m<C>(f: () => C): K<A, B & C>` in interface
+		// K<A, B>) takes the outer substitution in its body; its own
+		// parameters shadow outer ones of the same name.
+		body, isFunc := typ.Body.(*types.ObjectType)
+		if !isFunc || typ.InstanceType != nil || !body.IsCallable() {
+			return typ
+		}
+		if replacement, exists := visited[typ]; exists {
+			return replacement
+		}
+		bodySubstitution, bodyVisited := substitution, visited
+		if unshadowed, shadows := unshadowedNames(substitution, typ.TypeParameters); shadows {
+			if len(unshadowed) == 0 {
+				return typ
+			}
+			bodySubstitution, bodyVisited = unshadowed, make(map[types.Type]types.Type)
+		}
+		// Own parameters whose default names an outer one (Promise<T>'s
+		// then<TResult1 = T>) are fresh copies with it substituted, which the
+		// body then names. FIXME: constraints naming an outer parameter keep
+		// it; freshening them too broke substitution memoization (tRPC hung).
+		ownParams := typ.TypeParameters
+		for i, tp := range typ.TypeParameters {
+			if tp == nil || tp.Default == nil {
+				continue
+			}
+			def := c.substituteTypesWithVisited(tp.Default, bodySubstitution, make(map[types.Type]types.Type))
+			con := tp.Constraint
+			if def == tp.Default {
+				continue
+			}
+			if &ownParams[0] == &typ.TypeParameters[0] {
+				ownParams = slices.Clone(typ.TypeParameters)
+				bodySubstitution = maps.Clone(bodySubstitution)
+				bodyVisited = make(map[types.Type]types.Type)
+			}
+			fresh := *tp
+			fresh.Default, fresh.Constraint = def, con
+			ownParams[i] = &fresh
+			bodySubstitution[tp.Name] = &types.TypeParameterType{Parameter: &fresh}
+		}
+		newBody := c.substituteTypesWithVisited(body, bodySubstitution, bodyVisited)
+		if newBody == typ.Body {
+			visited[typ] = typ
+			return typ
+		}
+		result := &types.GenericType{Name: typ.Name, TypeParameters: ownParams, Body: newBody}
+		visited[typ] = result
+		return result
+
 	case *types.ObjectType:
 		if replacement, exists := visited[typ]; exists {
 			return replacement
 		}
+		if typ.ClassMeta != nil && typ.ClassMeta.IsClassInstance && len(typ.GenericArgs) == 0 && typ.Instantiates == nil {
+			// A non-generic class's instances are one nominal type
+			// (QueryClient has #private members): never copied.
+			visited[typ] = typ
+			return typ
+		}
+		if c.instantiationUnchanged(typ, substitution, visited) {
+			visited[typ] = typ
+			return typ
+		}
+		if mentions, seen := c.objectMayMention(typ, substitution); !mentions {
+			// Nothing to substitute: keep the object rather than deep-copy
+			// it (instantiating zod's aliases copied whole class types).
+			// The walk that found no mention explored everything reachable
+			// from every object it entered, so substitution keeps those too:
+			// asking again per object rewalked (and materialized) the same
+			// graph, quadratic on playwright's types with @types/node.
+			for kept := range seen {
+				if _, done := visited[kept]; !done {
+					visited[kept] = kept
+				}
+			}
+			return typ
+		}
+		if typ.Pending {
+			// A class its declaration fills in later, in place: keep the
+			// reference, a copy would stay empty.
+			return typ
+		}
 
-		// Handle ObjectType with properties and call signatures
+		// The copy's members are substituted when first read: most members
+		// of most instantiations (a method's parameter types in a .d.ts) are
+		// never read.
 		result := &types.ObjectType{
-			Properties:         make(map[string]types.Type),
-			OptionalProperties: make(map[string]bool),
-			ReadOnlyProperties: make(map[string]bool),
-			BaseTypes:          typ.BaseTypes,
+			PropertyDocs:       typ.PropertyDocs,
+			Doc:                typ.Doc,
 			IsReflectIntrinsic: typ.IsReflectIntrinsic,
+			IsInterface:        typ.IsInterface,
 		}
 		visited[typ] = result
-
-		// Copy and substitute property types
-		for propName, propType := range typ.Properties {
-			result.Properties[propName] = c.substituteTypesWithVisited(propType, substitution, visited)
-		}
-		for propName, isOptional := range typ.OptionalProperties {
-			result.OptionalProperties[propName] = isOptional
-		}
-		for propName, isReadOnly := range typ.ReadOnlyProperties {
-			result.ReadOnlyProperties[propName] = isReadOnly
-		}
-
-		if typ.IndexSignatures != nil {
-			result.IndexSignatures = make([]*types.IndexSignature, len(typ.IndexSignatures))
-			for i, sig := range typ.IndexSignatures {
-				result.IndexSignatures[i] = &types.IndexSignature{
-					KeyType:        c.substituteTypesWithVisited(sig.KeyType, substitution, visited),
-					ValueType:      c.substituteTypesWithVisited(sig.ValueType, substitution, visited),
-					IsMapped:       sig.IsMapped,
-					TypeParameter:  sig.TypeParameter,
-					ConstraintType: c.substituteTypesWithVisited(sig.ConstraintType, substitution, visited),
-				}
-			}
-		}
-
-		// Copy and substitute call signatures
-		if typ.CallSignatures != nil {
-			result.CallSignatures = make([]*types.Signature, len(typ.CallSignatures))
-			for i, sig := range typ.CallSignatures {
-				newParamTypes := make([]types.Type, len(sig.ParameterTypes))
-				for j, paramType := range sig.ParameterTypes {
-					newParamTypes[j] = c.substituteTypesWithVisited(paramType, substitution, visited)
-				}
-
-				newReturnType := c.substituteTypesWithVisited(sig.ReturnType, substitution, visited)
-				newRestParamType := c.substituteTypesWithVisited(sig.RestParameterType, substitution, visited)
-
-				result.CallSignatures[i] = &types.Signature{
-					TypeParameters:    sig.TypeParameters,
-					ParameterNames:    sig.ParameterNames,
-					ParameterTypes:    newParamTypes,
-					ReturnType:        newReturnType,
-					OptionalParams:    sig.OptionalParams, // Copy optional flags
-					IsVariadic:        sig.IsVariadic,
-					RestParameterType: newRestParamType,
-				}
-			}
-		}
-
-		// Copy construct signatures (if any)
-		if typ.ConstructSignatures != nil {
-			result.ConstructSignatures = make([]*types.Signature, len(typ.ConstructSignatures))
-			for i, sig := range typ.ConstructSignatures {
-				newParamTypes := make([]types.Type, len(sig.ParameterTypes))
-				for j, paramType := range sig.ParameterTypes {
-					newParamTypes[j] = c.substituteTypesWithVisited(paramType, substitution, visited)
-				}
-
-				newReturnType := c.substituteTypesWithVisited(sig.ReturnType, substitution, visited)
-				newRestParamType := c.substituteTypesWithVisited(sig.RestParameterType, substitution, visited)
-
-				result.ConstructSignatures[i] = &types.Signature{
-					TypeParameters:    sig.TypeParameters,
-					ParameterNames:    sig.ParameterNames,
-					ParameterTypes:    newParamTypes,
-					ReturnType:        newReturnType,
-					OptionalParams:    sig.OptionalParams,
-					IsVariadic:        sig.IsVariadic,
-					RestParameterType: newRestParamType,
-				}
-			}
-		}
-
-		// Copy ClassMeta to preserve class instance information
+		typ.CopyDisplay(result, func(a types.Type) types.Type { return c.substituteTypesWithVisited(a, substitution, visited) })
 		if typ.ClassMeta != nil {
-			result.ClassMeta = &types.ClassMetadata{
-				ClassName:          typ.ClassMeta.ClassName,
-				IsClassInstance:    typ.ClassMeta.IsClassInstance,
-				IsClassConstructor: typ.ClassMeta.IsClassConstructor,
-				MemberAccess:       typ.ClassMeta.MemberAccess,
-			}
+			// A full copy: SourceClassName and the inheritance fields drive
+			// protected/private access checks on an instantiated generic class (#613).
+			meta := *typ.ClassMeta
+			result.ClassMeta = &meta
 		}
-
+		if c.closedInstantiation(typ, substitution) {
+			result.Instantiates = typ.Instantiates
+			result.ClosedInstance = true
+		}
+		c.substituteMembersLazily(typ, result, substitution, visited)
 		return result
 
 	case *types.UnionType:
@@ -1386,24 +2310,84 @@ func (c *Checker) substituteTypesWithVisited(t types.Type, substitution map[stri
 		for i, elementType := range typ.ElementTypes {
 			newElementTypes[i] = c.substituteTypesWithVisited(elementType, substitution, visited)
 		}
-		return &types.TupleType{ElementTypes: newElementTypes}
+		var newRest types.Type
+		if typ.RestElementType != nil {
+			newRest = c.substituteTypesWithVisited(typ.RestElementType, substitution, visited)
+		}
+		// [H, ...T] with T a tuple spreads its elements.
+		if spread, ok := newRest.(*types.TupleType); ok {
+			flags := make([]bool, len(newElementTypes), len(newElementTypes)+len(spread.ElementTypes))
+			copy(flags, typ.OptionalElements)
+			for i, e := range spread.ElementTypes {
+				newElementTypes = append(newElementTypes, e)
+				flags = append(flags, i < len(spread.OptionalElements) && spread.OptionalElements[i])
+			}
+			return &types.TupleType{ElementTypes: newElementTypes, OptionalElements: flags, RestElementType: spread.RestElementType}
+		}
+		return &types.TupleType{ElementTypes: newElementTypes, OptionalElements: typ.OptionalElements, RestElementType: newRest}
 
 	case *types.MappedType:
+		// A homomorphic mapped type over an array or tuple maps its elements.
+		if mapped := c.mapHomomorphicOverArray(typ, substitution, visited); mapped != nil {
+			return mapped
+		}
+		if mapped := c.distributeHomomorphicMapped(typ, substitution, visited); mapped != nil {
+			return mapped
+		}
 		// Recursively substitute types in mapped type
-		newConstraintType := c.substituteTypesWithVisited(typ.ConstraintType, substitution, visited)
-		newValueType := c.substituteTypesWithVisited(typ.ValueType, substitution, visited)
+		var newConstraintType types.Type
+		if keyof, ok := typ.ConstraintType.(*types.KeyofType); ok {
+			// Keep `keyof T` unevaluated once T is an object: the mapped type
+			// is homomorphic and expansion copies T's `?` / readonly
+			// modifiers, which the evaluated key union would lose (#638).
+			operand := c.substituteTypesWithVisited(keyof.OperandType, substitution, visited)
+			if _, isObj := c.structuralObject(operand); isObj {
+				newConstraintType = &types.KeyofType{OperandType: operand}
+			} else {
+				newConstraintType = c.computeKeyofType(operand)
+			}
+		} else {
+			newConstraintType = c.substituteTypesWithVisited(typ.ConstraintType, substitution, visited)
+		}
+		// The value means the mapped type's own key, not an outer one. A
+		// substituted type that mentions a parameter of the key's name would
+		// be captured by it (Readonly<P> in React's Component<P>: T := P
+		// makes `T[P]` read `P[P]`), so the key is renamed first.
+		keyName, valueType := typ.TypeParameter, typ.ValueType
+		if mappedKeyCaptures(substitution, keyName, valueType) {
+			fresh := fmt.Sprintf("%s_%d", keyName, len(substitution))
+			renamed := &types.TypeParameterType{Parameter: &types.TypeParameter{Name: fresh, Constraint: types.Any}}
+			valueType = c.substituteTypesWithVisited(valueType, map[string]types.Type{keyName: renamed}, make(map[types.Type]types.Type))
+			keyName = fresh
+		}
+		newValueType := valueType
+		if unshadowed, shadows := unshadowedNames(substitution, []*types.TypeParameter{{Name: keyName}}); !shadows {
+			newValueType = c.substituteTypesWithVisited(valueType, substitution, visited)
+		} else if len(unshadowed) > 0 {
+			newValueType = c.substituteTypesWithVisited(valueType, unshadowed, make(map[types.Type]types.Type))
+		}
 
+		var newModifiers types.Type
+		if typ.ModifiersType != nil {
+			newModifiers = c.substituteTypesWithVisited(typ.ModifiersType, substitution, visited)
+		}
 		return &types.MappedType{
-			TypeParameter:    typ.TypeParameter, // Keep parameter name as-is
+			TypeParameter:    keyName,
 			ConstraintType:   newConstraintType,
 			ValueType:        newValueType,
 			OptionalModifier: typ.OptionalModifier,
 			ReadonlyModifier: typ.ReadonlyModifier,
+			ModifiersType:    newModifiers,
 		}
 
 	case *types.KeyofType:
 		// Substitute the operand type
 		newOperandType := c.substituteTypesWithVisited(typ.OperandType, substitution, visited)
+		if q, deferred := c.resolveTypeofTypeIfNeeded(newOperandType).(*types.TypeofType); deferred {
+			// `ValueOf<typeof X>` in an alias hoisted before X is typed:
+			// keyof X once it is, not keyof of nothing.
+			return &types.KeyofType{OperandType: q}
+		}
 		// Compute the keyof type after substitution
 		return c.computeKeyofType(newOperandType)
 
@@ -1411,27 +2395,47 @@ func (c *Checker) substituteTypesWithVisited(t types.Type, substitution map[stri
 		// Substitute both object and index types
 		newObjectType := c.substituteTypesWithVisited(typ.ObjectType, substitution, visited)
 		newIndexType := c.substituteTypesWithVisited(typ.IndexType, substitution, visited)
+		// Once both sides are concrete, T[K] is just a property type, also for
+		// a mapped object or a union key (`{ [k in keyof T]: ... }[keyof T]`).
+		_, objIsParam := newObjectType.(*types.TypeParameterType)
+		_, idxIsParam := newIndexType.(*types.TypeParameterType)
+		_, objIsQuery := c.resolveTypeofTypeIfNeeded(newObjectType).(*types.TypeofType)
+		if !objIsParam && !idxIsParam && !objIsQuery {
+			if resolved := c.computeIndexedAccessType(newObjectType, newIndexType); resolved != nil {
+				return resolved
+			}
+		}
 		return &types.IndexedAccessType{
 			ObjectType: newObjectType,
 			IndexType:  newIndexType,
 		}
 
 	case *types.ConditionalType:
+		if distributed, ok := c.distributeConditional(typ, substitution); ok {
+			return distributed
+		}
 		// Substitute check type and false type
 		newCheckType := c.substituteTypesWithVisited(typ.CheckType, substitution, visited)
 		newFalseType := c.substituteTypesWithVisited(typ.FalseType, substitution, visited)
+		// Its own `infer X` shadows an enclosing conditional's X being
+		// substituted (a recursive alias expanded in a true branch).
+		if shadowed := shadowOwnInfers(typ.ExtendsType, substitution); shadowed != nil {
+			substitution, visited = shadowed, make(map[types.Type]types.Type)
+		}
 
 		// For extends type, don't substitute infer types - they should remain as inference placeholders
-		newExtendsType := c.substituteTypesPreservingInfer(typ.ExtendsType, substitution)
+		newExtendsType := c.substituteTypesPreservingInferVisited(typ.ExtendsType, substitution, visited)
 
 		// For true type, don't substitute infer types - they will be replaced by inference results
-		newTrueType := c.substituteTypesPreservingInfer(typ.TrueType, substitution)
+		newTrueType := c.substituteTypesPreservingInferVisited(typ.TrueType, substitution, visited)
 
 		// Try to compute the result with substituted types
 		debugPrintf("// [SubstituteTypes] About to compute conditional type...\n")
 		resolvedType := c.computeConditionalType(newCheckType, newExtendsType, newTrueType, newFalseType)
 		if resolvedType != nil {
-			debugPrintf("// [SubstituteTypes] Conditional type resolved to: %s\n", resolvedType.String())
+			if checkerDebug {
+				debugPrintf("// [SubstituteTypes] Conditional type resolved to: %s\n", resolvedType.String())
+			}
 			return resolvedType
 		}
 		debugPrintf("// [SubstituteTypes] Conditional type computation returned nil, keeping conditional type\n")
@@ -1443,6 +2447,9 @@ func (c *Checker) substituteTypesWithVisited(t types.Type, substitution map[stri
 			TrueType:    newTrueType,
 			FalseType:   newFalseType,
 		}
+
+	case *types.StringMappingType:
+		return types.NewStringMappingType(typ.Kind, c.substituteTypesWithVisited(typ.Type, substitution, visited))
 
 	case *types.TemplateLiteralType:
 		// Substitute types in template literal type parts
@@ -1491,13 +2498,40 @@ func (c *Checker) resolveKeyofTypeExpression(node *parser.KeyofTypeExpression) t
 		return nil
 	}
 
+	if _, ok := operandType.(*types.TypeofType); ok {
+		// `type K = keyof typeof C` hoisted above `const C = {...}`: keyed
+		// once C has a type (resolveTypeofInType), not never now.
+		return &types.KeyofType{OperandType: operandType}
+	}
 	// Compute the actual keyof type by extracting keys from the operand type
 	return c.computeKeyofType(operandType)
+}
+
+// resolveTypeofImport resolves `typeof import("x").a.b`: the module namespace
+// object, then its members.
+func (c *Checker) resolveTypeofImport(node *parser.TypeofTypeExpression) types.Type {
+	ns := c.importTypeNamespace(node.Import)
+	if ns == nil {
+		return types.Any
+	}
+	var t types.Type = ns.ValueShape
+	for _, name := range node.Path {
+		member := c.getPropertyTypeFromType(t, name, false)
+		if member == nil {
+			c.addErrorWithCode(node, errors.TS2339, fmt.Sprintf("Property '%s' does not exist on type '%s'.", name, t.String()))
+			return types.Any
+		}
+		t = member
+	}
+	return t
 }
 
 // resolveTypeofTypeExpression resolves a typeof type expression to the type of a variable.
 // Handles both simple names ('typeof x') and dotted paths ('typeof M2.Point').
 func (c *Checker) resolveTypeofTypeExpression(node *parser.TypeofTypeExpression) types.Type {
+	if node.Import != nil {
+		return c.resolveTypeofImport(node)
+	}
 	path := node.Path
 	if len(path) == 0 {
 		path = []string{node.Identifier}
@@ -1509,40 +2543,41 @@ func (c *Checker) resolveTypeofTypeExpression(node *parser.TypeofTypeExpression)
 		return nil
 	}
 
+	if path[0] == "this" {
+		return c.resolveTypeofThisPath(node, path)
+	}
+
 	// Resolve the first segment from the environment.
+	c.inferPendingForTypeof(path[0])
 	varType, _, found := c.env.Resolve(path[0])
+	if found {
+		if c.isBuiltinGlobalThis(path[0], varType) {
+			varType = c.globalThisType()
+		}
+		varType = c.checkNamespaceUsedAsValue(&parser.Identifier{Token: node.Token, Value: path[0]}, varType)
+	}
 	if !found {
 		if len(path) == 1 {
 			c.unresolvedTypeofNodes = append(c.unresolvedTypeofNodes, node)
-			return &types.TypeofType{Identifier: node.Identifier}
+			c.unresolvedTypeofTypeOnly = append(c.unresolvedTypeofTypeOnly, c.isTypeOnlyName(node.Identifier))
+			c.unresolvedTypeofEnvs = append(c.unresolvedTypeofEnvs, c.env)
+			return &types.TypeofType{Identifier: node.Identifier, Scope: c.env}
 		}
-		c.addError(node, fmt.Sprintf("Cannot find name '%s'", path[0]))
-		return nil
+		// Not declared yet (a hoisted annotation): resolve it later.
+		c.unresolvedTypeofNodes = append(c.unresolvedTypeofNodes, node)
+		c.unresolvedTypeofTypeOnly = append(c.unresolvedTypeofTypeOnly, false)
+		c.unresolvedTypeofEnvs = append(c.unresolvedTypeofEnvs, c.env)
+		return &types.TypeofType{Identifier: path[0], Path: path, Scope: c.env}
 	}
 
-	// Walk remaining path segments through namespace ValueShape properties.
-	for i := 1; i < len(path); i++ {
-		seg := path[i]
-		switch t := varType.(type) {
-		case *types.ObjectType:
-			if prop, ok := t.Properties[seg]; ok {
-				varType = prop
-			} else {
-				c.addError(node, fmt.Sprintf("property '%s' does not exist on type '%s'", seg, t.String()))
-				return nil
-			}
-		case *types.NamespaceType:
-			if prop, ok := t.ValueShape.Properties[seg]; ok {
-				varType = prop
-			} else if member := t.LookupTypeMember(seg); member != nil {
-				varType = member
-			} else {
-				c.addError(node, fmt.Sprintf("Namespace '%s' has no exported member '%s'", path[i-1], seg))
-				return nil
-			}
-		default:
-			c.addError(node, fmt.Sprintf("cannot access member '%s' on non-object type", seg))
-			return nil
+	varType, ok := c.walkTypeofPath(node, path, varType)
+	if !ok {
+		return nil
+	}
+	if len(path) > 1 {
+		// `typeof x.p` where a guard narrowed x.p.
+		if narrowed := typeOfRefIn(c.env, strings.Join(path, ".")); narrowed != nil && !isNarrowingMarker(narrowed) {
+			varType = narrowed
 		}
 	}
 
@@ -1550,15 +2585,55 @@ func (c *Checker) resolveTypeofTypeExpression(node *parser.TypeofTypeExpression)
 	return varType
 }
 
+// resolveTypeofThisPath checks `typeof this.a.b` the way tsc does: as the
+// expression `this.a.b` at the annotation's position, so the current this
+// type, its narrowing and the usual access errors all apply.
+func (c *Checker) resolveTypeofThisPath(node *parser.TypeofTypeExpression, path []string) types.Type {
+	this := &parser.ThisExpression{Token: node.Token}
+	saved := c.typeQueryThis
+	c.typeQueryThis = this
+	defer func() { c.typeQueryThis = saved }()
+	var expr parser.Expression = this
+	for _, seg := range path[1:] {
+		expr = &parser.MemberExpression{Token: node.Token, Object: expr, Property: &parser.Identifier{Token: node.Token, Value: seg}}
+	}
+	c.visit(expr)
+	if t := expr.GetComputedType(); t != nil {
+		return t
+	}
+	return types.Any
+}
+
 // resolveTypeofTypeIfNeeded resolves a TypeofType forward reference if needed
 func (c *Checker) resolveTypeofTypeIfNeeded(t types.Type) types.Type {
 	if typeofType, ok := t.(*types.TypeofType); ok {
 		debugPrintf("// [Checker resolveTypeofTypeIfNeeded] Resolving forward reference for typeof %s\n", typeofType.Identifier)
 
-		// Look up the identifier in the environment
-		varType, _, found := c.env.Resolve(typeofType.Identifier)
+		// Look up the identifier where the query was written.
+		env := c.env
+		if scope, ok := typeofType.Scope.(*Environment); ok && scope != nil {
+			env = scope
+		}
+		c.inferPendingForTypeof(typeofType.Identifier)
+		varType, _, found := env.Resolve(typeofType.Identifier)
+		if found && varType == types.Any {
+			if owner := env.definingScope(typeofType.Identifier); owner != nil && owner.inferPending != nil {
+				owner.inferPending(typeofType.Identifier)
+				varType, _, found = env.Resolve(typeofType.Identifier)
+			}
+		}
 		if found {
+			if c.isBuiltinGlobalThis(typeofType.Identifier, varType) {
+				varType = c.globalThisType()
+			}
 			debugPrintf("// [Checker resolveTypeofTypeIfNeeded] Successfully resolved typeof %s to %T\n", typeofType.Identifier, varType)
+			if len(typeofType.Path) > 1 {
+				walked, ok := c.speculativeTypeofPath(typeofType.Path, varType)
+				if !ok {
+					return typeofType
+				}
+				return walked
+			}
 			return varType
 		} else {
 			debugPrintf("// [Checker resolveTypeofTypeIfNeeded] Still cannot resolve typeof %s, keeping forward reference\n", typeofType.Identifier)
@@ -1567,6 +2642,90 @@ func (c *Checker) resolveTypeofTypeIfNeeded(t types.Type) types.Type {
 		}
 	}
 	// Not a TypeofType, return as-is
+	return c.resolveDeferredTypeofIndex(t, false)
+}
+
+// settleAliasTypeofs resolves the `typeof` queries an alias declared before
+// their values were typed still holds, alone or as union members (trpc's
+// `const X = 0; type X = typeof X;` and a union of such aliases).
+func (c *Checker) settleAliasTypeofs(t types.Type) types.Type {
+	switch tt := t.(type) {
+	case *types.TypeofType:
+		return c.resolveTypeofTypeIfNeeded(t)
+	case *types.KeyofType:
+		// `keyof typeof X` kept deferred by an instantiation (ValueOf<typeof X>).
+		if q, ok := tt.OperandType.(*types.TypeofType); ok {
+			if r := c.resolveTypeofTypeIfNeeded(q); r != q && r != types.Any {
+				return c.computeKeyofType(r)
+			}
+		}
+	case *types.IndexedAccessType:
+		if _, ok := tt.ObjectType.(*types.TypeofType); ok {
+			obj := c.settleAliasTypeofs(tt.ObjectType)
+			idx := c.settleAliasTypeofs(tt.IndexType)
+			if _, still := obj.(*types.TypeofType); !still && obj != types.Any {
+				if r := c.computeIndexedAccessType(obj, idx); r != nil {
+					return r
+				}
+			}
+		}
+	case *types.UnionType:
+		var members []types.Type
+		for i, m := range tt.Types {
+			if _, ok := m.(*types.TypeofType); !ok {
+				continue
+			}
+			r := c.resolveTypeofTypeIfNeeded(m)
+			if r == m {
+				continue
+			}
+			if members == nil {
+				members = append([]types.Type(nil), tt.Types...)
+			}
+			members[i] = r
+		}
+		if members != nil {
+			return types.NewUnionType(members...)
+		}
+	}
+	return t
+}
+
+// resolveDeferredTypeofIndex resolves `(typeof X)[K]`, alone or in a union,
+// that was written before X had a type (a hoisted signature or type alias)
+// and so was left as an IndexedAccessType (#638).
+//
+// With anyIsFinal, a `typeof X` that still resolves to any (X read from a
+// hoisted function body before its initializer was checked) indexes to any;
+// otherwise it stays deferred so a later use can see X's real type.
+func (c *Checker) resolveDeferredTypeofIndex(t types.Type, anyIsFinal bool) types.Type {
+	switch tt := t.(type) {
+	case *types.IndexedAccessType:
+		if _, ok := tt.ObjectType.(*types.TypeofType); ok {
+			if resolved := c.computeIndexedAccessType(tt.ObjectType, tt.IndexType); resolved != nil {
+				return resolved
+			}
+			if object := c.resolveTypeofTypeIfNeeded(tt.ObjectType); object != tt.ObjectType && object != types.Any {
+				// The index may be a deferred `keyof typeof X` too.
+				if resolved := c.computeIndexedAccessType(object, c.settleAliasTypeofs(tt.IndexType)); resolved != nil {
+					return resolved
+				}
+			}
+			if anyIsFinal && c.resolveTypeofTypeIfNeeded(tt.ObjectType) == types.Any {
+				return types.Any
+			}
+		}
+	case *types.UnionType:
+		changed := false
+		members := make([]types.Type, len(tt.Types))
+		for i, m := range tt.Types {
+			members[i] = c.resolveDeferredTypeofIndex(m, anyIsFinal)
+			changed = changed || members[i] != m
+		}
+		if changed {
+			return types.NewUnionType(members...)
+		}
+	}
 	return t
 }
 
@@ -1577,50 +2736,162 @@ func (c *Checker) resolveInferTypeExpression(node *parser.InferTypeExpression) t
 		return nil
 	}
 
-	// Create an InferType that represents the inferred type placeholder
-	// The actual inference happens during conditional type resolution
-	return &types.InferType{
-		TypeParameter: node.TypeParameter,
+	// The placeholder the conditional's infer scope binds (withInferScope),
+	// so what is learnt about it here (an implied constraint) holds where
+	// the true branch names it.
+	var it *types.InferType
+	if t, ok := c.env.ResolveType(node.TypeParameter); ok {
+		it, _ = t.(*types.InferType)
 	}
+	if it == nil {
+		// Create an InferType that represents the inferred type placeholder
+		// The actual inference happens during conditional type resolution
+		it = &types.InferType{TypeParameter: node.TypeParameter}
+	}
+	if node.Constraint != nil && it.Extends == nil {
+		if constraint := c.resolveTypeAnnotation(node.Constraint); constraint != nil {
+			it.Extends = constraint
+			if it.Constraint == nil {
+				it.Constraint = constraint
+			}
+		}
+	}
+	return it
 }
 
 // computeKeyofType computes the keyof type for a given type
 func (c *Checker) computeKeyofType(operandType types.Type) types.Type {
 	switch typ := operandType.(type) {
-	case *types.ObjectType:
-		// Extract property names and create string literal types
-		var keyTypes []types.Type
-
-		// Add regular properties
-		for propName := range typ.Properties {
-			keyTypes = append(keyTypes, &types.LiteralType{
-				Value: vm.String(propName),
-			})
+	case *types.EnumType:
+		// keyof typeof E: the member names.
+		var keys []types.Type
+		for _, name := range typ.OrderedMemberNames() {
+			keys = append(keys, &types.LiteralType{Value: vm.String(name)})
 		}
-
-		// If there are no properties, keyof should be never
+		switch len(keys) {
+		case 0:
+			return types.Never
+		case 1:
+			return keys[0]
+		}
+		return types.NewUnionType(keys...)
+	case *types.ObjectType:
+		// Property names as string literals, in declaration order, then
+		// inherited ones; a string index signature adds string | number.
+		var keyTypes []types.Type
+		seen := map[string]bool{}
+		add := func(name string) {
+			if strings.HasPrefix(name, "#") {
+				return // private names are not keys
+			}
+			if !seen[name] {
+				seen[name] = true
+				keyTypes = append(keyTypes, &types.LiteralType{Value: vm.String(name)})
+			}
+		}
+		for _, name := range typ.PropertyNames() {
+			add(name)
+		}
+		if len(typ.Bases()) > 0 {
+			inherited := typ.GetEffectiveProperties()
+			names := make([]string, 0, len(inherited))
+			for name := range inherited {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				add(name)
+			}
+		}
+		for _, sig := range typ.IndexSigs() {
+			if sig == nil {
+				continue
+			}
+			switch sig.KeyType {
+			case types.String:
+				keyTypes = append(keyTypes, types.String, types.Number)
+			case types.Number:
+				keyTypes = append(keyTypes, types.Number)
+			}
+		}
 		if len(keyTypes) == 0 {
 			return types.Never
 		}
-
-		// If there's only one key, return the literal type directly
 		if len(keyTypes) == 1 {
 			return keyTypes[0]
 		}
-
-		// Return union of all key literal types
 		return types.NewUnionType(keyTypes...)
+
+	case *types.MappedType:
+		// keyof { [P in K]: X } is K; expand first so `keyof T` constraints
+		// that are concrete by now resolve.
+		if expanded := c.expandMappedType(typ); expanded != nil {
+			if obj, ok := expanded.(*types.ObjectType); ok {
+				return c.computeKeyofType(obj)
+			}
+		}
+		if typ.ConstraintType != nil {
+			return typ.ConstraintType
+		}
+		return &types.KeyofType{OperandType: operandType}
+
+	case *types.IntersectionType:
+		// keyof (A & B) = keyof A | keyof B
+		var keys []types.Type
+		for _, member := range typ.Types {
+			k := c.computeKeyofType(member)
+			if _, deferred := k.(*types.KeyofType); deferred {
+				return &types.KeyofType{OperandType: operandType}
+			}
+			if k != types.Never {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			return types.Never
+		}
+		return types.NewUnionType(keys...)
+
+	case *types.UnionType:
+		// keyof (A | B) = the keys A and B share
+		var common []types.Type
+		for i, member := range typ.Types {
+			k := c.computeKeyofType(member)
+			if _, deferred := k.(*types.KeyofType); deferred {
+				return &types.KeyofType{OperandType: operandType}
+			}
+			if i == 0 {
+				common = keyMembers(k)
+				continue
+			}
+			mine := keyMembers(k)
+			var kept []types.Type
+			for _, ck := range common {
+				for _, mk := range mine {
+					if ck.Equals(mk) || (mk == types.String && isStringLiteral(ck)) {
+						kept = append(kept, ck)
+						break
+					}
+				}
+			}
+			common = kept
+		}
+		if len(common) == 0 {
+			return types.Never
+		}
+		return types.NewUnionType(common...)
 
 	default:
 		// Handle special cases
 		if operandType == types.Any {
-			// keyof any should be string | number | symbol (simplified to string for now)
-			return types.String
+			// keyof any is every property key.
+			return types.NewUnionType(types.String, types.Number, types.Symbol)
 		}
 		switch operandType.(type) {
 		case *types.TypeParameterType, *types.ForwardReferenceType,
 			*types.TypeAliasForwardReference, *types.GenericTypeAliasForwardReference,
-			*types.ParameterizedForwardReferenceType, *types.InstantiatedType:
+			*types.ParameterizedForwardReferenceType, *types.InstantiatedType,
+			*types.ConditionalType, *types.IndexedAccessType:
 			// Generic or unresolved operands may gain concrete properties during
 			// substitution. Preserve keyof so mapped types like
 			// { [P in keyof T]: T[P] } can expand after T is instantiated.
@@ -1630,6 +2901,22 @@ func (c *Checker) computeKeyofType(operandType types.Type) types.Type {
 		// TODO: Handle other types like arrays (which should include numeric indices)
 		return types.Never
 	}
+}
+
+// keyMembers lists a keyof result's members.
+func keyMembers(k types.Type) []types.Type {
+	if u, ok := k.(*types.UnionType); ok {
+		return u.Types
+	}
+	if k == types.Never {
+		return nil
+	}
+	return []types.Type{k}
+}
+
+func isStringLiteral(t types.Type) bool {
+	lit, ok := t.(*types.LiteralType)
+	return ok && lit.Value.Type() == vm.TypeString
 }
 
 // resolveTypePredicateExpression resolves a type predicate expression to a TypePredicateType
@@ -1653,6 +2940,7 @@ func (c *Checker) resolveTypePredicateExpression(node *parser.TypePredicateExpre
 	return &types.TypePredicateType{
 		ParameterName: node.Parameter.Value,
 		Type:          predicateType,
+		Asserts:       node.Asserts,
 	}
 }
 
@@ -1704,12 +2992,34 @@ func (c *Checker) resolveMappedTypeExpression(node *parser.MappedTypeExpression)
 		return nil
 	}
 
+	// `[k in keyof X]` over a concrete X is homomorphic: X's members keep
+	// their `?` and `readonly` (zod's flatten over addQuestionMarks), so the
+	// constraint stays `keyof X` for the expansion to see X.
+	mappedConstraint := constraintType
+	if keyofNode, ok := node.ConstraintType.(*parser.KeyofTypeExpression); ok {
+		if operand := c.resolveTypeAnnotation(keyofNode.Type); operand != nil {
+			if _, ok := c.structuralObject(operand); ok {
+				mappedConstraint = &types.KeyofType{OperandType: operand}
+			}
+		}
+	}
+
+	// `[k in K]` with K constrained to `keyof X` copies X's modifiers once
+	// K is substituted (Pick).
+	var modifiers types.Type
+	if tp, ok := constraintType.(*types.TypeParameterType); ok && tp.Parameter != nil {
+		if keyof, ok := tp.Parameter.Constraint.(*types.KeyofType); ok {
+			modifiers = keyof.OperandType
+		}
+	}
+
 	return &types.MappedType{
 		TypeParameter:    node.TypeParameter.Value,
-		ConstraintType:   constraintType,
+		ConstraintType:   mappedConstraint,
 		ValueType:        valueType,
 		ReadonlyModifier: node.ReadonlyModifier,
 		OptionalModifier: node.OptionalModifier,
+		ModifiersType:    modifiers,
 	}
 }
 
@@ -1744,6 +3054,7 @@ func (c *Checker) resolveIndexedAccessTypeExpression(node *parser.IndexedAccessT
 	if resolvedType != nil {
 		return resolvedType
 	}
+	c.checkIndexedAccessKeyExists(node.IndexType, objectType, indexType)
 
 	// If we can't resolve it now, return an IndexedAccessType for later resolution
 	return &types.IndexedAccessType{
@@ -1781,13 +3092,22 @@ func (c *Checker) resolveConditionalTypeExpression(node *parser.ConditionalTypeE
 		return nil
 	}
 
-	extendsType := c.resolveTypeAnnotation(node.ExtendsType)
+	// The extends clause is resolved in the infer scope too, so `infer X`
+	// there is the placeholder the true branch names X by.
+	var extendsType, trueType types.Type
+	c.withInferScope(node.ExtendsType, func() {
+		extendsType = c.resolveTypeAnnotation(node.ExtendsType)
+		if extendsType == nil {
+			return
+		}
+		c.withTrueBranchConstraint(checkType, extendsType, func() {
+			trueType = c.resolveTypeAnnotation(node.TrueType)
+		})
+	})
 	if extendsType == nil {
 		// Error already reported by resolveTypeAnnotation
 		return nil
 	}
-
-	trueType := c.resolveTypeAnnotation(node.TrueType)
 	if trueType == nil {
 		// Error already reported by resolveTypeAnnotation
 		return nil
@@ -1809,14 +3129,94 @@ func (c *Checker) resolveConditionalTypeExpression(node *parser.ConditionalTypeE
 	}
 }
 
+// distributeConditional instantiates a distributive conditional type, one
+// whose check type is a naked type parameter, with that parameter bound to
+// a union or never: each member instantiates the conditional on its own and
+// the results are unioned (`{ w: A } | { w: B }` for W<A | B>), and never
+// gives never.
+func (c *Checker) distributeConditional(cond *types.ConditionalType, substitution map[string]types.Type) (types.Type, bool) {
+	tp, ok := cond.CheckType.(*types.TypeParameterType)
+	if !ok || tp.Parameter == nil {
+		return nil, false
+	}
+	arg, ok := substitution[tp.Parameter.Name]
+	if !ok {
+		return nil, false
+	}
+	if arg == types.Never {
+		return types.Never, true
+	}
+	union, ok := arg.(*types.UnionType)
+	if !ok {
+		return nil, false
+	}
+	results := make([]types.Type, 0, len(union.Types))
+	memberSubstitution := maps.Clone(substitution)
+	for _, member := range union.Types {
+		memberSubstitution[tp.Parameter.Name] = member
+		if r := c.substituteTypesWithVisited(cond, memberSubstitution, make(map[types.Type]types.Type)); r != types.Never {
+			results = append(results, c.expandConcreteMapped(r))
+		}
+	}
+	if len(results) == 0 {
+		return types.Never, true
+	}
+	return types.NewUnionType(results...), true
+}
+
+// indexedMappedConstraint is the constraint of a generic mapped type indexed
+// by its own keys, `{ [K in keyof T]: X }[keyof T]`: X with K bound to the
+// keys, and of a conditional X its branches (trpc's FilterKeys, `TObj[TKey]
+// extends TFilter ? TKey : never`, which satisfies `keyof TObj`), as tsc's
+// getConstraintOfIndexedAccess does.
+func (c *Checker) indexedMappedConstraint(t types.Type) types.Type {
+	ia, ok := t.(*types.IndexedAccessType)
+	if !ok {
+		return t
+	}
+	mt, ok := ia.ObjectType.(*types.MappedType)
+	if !ok || mt.ConstraintType == nil || !mt.ConstraintType.Equals(ia.IndexType) {
+		return t
+	}
+	value := c.substituteTypes(mt.ValueType, map[string]types.Type{mt.TypeParameter: ia.IndexType})
+	if cond, ok := value.(*types.ConditionalType); ok {
+		return types.NewUnionType(cond.TrueType, cond.FalseType)
+	}
+	return value
+}
+
+// expandConcreteMapped expands a mapped type whose keys are known by now
+// (Omit<IncomingMessage, 'socket'> as a union member), which member lookups
+// on a union do not do themselves.
+func (c *Checker) expandConcreteMapped(t types.Type) types.Type {
+	if mt, ok := t.(*types.MappedType); ok {
+		if expanded, ok := c.expandMappedType(mt).(*types.ObjectType); ok {
+			return expanded
+		}
+	}
+	return t
+}
+
 // computeConditionalType computes the result of a conditional type like T extends U ? X : Y
 // Enhanced to handle infer types for type inference
 func (c *Checker) computeConditionalType(checkType, extendsType, trueType, falseType types.Type) types.Type {
+	defer c.suspendIndexedConstraint()()
+	if checkType == nil || extendsType == nil || trueType == nil || falseType == nil {
+		return nil // a part failed to resolve: nothing to decide
+	}
 	debugPrintf("// [ConditionalType] === STARTING CONDITIONAL TYPE COMPUTATION ===\n")
-	debugPrintf("// [ConditionalType] CheckType: %s (Go type: %T)\n", checkType.String(), checkType)
-	debugPrintf("// [ConditionalType] ExtendsType: %s (Go type: %T)\n", extendsType.String(), extendsType)
-	debugPrintf("// [ConditionalType] TrueType: %s (Go type: %T)\n", trueType.String(), trueType)
-	debugPrintf("// [ConditionalType] FalseType: %s (Go type: %T)\n", falseType.String(), falseType)
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] CheckType: %s (Go type: %T)\n", checkType.String(), checkType)
+	}
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] ExtendsType: %s (Go type: %T)\n", extendsType.String(), extendsType)
+	}
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] TrueType: %s (Go type: %T)\n", trueType.String(), trueType)
+	}
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] FalseType: %s (Go type: %T)\n", falseType.String(), falseType)
+	}
 
 	// Distributive conditional types: when checkType is a union, distribute over its members
 	// This implements TypeScript's distributive conditional types behavior
@@ -1836,7 +3236,10 @@ func (c *Checker) computeConditionalType(checkType, extendsType, trueType, false
 				effectiveTrue = member
 			}
 			result := c.computeConditionalType(member, extendsType, effectiveTrue, effectiveFalse)
-			if result != nil && result != types.Never {
+			if result == nil {
+				return nil // a member cannot be decided yet: neither can the union
+			}
+			if result != types.Never {
 				resultTypes = append(resultTypes, result)
 			}
 		}
@@ -1844,6 +3247,65 @@ func (c *Checker) computeConditionalType(checkType, extendsType, trueType, false
 			return types.Never
 		}
 		return types.NewUnionType(resultTypes...)
+	}
+
+	// T[K] with T or K still a type parameter (a mapped type's value before
+	// its key is substituted) isn't known yet: defer, rather than let the
+	// unresolved indexed access count as assignable and pick the true branch.
+	// The same holds on the extends side: zod's optionalKeys is
+	// `{ [k in keyof T]: undefined extends T[k] ? k : never }`. A bare type
+	// parameter on either side defers too: zod's CatchallOutput<T> is
+	// `ZodType extends T ? unknown : ...`, decided only once T is known.
+	for _, side := range []types.Type{checkType, extendsType} {
+		if _, isParam := side.(*types.TypeParameterType); isParam {
+			return nil
+		}
+		// An enclosing conditional's `infer X` not inferred yet (a
+		// recursive alias in its true branch) is a type parameter too.
+		if _, isInfer := side.(*types.InferType); isInfer && side == checkType {
+			return nil
+		}
+		// keyof T is not known until T is, and neither is a conditional
+		// still waiting for such a type (trpc's ValidateShape is
+		// `Exclude<keyof TActual, keyof TExpected> extends never`).
+		if waitsForTypeParameter(side, 0) {
+			return nil
+		}
+		// Lowercase<S & string> waits for S as well.
+		if sm, ok := side.(*types.StringMappingType); ok && types.IsGenericStringType(sm.Type) {
+			return nil
+		}
+		if ia, ok := side.(*types.IndexedAccessType); ok && indexedAccessWaits(ia) {
+			return nil
+		}
+		// keyof A & keyof B with B generic (tRPC's ProtectedIntersection
+		// over a mapped type of T) is not known until T is.
+		if side == checkType && hasGenericKeyof(side, 0) {
+			return nil
+		}
+	}
+
+	// A reference to a generic declared later (ZodTypeAny = ZodType<any, any,
+	// any>, resolved before class ZodType) is instantiated now if it can be,
+	// and otherwise the conditional waits: deciding against a placeholder
+	// picks the wrong branch.
+	for _, side := range []*types.Type{&checkType, &extendsType} {
+		ref, ok := (*side).(*types.GenericTypeAliasForwardReference)
+		if !ok {
+			continue
+		}
+		if inst := c.instantiateAliasReference(ref); inst != nil {
+			*side = inst
+		} else if c.declaredTypeNames[ref.AliasName] {
+			return nil
+		}
+	}
+
+	// A side that still mentions a class or generic not declared yet (a
+	// hoisted alias naming ZodOptional<ZodNumber>) cannot be judged; settleType
+	// evaluates it where the alias is used.
+	if c.mentionsUndeclared(checkType, 0) || c.mentionsUndeclared(extendsType, 0) {
+		return nil
 	}
 
 	// Check if we have unresolved TypeofType that we should defer
@@ -1862,56 +3324,221 @@ func (c *Checker) computeConditionalType(checkType, extendsType, trueType, false
 	checkType = c.resolveTypeofTypeIfNeeded(checkType)
 	extendsType = c.resolveTypeofTypeIfNeeded(extendsType)
 
-	debugPrintf("// [ConditionalType] After resolving typeof: CheckType: %s (Go type: %T)\n", checkType.String(), checkType)
-	debugPrintf("// [ConditionalType] After resolving typeof: ExtendsType: %s (Go type: %T)\n", extendsType.String(), extendsType)
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] After resolving typeof: CheckType: %s (Go type: %T)\n", checkType.String(), checkType)
+	}
+	if checkerDebug {
+		debugPrintf("// [ConditionalType] After resolving typeof: ExtendsType: %s (Go type: %T)\n", extendsType.String(), extendsType)
+	}
+
+	// A side that still holds type parameters (`[A] extends [B]`, `{ a: A }
+	// extends { a: B }`) is decided false only when it fails with every
+	// parameter as any, tsc's permissive instantiation; failing as written
+	// it waits for its arguments.
+	if params := genericParamsOf(checkType, extendsType); len(params) > 0 {
+		if !c.inferFromConditional(checkType, extendsType, map[string]types.Type{}) {
+			permissive := make(map[string]types.Type, len(params))
+			for name := range params {
+				permissive[name] = types.Any
+			}
+			if c.inferFromConditional(c.substituteTypes(checkType, permissive), c.substituteTypes(extendsType, permissive), map[string]types.Type{}) {
+				return nil
+			}
+			return falseType
+		}
+	}
 
 	// Check if the extends type contains infer types that we need to match
 	inferences := make(map[string]types.Type)
-	if c.tryInferTypes(checkType, extendsType, inferences) {
-		debugPrintf("// [ConditionalType] Inference successful with %d captured types\n", len(inferences))
+	if c.inferFromConditional(checkType, extendsType, inferences) {
+		if checkerDebug {
+			debugPrintf("// [ConditionalType] Inference successful with %d captured types\n", len(inferences))
+		}
+
+		// `any extends U ? X : Y` is both branches: NonNullable<any> is any.
+		if checkType == types.Any && len(inferences) == 0 {
+			return types.NewUnionType(c.inferAsAny(trueType), falseType)
+		}
 
 		// Apply the inferences to the true type
 		substitutedTrueType := c.substituteInferredTypes(trueType, inferences)
-		debugPrintf("// [ConditionalType] YES with inference: %s extends %s -> %s\n",
-			checkType.String(), extendsType.String(), substitutedTrueType.String())
+		if checkerDebug {
+			debugPrintf("// [ConditionalType] YES with inference: %s extends %s -> %s\n",
+				checkType.String(), extendsType.String(), substitutedTrueType.String())
+		}
 		return substitutedTrueType
 	}
 
+	// `any` matches any pattern: both branches, with `infer X` taken as any.
+	if checkType == types.Any {
+		return types.NewUnionType(c.inferAsAny(trueType), falseType)
+	}
+
 	// Fallback to basic assignability check without inference
-	if types.IsAssignable(checkType, extendsType) {
-		debugPrintf("// [ConditionalType] YES: %s extends %s -> %s\n", checkType.String(), extendsType.String(), trueType.String())
+	if c.rel.IsAssignable(checkType, extendsType) {
+		if checkerDebug {
+			debugPrintf("// [ConditionalType] YES: %s extends %s -> %s\n", checkType.String(), extendsType.String(), trueType.String())
+		}
 		return trueType
 	} else {
-		debugPrintf("// [ConditionalType] NO: %s does not extend %s -> %s\n", checkType.String(), extendsType.String(), falseType.String())
+		if checkerDebug {
+			debugPrintf("// [ConditionalType] NO: %s does not extend %s -> %s\n", checkType.String(), extendsType.String(), falseType.String())
+		}
 		return falseType
 	}
 }
 
 // computeIndexedAccessType computes the result of an indexed access type like T[K]
+// withOptionalUndefined is an optional property's type as an indexed access
+// reads it: `{ a?: X }["a"]` is X | undefined under strictNullChecks.
+func (c *Checker) withOptionalUndefined(obj *types.ObjectType, name string, propType types.Type) types.Type {
+	if !c.rel.StrictNullChecks || !obj.IsPropertyOptional(name) {
+		return propType
+	}
+	return types.NewUnionType(propType, types.Undefined)
+}
+
 func (c *Checker) computeIndexedAccessType(objectType, indexType types.Type) types.Type {
+	// `(typeof X)[K]` written before X had a type: index X's type now.
+	if _, ok := objectType.(*types.TypeofType); ok {
+		objectType = c.resolveTypeofTypeIfNeeded(objectType)
+		if _, still := objectType.(*types.TypeofType); still {
+			return nil
+		}
+	}
+	// A reference to a generic declared after it was written (or in a module
+	// of an import cycle not done declaring then): index what it names now.
+	if ref, ok := objectType.(*types.GenericTypeAliasForwardReference); ok {
+		r := c.instantiateAliasReference(ref)
+		if r != nil && r != objectType {
+			if _, still := r.(*types.GenericTypeAliasForwardReference); !still {
+				objectType = r
+			}
+		}
+	}
+	// any[K] is any once K is known (TRoot['ctx'] with TRoot inferred as
+	// any).
+	if objectType == types.Any {
+		if _, generic := indexType.(*types.TypeParameterType); !generic {
+			return types.Any
+		}
+	}
+	// (A & B)[K] is A[K] & B[K] over the members that have K; (A | B)[K] is
+	// A[K] | B[K] and needs K in every member.
+	switch ot := objectType.(type) {
+	case *types.IntersectionType:
+		var parts []types.Type
+		for _, member := range ot.Types {
+			if t := c.computeIndexedAccessType(member, indexType); t != nil {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return types.NewIntersectionType(parts...)
+	case *types.UnionType:
+		parts := make([]types.Type, 0, len(ot.Types))
+		for _, member := range ot.Types {
+			t := c.computeIndexedAccessType(member, indexType)
+			if t == nil {
+				return nil
+			}
+			parts = append(parts, t)
+		}
+		return types.NewUnionType(parts...)
+	}
+	// `Required<any>[number]`: a mapped type is indexed through its expansion.
+	if mapped, ok := objectType.(*types.MappedType); ok {
+		if expanded := c.expandMappedType(mapped); expanded != nil {
+			objectType = expanded
+		}
+	}
+	// T[string | number] is T[string] | T[number] (Record<string, V>
+	// indexed by keyof Record<string, V>).
+	if iu, ok := indexType.(*types.UnionType); ok && len(iu.Types) > 0 && slices.ContainsFunc(iu.Types, func(t types.Type) bool { return t == types.String || t == types.Number }) {
+		parts := make([]types.Type, 0, len(iu.Types))
+		for _, k := range iu.Types {
+			t := c.computeIndexedAccessType(objectType, k)
+			if t == nil {
+				parts = nil
+				break
+			}
+			parts = append(parts, t)
+		}
+		if parts != nil {
+			return types.NewUnionType(parts...)
+		}
+	}
+	// A primitive key reads the matching index signature.
+	if obj, ok := objectType.(*types.ObjectType); ok && (indexType == types.String || indexType == types.Number) {
+		for _, sig := range obj.IndexSigs() {
+			if sig.KeyType == indexType || (indexType == types.Number && sig.KeyType == types.String) {
+				return sig.ValueType
+			}
+		}
+	}
+	// Arrays and tuples, readonly or not, indexed by a number: `T[][0]`,
+	// `(typeof TUPLE)[number]` (#638).
+	elementsOf := c.resolveTypeofTypeIfNeeded(objectType)
+	if ro, ok := elementsOf.(*types.ReadonlyType); ok {
+		elementsOf = ro.InnerType
+	}
+	if isNumericIndexType(indexType) {
+		switch ot := elementsOf.(type) {
+		case *types.ArrayType:
+			return ot.ElementType
+		case *types.TupleType:
+			if lit, ok := indexType.(*types.LiteralType); ok {
+				i := int(lit.Value.ToFloat())
+				if float64(i) == lit.Value.ToFloat() && i >= 0 && i < len(ot.ElementTypes) {
+					elem := ot.ElementTypes[i]
+					if i < len(ot.OptionalElements) && ot.OptionalElements[i] {
+						elem = types.NewUnionType(elem, types.Undefined)
+					}
+					return elem
+				}
+				if ot.RestElementType != nil && i >= len(ot.ElementTypes) {
+					return tupleRestElement(ot)
+				}
+				return nil
+			}
+			return getTupleElementUnion(ot)
+		}
+	}
+
 	// Handle object types with specific string literal keys
 	if objType, ok := objectType.(*types.ObjectType); ok {
 		// Case: Object["propertyName"] where "propertyName" is a string literal
 		if literalType, ok := indexType.(*types.LiteralType); ok {
 			if literalType.Value.Type() == vm.TypeString {
 				strVal := literalType.Value.AsString()
-				// Look up the property directly
-				if propType, exists := objType.Properties[strVal]; exists {
-					return propType
+				// Look up the property directly, inherited members included
+				if propType, exists := objType.EffectiveProperty(strVal); exists {
+					return c.withOptionalUndefined(objType, strVal, propType)
 				}
-				// Property doesn't exist - this could be an error or return never/undefined
-				// For now, return nil to indicate it couldn't be resolved
+				// Otherwise a string index signature has it (tailwind's
+				// CustomThemeConfig['anything']), or it is missing (TS2339,
+				// reported where the type is written).
+				for _, sig := range objType.IndexSigs() {
+					if sig.KeyType == types.String {
+						return sig.ValueType
+					}
+				}
 				return nil
 			}
 		}
+
+		// Include members inherited from base types (classes, interfaces)
+		props := objType.GetEffectiveProperties()
 
 		// Case: Object[keyof Object] - return union of all property types
 		if keyofType, ok := indexType.(*types.KeyofType); ok {
 			if keyofType.OperandType.Equals(objectType) {
 				// Collect all property types
 				var propTypes []types.Type
-				for _, propType := range objType.Properties {
-					propTypes = append(propTypes, propType)
+				for _, propName := range types.SortedPropertyNames(props) {
+					propTypes = append(propTypes, c.withOptionalUndefined(objType, propName, props[propName]))
 				}
 				if len(propTypes) == 0 {
 					return types.Never // No properties means never
@@ -1930,8 +3557,8 @@ func (c *Checker) computeIndexedAccessType(objectType, indexType types.Type) typ
 				if literalType, ok := memberType.(*types.LiteralType); ok {
 					if literalType.Value.Type() == vm.TypeString {
 						strVal := literalType.Value.AsString()
-						if propType, exists := objType.Properties[strVal]; exists {
-							resultTypes = append(resultTypes, propType)
+						if propType, exists := props[strVal]; exists {
+							resultTypes = append(resultTypes, c.withOptionalUndefined(objType, strVal, propType))
 						}
 					}
 				}
@@ -1967,17 +3594,30 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 	if constraintType == nil {
 		return nil
 	}
+	// An alias imported from a module in an import cycle before it was
+	// declared ([P in ProcedureType]), and `(typeof xs)[number]` written
+	// before xs had a type.
+	if _, ok := constraintType.(*types.GenericTypeAliasForwardReference); ok {
+		constraintType = c.resolveTypeAlias(constraintType)
+	}
+	constraintType = c.resolveTypeofTypeIfNeeded(constraintType)
 
 	// Handle keyof constraint: [P in keyof SomeType]
 	var iterationKeys []types.Type
+	var primitiveKeys []types.Type
 	var sourceObjectType *types.ObjectType // Track source object for inheriting optionality
 	if keyofType, ok := constraintType.(*types.KeyofType); ok {
 		// Get the keys from the keyof operand
-		operandType := keyofType.OperandType
-		if objType, ok := operandType.(*types.ObjectType); ok {
+		operandType := c.resolveStructural(keyofType.OperandType)
+		if ref, ok := operandType.(*types.GenericTypeAliasForwardReference); ok {
+			if inst := c.instantiateAliasReference(ref); inst != nil {
+				operandType = c.resolveStructural(inst)
+			}
+		}
+		if objType, ok := c.structuralObject(operandType); ok {
 			sourceObjectType = objType
 			// Extract all property names as literal types
-			for propName := range objType.Properties {
+			for _, propName := range objType.PropertyNames() {
 				iterationKeys = append(iterationKeys, &types.LiteralType{
 					Value: vm.String(propName),
 				})
@@ -1988,8 +3628,14 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 			return types.Any
 		}
 	} else if unionType, ok := constraintType.(*types.UnionType); ok {
-		// Handle direct union constraint: [P in "name" | "age"]
+		// Handle direct union constraint: [P in "name" | "age"]; string,
+		// number and symbol members (`keyof any`) give index signatures.
 		iterationKeys = unionType.Types
+		for _, m := range unionType.Types {
+			if m == types.String || m == types.Number || m == types.Symbol {
+				primitiveKeys = append(primitiveKeys, m)
+			}
+		}
 	} else if literalType, ok := constraintType.(*types.LiteralType); ok {
 		// Handle single literal constraint: [P in "name"]
 		iterationKeys = []types.Type{literalType}
@@ -2013,7 +3659,8 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 		} else {
 			valueType = types.Any
 		}
-		resultObj.IndexSignatures = append(resultObj.IndexSignatures, &types.IndexSignature{
+		resultObj.Materialize()
+		resultObj.IndexSignatures = append(resultObj.IndexSigs(), &types.IndexSignature{
 			KeyType:   types.String,
 			ValueType: valueType,
 		})
@@ -2030,7 +3677,8 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 		} else {
 			valueType = types.Any
 		}
-		resultObj.IndexSignatures = append(resultObj.IndexSignatures, &types.IndexSignature{
+		resultObj.Materialize()
+		resultObj.IndexSignatures = append(resultObj.IndexSigs(), &types.IndexSignature{
 			KeyType:   types.Number,
 			ValueType: valueType,
 		})
@@ -2043,7 +3691,7 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 		case *types.KeyofType:
 			if objType, ok := ct.OperandType.(*types.ObjectType); ok {
 				sourceObjectType = objType
-				for propName := range objType.Properties {
+				for propName := range objType.Props() {
 					checkKeys = append(checkKeys, &types.LiteralType{Value: vm.String(propName)})
 				}
 			}
@@ -2078,27 +3726,60 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 				iterationKeys = append(iterationKeys, key)
 			}
 		}
+	} else if constraintType == types.Never {
+		// No keys: `{ [K in never]: X }` is `{}` (zod's addQuestionMarks
+		// when every key is optional).
+		return types.NewObjectType()
 	} else {
 		// Unsupported constraint type for now
 		return nil
 	}
 
 	if len(iterationKeys) == 0 {
+		if _, ok := constraintType.(*types.KeyofType); ok && sourceObjectType != nil {
+			// keyof an object without members, but perhaps with index
+			// signatures (`{ [K in keyof Record<string, V>]: ... }`).
+			result := types.NewObjectType()
+			if sigs := c.mappedIndexSignatures(mappedType, sourceObjectType); len(sigs) > 0 {
+				result.Materialize()
+				result.IndexSignatures = sigs
+			}
+			return result
+		}
 		return nil
+	}
+
+	if sourceObjectType == nil && mappedType.ModifiersType != nil {
+		modifiers := c.resolveStructural(mappedType.ModifiersType)
+		if objType, ok := c.structuralObject(modifiers); ok {
+			sourceObjectType = objType
+		} else if u, ok := modifiers.(*types.UnionType); ok {
+			sourceObjectType = c.unionModifiersObject(u)
+		}
 	}
 
 	// Create the expanded object type
 	properties := make(map[string]types.Type)
+	var propertyOrder []string
 	optionalProperties := make(map[string]bool)
 
+	readOnlyProperties := make(map[string]bool)
 	// For each key in the iteration, compute the resulting property
 	for _, keyType := range iterationKeys {
 		literalType, ok := keyType.(*types.LiteralType)
-		if !ok || literalType.Value.Type() != vm.TypeString {
-			continue // Skip non-string keys for now
+		if !ok {
+			continue
 		}
-
-		keyName := literalType.Value.AsString()
+		var keyName string
+		switch {
+		case literalType.Value.Type() == vm.TypeString:
+			keyName = literalType.Value.AsString()
+		case literalType.Value.IsNumber():
+			// `{ [V in 400 | -32700]: ... }` names members "400" and "-32700".
+			keyName = jsNumberKey(literalType.Value.ToFloat())
+		default:
+			continue // Skip symbol and other keys for now
+		}
 
 		// Compute the value type for this property
 		// We need to substitute P with the current key in the value type
@@ -2109,19 +3790,31 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 		)
 
 		if valueType != nil {
-			properties[keyName] = valueType
+			types.SetOrdered(properties, &propertyOrder, keyName, valueType)
 
 			// Handle optional modifier
 			if mappedType.OptionalModifier == "+" {
 				// Explicitly make property optional
 				optionalProperties[keyName] = true
 			} else if mappedType.OptionalModifier == "-" {
-				// Explicitly make property required (remove optional)
+				// Explicitly make property required (remove optional), and
+				// with it the `undefined` the optionality contributed.
 				optionalProperties[keyName] = false
+				types.SetOrdered(properties, &propertyOrder, keyName, removeUndefinedMember(valueType))
 			} else if mappedType.OptionalModifier == "" && sourceObjectType != nil {
 				// No modifier: inherit optionality from source type
 				if sourceObjectType.IsPropertyOptional(keyName) {
 					optionalProperties[keyName] = true
+				}
+			}
+
+			// Readonly modifier, likewise inherited by a homomorphic mapping.
+			switch mappedType.ReadonlyModifier {
+			case "+":
+				readOnlyProperties[keyName] = true
+			case "":
+				if sourceObjectType != nil && sourceObjectType.ReadOnlyProps()[keyName] {
+					readOnlyProperties[keyName] = true
 				}
 			}
 		}
@@ -2130,20 +3823,126 @@ func (c *Checker) expandMappedType(mappedType *types.MappedType) types.Type {
 	// Create the expanded object type
 	return &types.ObjectType{
 		Properties:         properties,
+		PropertyOrder:      propertyOrder,
 		OptionalProperties: optionalProperties,
-		CallSignatures:     []*types.Signature{},      // Mapped types don't create call signatures
-		IndexSignatures:    []*types.IndexSignature{}, // TODO: Handle index signatures if needed
+		ReadOnlyProperties: readOnlyProperties,
+		CallSignatures:     []*types.Signature{}, // Mapped types don't create call signatures
+		IndexSignatures:    append(c.mappedIndexSignatures(mappedType, sourceObjectType), c.primitiveKeyIndexSignatures(mappedType, primitiveKeys)...),
 	}
+}
+
+// primitiveKeyIndexSignatures are the index signatures a mapped type over
+// string, number or symbol keys produces: `{ [P in keyof any]: T }` is
+// `{ [x: string]: T; [x: number]: T; [x: symbol]: T }`, as in tsc.
+func (c *Checker) primitiveKeyIndexSignatures(mappedType *types.MappedType, keys []types.Type) []*types.IndexSignature {
+	var sigs []*types.IndexSignature
+	for _, k := range keys {
+		var valueType types.Type = types.Any
+		if mappedType.ValueType != nil {
+			if v := c.substituteTypeParameterInType(mappedType.ValueType, mappedType.TypeParameter, k); v != nil {
+				valueType = v
+				if iat, ok := v.(*types.IndexedAccessType); ok && iat.ObjectType == types.Any {
+					valueType = types.Any
+				}
+			}
+		}
+		sigs = append(sigs, &types.IndexSignature{KeyType: k, ValueType: valueType})
+	}
+	return sigs
+}
+
+// unionModifiersObject is the modifiers of a union's properties, for a
+// mapped type that copies them (Pick<A | B, K>, Omit over a union): a
+// property is optional, or readonly, when it is so in some member, as tsc's
+// union properties are. nil when a member is not an object type.
+func (c *Checker) unionModifiersObject(u *types.UnionType) *types.ObjectType {
+	result := types.NewObjectType()
+	optional := map[string]bool{}
+	readonly := map[string]bool{}
+	for _, m := range u.Types {
+		obj, ok := c.structuralObject(c.resolveStructural(m))
+		if !ok {
+			return nil
+		}
+		for _, name := range obj.PropertyNames() {
+			if _, seen := result.Props()[name]; !seen {
+				result.SetProperty(name, types.Any)
+			}
+			if obj.IsPropertyOptional(name) {
+				optional[name] = true
+			}
+			if obj.ReadOnlyProps()[name] {
+				readonly[name] = true
+			}
+		}
+	}
+	result.Materialize()
+	result.OptionalProperties = optional
+	result.ReadOnlyProperties = readonly
+	return result
+}
+
+// mappedIndexSignatures maps the index signatures of a homomorphic mapped
+// type's source (`{ [P in keyof Foo]: X }` with Foo's `[x: string]: V`):
+// each becomes one whose value is X for that key type, with the mapped
+// type's ? and readonly modifiers applied.
+func (c *Checker) mappedIndexSignatures(mt *types.MappedType, source *types.ObjectType) []*types.IndexSignature {
+	if source == nil {
+		return []*types.IndexSignature{}
+	}
+	var sigs []*types.IndexSignature
+	for _, sig := range source.IndexSigs() {
+		if sig == nil || sig.IsMapped || sig.Synthetic || (sig.KeyType != types.String && sig.KeyType != types.Number) {
+			continue
+		}
+		value := c.substituteTypeParameterInType(mt.ValueType, mt.TypeParameter, sig.KeyType)
+		if ia, ok := value.(*types.IndexedAccessType); ok {
+			if obj, isObj := ia.ObjectType.(*types.ObjectType); isObj && obj == source && ia.IndexType == sig.KeyType {
+				value = sig.ValueType
+			}
+		}
+		if value == nil {
+			value = types.Any
+		}
+		if mt.OptionalModifier == "+" {
+			value = types.NewUnionType(value, types.Undefined)
+		}
+		readonly := sig.Readonly
+		switch mt.ReadonlyModifier {
+		case "+":
+			readonly = true
+		case "-":
+			readonly = false
+		}
+		sigs = append(sigs, &types.IndexSignature{KeyType: sig.KeyType, ValueType: value, Readonly: readonly, ParamName: sig.ParamName})
+	}
+	if sigs == nil {
+		return []*types.IndexSignature{}
+	}
+	return sigs
 }
 
 // substituteTypeParameterInType substitutes a type parameter with a concrete type
 // This is used when expanding mapped types to replace P with specific literal types
 func (c *Checker) substituteTypeParameterInType(targetType types.Type, paramName string, replacement types.Type) types.Type {
+	return c.substituteTypeParameterInTypeMemo(targetType, paramName, replacement, map[*types.ObjectType]*types.ObjectType{})
+}
+
+// substituteTypeParameterInTypeMemo is substituteTypeParameterInType with the
+// object types already being rewritten: a self-referencing object (a class
+// whose method returns Wrap<this>) maps to its in-progress copy instead of
+// recursing forever.
+func (c *Checker) substituteTypeParameterInTypeMemo(targetType types.Type, paramName string, replacement types.Type, memo map[*types.ObjectType]*types.ObjectType) types.Type {
 	if targetType == nil {
 		return nil
 	}
+	recur := func(t types.Type) types.Type {
+		return c.substituteTypeParameterInTypeMemo(t, paramName, replacement, memo)
+	}
 
 	switch typ := targetType.(type) {
+	case *types.StringMappingType:
+		return types.NewStringMappingType(typ.Kind, recur(typ.Type))
 	case *types.TypeParameterType:
 		// If this is the type parameter we're looking for, replace it
 		if typ.Parameter != nil && typ.Parameter.Name == paramName {
@@ -2153,29 +3952,39 @@ func (c *Checker) substituteTypeParameterInType(targetType types.Type, paramName
 
 	case *types.ArrayType:
 		return &types.ArrayType{
-			ElementType: c.substituteTypeParameterInType(typ.ElementType, paramName, replacement),
+			ElementType: recur(typ.ElementType),
 		}
 
 	case *types.TupleType:
 		elementTypes := make([]types.Type, len(typ.ElementTypes))
 		for i, elementType := range typ.ElementTypes {
-			elementTypes[i] = c.substituteTypeParameterInType(elementType, paramName, replacement)
+			elementTypes[i] = recur(elementType)
 		}
 		return &types.TupleType{
 			ElementTypes:     elementTypes,
 			OptionalElements: append([]bool(nil), typ.OptionalElements...),
-			RestElementType:  c.substituteTypeParameterInType(typ.RestElementType, paramName, replacement),
+			RestElementType:  recur(typ.RestElementType),
 		}
 
 	case *types.ObjectType:
-		return cloneObjectTypeWithTypes(typ, func(t types.Type) types.Type {
-			return c.substituteTypeParameterInType(t, paramName, replacement)
-		})
+		if done, ok := memo[typ]; ok {
+			return done
+		}
+		if typ.Pending {
+			return typ // filled in later, in place (see substituteTypes)
+		}
+		if mentions, _ := c.objectMayMention(typ, map[string]types.Type{paramName: replacement}); !mentions {
+			// A mapped type's key substituted into `Shape[k]` must not copy
+			// the class types inside Shape.
+			memo[typ] = typ
+			return typ
+		}
+		return cloneObjectTypeWithTypesNotify(typ, recur, func(clone *types.ObjectType) { memo[typ] = clone })
 
 	case *types.IndexedAccessType:
 		// Handle T[P] where P is the type parameter being substituted
-		objectType := c.substituteTypeParameterInType(typ.ObjectType, paramName, replacement)
-		indexType := c.substituteTypeParameterInType(typ.IndexType, paramName, replacement)
+		objectType := recur(typ.ObjectType)
+		indexType := recur(typ.IndexType)
 
 		// Try to resolve the indexed access with the substituted types
 		resolvedType := c.computeIndexedAccessType(objectType, indexType)
@@ -2193,7 +4002,7 @@ func (c *Checker) substituteTypeParameterInType(targetType types.Type, paramName
 		// Recursively substitute in union members
 		var substitutedTypes []types.Type
 		for _, memberType := range typ.Types {
-			substituted := c.substituteTypeParameterInType(memberType, paramName, replacement)
+			substituted := recur(memberType)
 			if substituted != nil {
 				substitutedTypes = append(substitutedTypes, substituted)
 			}
@@ -2206,6 +4015,19 @@ func (c *Checker) substituteTypeParameterInType(targetType types.Type, paramName
 		}
 		return types.NewUnionType(substitutedTypes...)
 
+	case *types.MappedType:
+		if typ.TypeParameter == paramName {
+			// Shadowed by the mapped type's own key parameter.
+			return targetType
+		}
+		return c.substituteTypes(targetType, map[string]types.Type{paramName: replacement})
+
+	case *types.ConditionalType, *types.GenericTypeAliasForwardReference, *types.ReadonlyType, *types.IntersectionType, *types.KeyofType:
+		// Composite types the cases above don't walk: the general name-based
+		// substitution does, evaluating a conditional once its parts are
+		// concrete (`T[K] extends object ? DeepReadonly<T[K]> : T[K]`, #613).
+		return c.substituteTypes(targetType, map[string]types.Type{paramName: replacement})
+
 	default:
 		// For other types (primitives, objects, etc.), no substitution needed
 		return targetType
@@ -2213,36 +4035,53 @@ func (c *Checker) substituteTypeParameterInType(targetType types.Type, paramName
 }
 
 func cloneObjectTypeWithTypes(obj *types.ObjectType, rewrite func(types.Type) types.Type) *types.ObjectType {
+	return cloneObjectTypeWithTypesNotify(obj, rewrite, nil)
+}
+
+// cloneObjectTypeWithTypesNotify is cloneObjectTypeWithTypes that hands the
+// clone to created before rewriting any member, so a rewrite that meets obj
+// again can use the clone.
+func cloneObjectTypeWithTypesNotify(obj *types.ObjectType, rewrite func(types.Type) types.Type, created func(*types.ObjectType)) *types.ObjectType {
 	if obj == nil {
 		return nil
 	}
 
 	result := &types.ObjectType{
-		Properties:          make(map[string]types.Type, len(obj.Properties)),
-		OptionalProperties:  make(map[string]bool, len(obj.OptionalProperties)),
-		ReadOnlyProperties:  make(map[string]bool, len(obj.ReadOnlyProperties)),
-		BaseTypes:           append([]types.Type(nil), obj.BaseTypes...),
-		IsReflectIntrinsic:  obj.IsReflectIntrinsic,
-		CallSignatures:      cloneSignaturesWithTypes(obj.CallSignatures, rewrite),
-		ConstructSignatures: cloneSignaturesWithTypes(obj.ConstructSignatures, rewrite),
+		Properties:         make(map[string]types.Type, len(obj.Props())),
+		PropertyDocs:       obj.PropertyDocs,
+		Doc:                obj.Doc,
+		OptionalProperties: make(map[string]bool, len(obj.OptionalProps())),
+		ReadOnlyProperties: make(map[string]bool, len(obj.ReadOnlyProps())),
+		BaseTypes:          append([]types.Type(nil), obj.Bases()...),
+		IsReflectIntrinsic: obj.IsReflectIntrinsic,
 	}
+	if created != nil {
+		created(result)
+	}
+	result.Materialize()
+	result.CallSignatures = cloneSignaturesWithTypes(obj.CallSigs(), rewrite)
+	result.Materialize()
+	result.ConstructSignatures = cloneSignaturesWithTypes(obj.ConstructSigs(), rewrite)
 
-	for name, propType := range obj.Properties {
-		result.Properties[name] = rewrite(propType)
+	for _, name := range obj.PropertyNames() {
+		propType := obj.Props()[name]
+		result.SetProperty(name, rewrite(propType))
 	}
-	for name, optional := range obj.OptionalProperties {
-		result.OptionalProperties[name] = optional
+	for name, optional := range obj.OptionalProps() {
+		result.OptionalProps()[name] = optional
 	}
-	for name, readonly := range obj.ReadOnlyProperties {
-		result.ReadOnlyProperties[name] = readonly
+	for name, readonly := range obj.ReadOnlyProps() {
+		result.ReadOnlyProps()[name] = readonly
 	}
-	if obj.IndexSignatures != nil {
-		result.IndexSignatures = make([]*types.IndexSignature, len(obj.IndexSignatures))
-		for i, sig := range obj.IndexSignatures {
+	if obj.IndexSigs() != nil {
+		result.Materialize()
+		result.IndexSignatures = make([]*types.IndexSignature, len(obj.IndexSigs()))
+		for i, sig := range obj.IndexSigs() {
 			if sig == nil {
 				continue
 			}
-			result.IndexSignatures[i] = &types.IndexSignature{
+			result.IndexSigs()[i] = &types.IndexSignature{
+				ParamName:      sig.ParamName,
 				KeyType:        rewrite(sig.KeyType),
 				ValueType:      rewrite(sig.ValueType),
 				IsMapped:       sig.IsMapped,
@@ -2252,12 +4091,10 @@ func cloneObjectTypeWithTypes(obj *types.ObjectType, rewrite func(types.Type) ty
 		}
 	}
 	if obj.ClassMeta != nil {
-		result.ClassMeta = &types.ClassMetadata{
-			ClassName:          obj.ClassMeta.ClassName,
-			IsClassInstance:    obj.ClassMeta.IsClassInstance,
-			IsClassConstructor: obj.ClassMeta.IsClassConstructor,
-			MemberAccess:       obj.ClassMeta.MemberAccess,
-		}
+		// A full copy: SourceClassName and the inheritance fields drive
+		// protected/private access checks on an instantiated generic class (#613).
+		meta := *obj.ClassMeta
+		result.ClassMeta = &meta
 	}
 
 	return result
@@ -2278,11 +4115,13 @@ func cloneSignaturesWithTypes(signatures []*types.Signature, rewrite func(types.
 		}
 		result[i] = &types.Signature{
 			TypeParameters:    sig.TypeParameters,
+			OuterSubstitution: sig.OuterSubstitution,
 			ParameterNames:    append([]string(nil), sig.ParameterNames...),
 			ParameterTypes:    paramTypes,
 			ReturnType:        rewrite(sig.ReturnType),
 			OptionalParams:    append([]bool(nil), sig.OptionalParams...),
 			IsVariadic:        sig.IsVariadic,
+			StrictVariance:    sig.StrictVariance,
 			RestParameterType: rewrite(sig.RestParameterType),
 		}
 	}
@@ -2293,8 +4132,12 @@ func cloneSignaturesWithTypes(signatures []*types.Signature, rewrite func(types.
 // but first expands any mapped types to concrete object types
 func (c *Checker) isAssignableWithExpansion(source, target types.Type) bool {
 	debugPrintf("// [Checker] isAssignableWithExpansion: source=%T target=%T\n", source, target)
-	debugPrintf("// [Checker] source: %s\n", source.String())
-	debugPrintf("// [Checker] target: %s\n", target.String())
+	if checkerDebug {
+		debugPrintf("// [Checker] source: %s\n", source.String())
+	}
+	if checkerDebug {
+		debugPrintf("// [Checker] target: %s\n", target.String())
+	}
 
 	// Resolve typeof forward references before assignability checking
 	source = c.resolveTypeofTypeIfNeeded(source)
@@ -2307,9 +4150,25 @@ func (c *Checker) isAssignableWithExpansion(source, target types.Type) bool {
 	expandedSource := c.expandIfMappedType(source)
 
 	// Use the standard assignability check with expanded types
-	result := types.IsAssignable(expandedSource, expandedTarget)
+	result := c.rel.IsAssignable(expandedSource, expandedTarget)
 	debugPrintf("// [Checker] isAssignableWithExpansion result: %v\n", result)
 	return result
+}
+
+// isArgumentAssignableWithExpansion is like isAssignableWithExpansion, but
+// used specifically for checking a value passed as a call argument against
+// its parameter type. It additionally tolerates a `void`-returning function
+// argument wherever the parameter's declared type is itself a function type
+// (see types.Relation.IsAssignableForCallArgument for why this is scoped to call
+// arguments rather than general assignability).
+func (c *Checker) isArgumentAssignableWithExpansion(source, target types.Type) bool {
+	source = c.resolveTypeofTypeIfNeeded(source)
+	target = c.resolveTypeofTypeIfNeeded(target)
+
+	expandedTarget := c.expandIfMappedType(target)
+	expandedSource := c.expandIfMappedType(source)
+
+	return c.rel.IsAssignableForCallArgument(expandedSource, expandedTarget)
 }
 
 // expandIfMappedType expands a type if it's a mapped type or contains a mapped type
@@ -2317,20 +4176,64 @@ func (c *Checker) expandIfMappedType(typ types.Type) types.Type {
 	if typ == nil {
 		return typ
 	}
+	typ = c.settleType(typ)
 
-	debugPrintf("// [Checker] expandIfMappedType called with type: %T %s\n", typ, typ.String())
+	if checkerDebug {
+		debugPrintf("// [Checker] expandIfMappedType called with type: %T %s\n", typ, typ.String())
+	}
 
 	// Direct mapped type
 	if mappedType, ok := typ.(*types.MappedType); ok {
-		debugPrintf("// [Checker] Found direct mapped type: %s\n", mappedType.String())
-		debugPrintf("// [Checker] Constraint: %T %s\n", mappedType.ConstraintType, mappedType.ConstraintType.String())
-		debugPrintf("// [Checker] ValueType: %T %s\n", mappedType.ValueType, mappedType.ValueType.String())
+		if checkerDebug {
+			debugPrintf("// [Checker] Found direct mapped type: %s\n", mappedType.String())
+		}
+		if checkerDebug {
+			debugPrintf("// [Checker] Constraint: %T %s\n", mappedType.ConstraintType, mappedType.ConstraintType.String())
+		}
+		if checkerDebug {
+			debugPrintf("// [Checker] ValueType: %T %s\n", mappedType.ValueType, mappedType.ValueType.String())
+		}
 		expanded := c.expandMappedType(mappedType)
 		if expanded != nil {
-			debugPrintf("// [Checker] Direct mapped type expanded to: %s\n", expanded.String())
-			return expanded
+			if checkerDebug {
+				debugPrintf("// [Checker] Direct mapped type expanded to: %s\n", expanded.String())
+			}
+			return c.settleType(expanded)
 		}
 		debugPrintf("// [Checker] Direct mapped type expansion failed\n")
+		return typ
+	}
+
+	// Union members (`Partial<T> | undefined` for an optional parameter)
+	if union, ok := typ.(*types.UnionType); ok {
+		changed := false
+		members := make([]types.Type, len(union.Types))
+		for i, member := range union.Types {
+			members[i] = c.expandIfMappedType(member)
+			if members[i] != member {
+				changed = true
+			}
+		}
+		if changed {
+			return types.NewUnionType(members...)
+		}
+		return typ
+	}
+
+	// Intersection members (zod's addQuestionMarks<T> is three mapped types
+	// intersected)
+	if inter, ok := typ.(*types.IntersectionType); ok {
+		changed := false
+		members := make([]types.Type, len(inter.Types))
+		for i, member := range inter.Types {
+			members[i] = c.expandIfMappedType(member)
+			if members[i] != member {
+				changed = true
+			}
+		}
+		if changed {
+			return types.NewIntersectionType(members...)
+		}
 		return typ
 	}
 
@@ -2339,16 +4242,22 @@ func (c *Checker) expandIfMappedType(typ types.Type) types.Type {
 		debugPrintf("// [Checker] Found InstantiatedType, checking body...\n")
 		// Check if the instantiated type's body is a mapped type
 		if instantiated.Generic != nil && instantiated.Generic.Body != nil {
-			debugPrintf("// [Checker] InstantiatedType body: %T %s\n", instantiated.Generic.Body, instantiated.Generic.Body.String())
+			if checkerDebug {
+				debugPrintf("// [Checker] InstantiatedType body: %T %s\n", instantiated.Generic.Body, instantiated.Generic.Body.String())
+			}
 			if mappedType, ok := instantiated.Generic.Body.(*types.MappedType); ok {
 				debugPrintf("// [Checker] InstantiatedType contains mapped type, substituting...\n")
 				// We need to substitute the type arguments in the mapped type
 				substitutedMappedType := c.substituteMappedType(mappedType, instantiated.Generic.TypeParameters, instantiated.TypeArguments)
 				if substitutedMappedType != nil {
-					debugPrintf("// [Checker] Substituted mapped type: %s\n", substitutedMappedType.String())
+					if checkerDebug {
+						debugPrintf("// [Checker] Substituted mapped type: %s\n", substitutedMappedType.String())
+					}
 					expanded := c.expandMappedType(substitutedMappedType)
 					if expanded != nil {
-						debugPrintf("// [Checker] InstantiatedType expanded to: %s\n", expanded.String())
+						if checkerDebug {
+							debugPrintf("// [Checker] InstantiatedType expanded to: %s\n", expanded.String())
+						}
 						return expanded
 					}
 				}
@@ -2360,11 +4269,71 @@ func (c *Checker) expandIfMappedType(typ types.Type) types.Type {
 	return typ
 }
 
+// maxInferDepth bounds the structural walk of tryInferTypes for types that
+// keep expanding into fresh instantiations instead of revisiting a pair.
+const maxInferDepth = 100
+
+// inferPair is a (source, target) pair being matched by tryInferTypes.
+type inferPair struct{ check, extends types.Type }
+
+// inferFromConditional runs one top-level infer match (one conditional type)
+// with its own visited set, so a nested conditional resolved mid-walk can't
+// mistake the outer walk's pairs for its own cycles.
+func (c *Checker) inferFromConditional(checkType, extendsType types.Type, inferences map[string]types.Type) bool {
+	savedVisiting, savedDepth := c.inferVisiting, c.inferDepth
+	c.inferVisiting, c.inferDepth = nil, 0
+	defer func() { c.inferVisiting, c.inferDepth = savedVisiting, savedDepth }()
+	return c.tryInferTypes(checkType, extendsType, inferences)
+}
+
 // tryInferTypes attempts to match checkType against extendsType and capture infer types
 func (c *Checker) tryInferTypes(checkType, extendsType types.Type, inferences map[string]types.Type) bool {
-	debugPrintf("// [TryInfer] Trying to infer from %s to %s\n", checkType.String(), extendsType.String())
+	// Recursive types (Observable.pipe(): Observable<...>) bring the walk back
+	// to a pair it is still matching. Like TypeScript's inference `visited`
+	// map, a pair already in progress contributes nothing further and is
+	// assumed to match; the depth cap catches ever-growing instantiations.
+	if checkType == nil || extendsType == nil {
+		return false
+	}
+	pair := inferPair{checkType, extendsType}
+	if c.inferVisiting[pair] || c.inferDepth >= maxInferDepth {
+		return true
+	}
+	if c.inferVisiting == nil {
+		c.inferVisiting = make(map[inferPair]bool)
+	}
+	c.inferVisiting[pair] = true
+	c.inferDepth++
+	defer func() {
+		delete(c.inferVisiting, pair)
+		c.inferDepth--
+	}()
+
+	if checkerDebug {
+		debugPrintf("// [TryInfer] Trying to infer from %s to %s\n", checkType.String(), extendsType.String())
+	}
+	// any (an any-typed parameter of the checked function) matches any
+	// pattern part, and infers any for the `infer` placeholders in it.
+	if checkType == types.Any {
+		if _, isInfer := extendsType.(*types.InferType); !isInfer {
+			var names []string
+			collectInferTypeNames(extendsType, &names, map[types.Type]bool{})
+			for _, name := range names {
+				if existing, found := inferences[name]; found {
+					inferences[name] = types.NewUnionType(existing, types.Any)
+				} else {
+					inferences[name] = types.Any
+				}
+			}
+			return true
+		}
+	}
 	switch et := extendsType.(type) {
 	case *types.InferType:
+		// `infer X extends C` matches only what C admits.
+		if et.Extends != nil && !c.rel.IsAssignable(checkType, et.Extends) {
+			return false
+		}
 		// This is an infer type - capture the checkType
 		// If we already have an inference for this parameter, create a union
 		if existingType, found := inferences[et.TypeParameter]; found {
@@ -2375,23 +4344,95 @@ func (c *Checker) tryInferTypes(checkType, extendsType types.Type, inferences ma
 		}
 		return true
 
+	case *types.InstantiatedType:
+		// Promise<X> against Promise<infer T> infers argument by argument;
+		// anything else matches the instantiation's members.
+		if ct, ok := checkType.(*types.InstantiatedType); ok && ct.Generic == et.Generic && len(ct.TypeArguments) == len(et.TypeArguments) {
+			scratch := maps.Clone(inferences)
+			matched := true
+			for i := range et.TypeArguments {
+				if !c.tryInferTypes(ct.TypeArguments[i], et.TypeArguments[i], scratch) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				maps.Copy(inferences, scratch)
+				return true
+			}
+		}
+		if expanded := et.Substitute(); expanded != nil && expanded != extendsType {
+			if ct, ok := checkType.(*types.InstantiatedType); ok {
+				if ce := ct.Substitute(); ce != nil {
+					checkType = ce
+				}
+			}
+			return c.tryInferTypes(checkType, expanded, inferences)
+		}
+		return c.rel.IsAssignable(checkType, extendsType)
+
+	case *types.UnionType:
+		if matched, handled := c.tryInferUnionPattern(checkType, et, inferences); handled {
+			return matched
+		}
+		return c.rel.IsAssignable(checkType, extendsType)
+
+	case *types.GenericType:
+		// A generic method in the pattern (Obs<infer V>'s map<U>) matches a
+		// generic method of the same arity through its body.
+		if ct, ok := checkType.(*types.GenericType); ok && len(ct.TypeParameters) == len(et.TypeParameters) {
+			return c.tryInferTypes(ct.Body, et.Body, inferences)
+		}
+		return c.rel.IsAssignable(checkType, extendsType)
+
 	case *types.ObjectType:
+		// A generic class's constructor (`typeof Resp` of `class Resp<Q>`)
+		// infers through its construct signatures, generic over the class's
+		// parameters.
+		if g, ok := checkType.(*types.GenericType); ok && len(et.ConstructSigs()) > 0 {
+			if sigs := c.extractConstructSignaturesFromType(g); len(sigs) > 0 {
+				return c.tryInferFromFunctionTypes(sigs[0], et.ConstructSigs()[0], inferences)
+			}
+		}
 		// Handle function type inference like (...args: any[]) => infer R
 		debugPrintf("// [TryInfer] Both are ObjectType\n")
 		if ct, ok := checkType.(*types.ObjectType); ok {
-			debugPrintf("// [TryInfer] Check has %d call sigs, %d construct sigs\n", len(ct.CallSignatures), len(ct.ConstructSignatures))
-			debugPrintf("// [TryInfer] Extends has %d call sigs, %d construct sigs\n", len(et.CallSignatures), len(et.ConstructSignatures))
+			if checkerDebug {
+				debugPrintf("// [TryInfer] Check has %d call sigs, %d construct sigs\n", len(ct.CallSigs()), len(ct.ConstructSigs()))
+			}
+			if checkerDebug {
+				debugPrintf("// [TryInfer] Extends has %d call sigs, %d construct sigs\n", len(et.CallSigs()), len(et.ConstructSigs()))
+			}
 			// Try call signatures first
-			if len(ct.CallSignatures) > 0 && len(et.CallSignatures) > 0 {
+			if len(ct.CallSigs()) > 0 && len(et.CallSigs()) > 0 {
 				// Match function signature structure (use first call signature)
 				debugPrintf("// [TryInfer] Trying call signature inference\n")
-				return c.tryInferFromFunctionTypes(ct.CallSignatures[0], et.CallSignatures[0], inferences)
+				return c.tryInferFromFunctionTypes(ct.CallSigs()[0], et.CallSigs()[0], inferences)
 			}
 			// Try constructor signatures for ConstructorParameters<T> and InstanceType<T>
-			if len(ct.ConstructSignatures) > 0 && len(et.ConstructSignatures) > 0 {
+			if len(ct.ConstructSigs()) > 0 && len(et.ConstructSigs()) > 0 {
 				// Match constructor signature structure (use first construct signature)
 				debugPrintf("// [TryInfer] Trying constructor signature inference\n")
-				return c.tryInferFromFunctionTypes(ct.ConstructSignatures[0], et.ConstructSignatures[0], inferences)
+				return c.tryInferFromFunctionTypes(ct.ConstructSigs()[0], et.ConstructSigs()[0], inferences)
+			}
+			// Plain object types: infer property by property, e.g.
+			// { a: infer U, b: infer U } against { a: string, b: number }.
+			if len(et.Props()) > 0 && len(ct.CallSigs()) == 0 && len(ct.ConstructSigs()) == 0 {
+				names := make([]string, 0, len(et.Props()))
+				for name := range et.Props() {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					checkProp, ok := ct.Props()[name]
+					if !ok {
+						return false
+					}
+					if !c.tryInferTypes(checkProp, et.Props()[name], inferences) {
+						return false
+					}
+				}
+				return true
 			}
 		}
 		debugPrintf("// [TryInfer] ObjectType inference failed\n")
@@ -2407,7 +4448,9 @@ func (c *Checker) tryInferTypes(checkType, extendsType types.Type, inferences ma
 			debugPrintf("// [TryInfer] Tuple to array: checking if all tuple elements match array element type\n")
 			// All tuple elements must be assignable to the array element type
 			for i, tupleElementType := range ct.ElementTypes {
-				debugPrintf("// [TryInfer] Checking tuple element %d: %s -> %s\n", i, tupleElementType.String(), et.ElementType.String())
+				if checkerDebug {
+					debugPrintf("// [TryInfer] Checking tuple element %d: %s -> %s\n", i, tupleElementType.String(), et.ElementType.String())
+				}
 				if !c.tryInferTypes(tupleElementType, et.ElementType, inferences) {
 					debugPrintf("// [TryInfer] Tuple element %d failed inference\n", i)
 					return false
@@ -2418,10 +4461,109 @@ func (c *Checker) tryInferTypes(checkType, extendsType types.Type, inferences ma
 		}
 		return false
 
+	case *types.TupleType:
+		return c.tryInferTuple(checkType, et, inferences)
+
 	default:
 		// For other types, check if they're structurally compatible
-		return types.IsAssignable(checkType, extendsType)
+		return c.rel.IsAssignable(checkType, extendsType)
 	}
+}
+
+// tryInferUnionPattern matches checkType against a union pattern holding
+// `infer` placeholders, as tsc's inferToMultipleTypes does: each member of
+// checkType is matched against the pattern's other members first, and what
+// none of them match goes to a naked `infer X` (`Promise<infer X> | infer X`
+// against { id: string } gives X = { id: string }). handled is false for a
+// union without placeholders, which relates by assignability.
+func (c *Checker) tryInferUnionPattern(checkType types.Type, pattern *types.UnionType, inferences map[string]types.Type) (matched, handled bool) {
+	var names []string
+	collectInferTypeNames(pattern, &names, map[types.Type]bool{})
+	if len(names) == 0 {
+		return false, false
+	}
+	var naked *types.InferType
+	var others []types.Type
+	for _, m := range pattern.Types {
+		if it, ok := m.(*types.InferType); ok && naked == nil {
+			naked = it
+			continue
+		}
+		others = append(others, m)
+	}
+	sources := []types.Type{checkType}
+	if u, ok := checkType.(*types.UnionType); ok {
+		sources = u.Types
+	}
+	var unmatched []types.Type
+	for _, src := range sources {
+		found := false
+		for _, m := range others {
+			scratch := maps.Clone(inferences)
+			if c.tryInferTypes(src, m, scratch) {
+				maps.Copy(inferences, scratch)
+				found = true
+				break
+			}
+		}
+		if !found {
+			unmatched = append(unmatched, src)
+		}
+	}
+	if len(unmatched) == 0 {
+		return true, true
+	}
+	if naked == nil {
+		return false, true
+	}
+	return c.tryInferTypes(types.NewUnionType(unmatched...), naked, inferences), true
+}
+
+// tryInferTuple matches checkType against a tuple pattern element by
+// element, the pattern's rest (`...infer Tail`) taking what is left as a
+// tuple: [A, B] against [infer H, ...infer T] gives H = A, T = [B].
+func (c *Checker) tryInferTuple(checkType types.Type, et *types.TupleType, inferences map[string]types.Type) bool {
+	optional := func(t *types.TupleType, i int) bool { return i < len(t.OptionalElements) && t.OptionalElements[i] }
+	var src *types.TupleType
+	switch ct := checkType.(type) {
+	case *types.TupleType:
+		src = ct
+	case *types.ArrayType:
+		src = &types.TupleType{RestElementType: ct}
+	default:
+		return c.rel.IsAssignable(checkType, et)
+	}
+	n := len(et.ElementTypes)
+	for i := 0; i < n; i++ {
+		if i >= len(src.ElementTypes) {
+			if !optional(et, i) {
+				return false
+			}
+			continue
+		}
+		if optional(src, i) && !optional(et, i) {
+			return false
+		}
+		if !c.tryInferTypes(src.ElementTypes[i], et.ElementTypes[i], inferences) {
+			return false
+		}
+	}
+	var remaining []types.Type
+	var remainingOptional []bool
+	if len(src.ElementTypes) > n {
+		remaining = src.ElementTypes[n:]
+		if len(src.OptionalElements) > n {
+			remainingOptional = src.OptionalElements[n:]
+		}
+	}
+	if et.RestElementType == nil {
+		return len(remaining) == 0 && src.RestElementType == nil
+	}
+	rest := src.RestElementType
+	if len(remaining) > 0 || rest == nil {
+		rest = &types.TupleType{ElementTypes: remaining, OptionalElements: remainingOptional, RestElementType: src.RestElementType}
+	}
+	return c.tryInferTypes(rest, et.RestElementType, inferences)
 }
 
 // tryInferFromFunctionTypes handles function type inference
@@ -2444,8 +4586,49 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 		return false
 	}
 
-	debugPrintf("// [TryInferFunc] Check return: %s\n", checkSig.ReturnType.String())
-	debugPrintf("// [TryInferFunc] Extends return: %s\n", extendsSig.ReturnType.String())
+	// A generic source signature is read with its type parameters at their
+	// constraints (unknown when unconstrained), as tsc's getErasedSignature
+	// ... instantiation for `infer` does: InstanceType<typeof Resp> of
+	// `class Resp<Q>` is Resp<unknown>.
+	// A generic pattern (Obs<infer V>'s map<U> against map<U>) matches it
+	// parameter for parameter instead.
+	if len(checkSig.TypeParameters) > 0 && len(extendsSig.TypeParameters) == 0 {
+		substitution := make(map[string]types.Type, len(checkSig.TypeParameters))
+		for _, tp := range checkSig.TypeParameters {
+			if tp.Constraint != nil && tp.Constraint != types.Any {
+				constraint := tp.Constraint
+				if ref, ok := constraint.(*types.GenericTypeAliasForwardReference); ok {
+					if inst := c.instantiateAliasReference(ref); inst != nil {
+						constraint = inst
+					} else {
+						// FIXME: an alias not declared yet (an import
+						// cycle) erases to any rather than to itself.
+						constraint = types.Any
+					}
+				}
+				substitution[tp.Name] = constraint
+			} else {
+				substitution[tp.Name] = types.Unknown
+			}
+		}
+		erased := *checkSig
+		erased.TypeParameters = nil
+		erased.ReturnType = c.substituteTypes(checkSig.ReturnType, substitution)
+		erased.ParameterTypes = make([]types.Type, len(checkSig.ParameterTypes))
+		for i, p := range checkSig.ParameterTypes {
+			erased.ParameterTypes[i] = c.substituteTypes(p, substitution)
+		}
+		if checkSig.RestParameterType != nil {
+			erased.RestParameterType = c.substituteTypes(checkSig.RestParameterType, substitution)
+		}
+		checkSig = &erased
+	}
+	if checkerDebug {
+		debugPrintf("// [TryInferFunc] Check return: %s\n", checkSig.ReturnType.String())
+	}
+	if checkerDebug {
+		debugPrintf("// [TryInferFunc] Extends return: %s\n", extendsSig.ReturnType.String())
+	}
 	// Try to infer from return type
 	if !c.tryInferTypes(checkSig.ReturnType, extendsSig.ReturnType, inferences) {
 		debugPrintf("// [TryInferFunc] Return type inference failed\n")
@@ -2454,7 +4637,9 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 	debugPrintf("// [TryInferFunc] Return type inference succeeded\n")
 
 	// Try to infer from parameter types
-	debugPrintf("// [TryInferFunc] Check params: %d, Extends params: %d\n", len(checkSig.ParameterTypes), len(extendsSig.ParameterTypes))
+	if checkerDebug {
+		debugPrintf("// [TryInferFunc] Check params: %d, Extends params: %d\n", len(checkSig.ParameterTypes), len(extendsSig.ParameterTypes))
+	}
 	minParams := len(checkSig.ParameterTypes)
 	if len(extendsSig.ParameterTypes) < minParams {
 		minParams = len(extendsSig.ParameterTypes)
@@ -2466,7 +4651,9 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 			debugPrintf("// [TryInferFunc] Parameter %d type is nil\n", i)
 			return false
 		}
-		debugPrintf("// [TryInferFunc] Inferring param %d: %s -> %s\n", i, checkSig.ParameterTypes[i].String(), extendsSig.ParameterTypes[i].String())
+		if checkerDebug {
+			debugPrintf("// [TryInferFunc] Inferring param %d: %s -> %s\n", i, checkSig.ParameterTypes[i].String(), extendsSig.ParameterTypes[i].String())
+		}
 		if !c.tryInferTypes(checkSig.ParameterTypes[i], extendsSig.ParameterTypes[i], inferences) {
 			debugPrintf("// [TryInferFunc] Parameter %d inference failed\n", i)
 			return false
@@ -2477,7 +4664,9 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 	// NEW: Handle rest parameter inference
 	// This is crucial for Parameters<T> utility type
 	if extendsSig.RestParameterType != nil {
-		debugPrintf("// [TryInferFunc] Rest parameter inference needed. Extends rest type: %s\n", extendsSig.RestParameterType.String())
+		if checkerDebug {
+			debugPrintf("// [TryInferFunc] Rest parameter inference needed. Extends rest type: %s\n", extendsSig.RestParameterType.String())
+		}
 		// For Parameters<T>, we want to infer the parameter types as a tuple
 		// The extends pattern is (...args: infer P) => any where P should be the parameter tuple
 
@@ -2512,7 +4701,24 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 			OptionalElements: optionalElements,
 			RestElementType:  restElementType,
 		}
-		debugPrintf("// [TryInferFunc] Created tuple: %s\n", tupleType.String())
+		// A tuple-typed rest parameter spreads into the list: the
+		// parameters of `(...args: [a: A]) => void` are [a: A], not [...[A]].
+		if restTuple, ok := restElementType.(*types.TupleType); ok {
+			if len(allParamTypes) == 0 {
+				tupleType = restTuple
+			} else {
+				tupleType.ElementTypes = append(slices.Clip(allParamTypes), restTuple.ElementTypes...)
+				restOptional := restTuple.OptionalElements
+				if len(restOptional) < len(restTuple.ElementTypes) {
+					restOptional = append(slices.Clone(restOptional), make([]bool, len(restTuple.ElementTypes)-len(restOptional))...)
+				}
+				tupleType.OptionalElements = append(slices.Clip(optionalElements), restOptional...)
+				tupleType.RestElementType = restTuple.RestElementType
+			}
+		}
+		if checkerDebug {
+			debugPrintf("// [TryInferFunc] Created tuple: %s\n", tupleType.String())
+		}
 
 		if !c.tryInferTypes(tupleType, extendsSig.RestParameterType, inferences) {
 			debugPrintf("// [TryInferFunc] Rest parameter inference failed\n")
@@ -2525,37 +4731,131 @@ func (c *Checker) tryInferFromFunctionTypes(checkSig, extendsSig *types.Signatur
 
 // substituteInferredTypes substitutes inferred types into the target type
 func (c *Checker) substituteInferredTypes(targetType types.Type, inferences map[string]types.Type) types.Type {
-	if targetType == nil {
+	if targetType == nil || len(inferences) == 0 {
+		return targetType
+	}
+	if it, ok := targetType.(*types.InferType); ok {
+		if inferred, found := inferences[it.TypeParameter]; found {
+			return inferred
+		}
+		return targetType
+	}
+	keyed := make(map[string]types.Type, len(inferences))
+	for name, t := range inferences {
+		keyed[inferKey(name)] = t
+	}
+	return c.substituteTypes(targetType, keyed)
+}
+
+// awaitsInference reports whether ref's arguments mention an enclosing
+// conditional's `infer` placeholders: a true branch's Recs<Tl, H['r'] & Acc>
+// waits for Tl and H, since expanded now its own `infer H` would capture
+// the enclosing one.
+func awaitsInference(ref *types.GenericTypeAliasForwardReference) bool {
+	for _, arg := range ref.TypeArguments {
+		if len(inferNamesNear(arg, 0, nil, true)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// inferNamesNear lists the `infer` placeholders t holds near its surface
+// (through unions, intersections, tuples, indexed accesses, alias
+// arguments and small object patterns), without walking whole type graphs
+// as collectInferTypeNames does. first stops at the first one.
+func inferNamesNear(t types.Type, depth int, names []string, first bool) []string {
+	if t == nil || depth > 6 || first && len(names) > 0 {
+		return names
+	}
+	next := func(u types.Type) { names = inferNamesNear(u, depth+1, names, first) }
+	switch tt := t.(type) {
+	case *types.InferType:
+		names = append(names, tt.TypeParameter)
+	case *types.ArrayType:
+		next(tt.ElementType)
+	case *types.ReadonlyType:
+		next(tt.InnerType)
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			next(m)
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			next(m)
+		}
+	case *types.TupleType:
+		for _, m := range tt.ElementTypes {
+			next(m)
+		}
+		next(tt.RestElementType)
+	case *types.IndexedAccessType:
+		next(tt.ObjectType)
+		next(tt.IndexType)
+	case *types.KeyofType:
+		next(tt.OperandType)
+	case *types.GenericTypeAliasForwardReference:
+		for _, a := range tt.TypeArguments {
+			next(a)
+		}
+	case *types.InstantiatedType:
+		for _, a := range tt.TypeArguments {
+			next(a)
+		}
+	case *types.ObjectType:
+		if tt.ClosedInstance {
+			for _, a := range tt.GenericArgs {
+				next(a)
+			}
+			return names
+		}
+		if _, _, lazy := tt.LazySource(); lazy || len(tt.Props()) > 16 {
+			return names
+		}
+		for _, p := range tt.Props() {
+			next(p)
+		}
+		for _, a := range tt.GenericArgs {
+			next(a)
+		}
+	}
+	return names
+}
+
+// shadowOwnInfers is substitution without the inferred values of the infer
+// names extendsType declares, or nil when it substitutes none of them.
+func shadowOwnInfers(extendsType types.Type, substitution map[string]types.Type) map[string]types.Type {
+	var names []string
+	for key := range substitution {
+		if strings.HasPrefix(key, "infer:") {
+			names = append(names, key)
+			break
+		}
+	}
+	if len(names) == 0 {
 		return nil
 	}
-
-	switch t := targetType.(type) {
-	case *types.InferType:
-		// Replace infer type with inferred type
-		if inferredType, found := inferences[t.TypeParameter]; found {
-			return inferredType
+	names = inferNamesNear(extendsType, 0, names[:0], false)
+	var shadowed map[string]types.Type
+	for _, name := range names {
+		if _, ok := substitution[inferKey(name)]; !ok {
+			continue
 		}
-		return targetType
-
-	case *types.ArrayType:
-		// Recursively substitute in array element type
-		substitutedElement := c.substituteInferredTypes(t.ElementType, inferences)
-		return &types.ArrayType{ElementType: substitutedElement}
-
-	case *types.UnionType:
-		// Recursively substitute in union members
-		var substitutedTypes []types.Type
-		for _, memberType := range t.Types {
-			substituted := c.substituteInferredTypes(memberType, inferences)
-			substitutedTypes = append(substitutedTypes, substituted)
+		if shadowed == nil {
+			shadowed = make(map[string]types.Type, len(substitution))
+			for k, v := range substitution {
+				shadowed[k] = v
+			}
 		}
-		return types.NewUnionType(substitutedTypes...)
-
-	default:
-		// For other types, return as-is
-		return targetType
+		delete(shadowed, inferKey(name))
 	}
+	return shadowed
 }
+
+// inferKey is the substitution key that replaces `infer name` (a type
+// parameter's name never has the colon): the true branch's { v: U } is
+// instantiated like any other type.
+func inferKey(name string) string { return "infer:" + name }
 
 // substituteMappedType substitutes type arguments into a mapped type
 func (c *Checker) substituteMappedType(mappedType *types.MappedType, typeParams []*types.TypeParameter, typeArgs []types.Type) *types.MappedType {
@@ -2577,13 +4877,151 @@ func (c *Checker) substituteMappedType(mappedType *types.MappedType, typeParams 
 	// Substitute in value type
 	substitutedValue := c.substituteInType(mappedType.ValueType, substitutions)
 
+	var substitutedModifiers types.Type
+	if mappedType.ModifiersType != nil {
+		substitutedModifiers = c.substituteInType(mappedType.ModifiersType, substitutions)
+	}
+
 	return &types.MappedType{
 		TypeParameter:    mappedType.TypeParameter,
 		ConstraintType:   substitutedConstraint,
 		ValueType:        substitutedValue,
 		ReadonlyModifier: mappedType.ReadonlyModifier,
 		OptionalModifier: mappedType.OptionalModifier,
+		ModifiersType:    substitutedModifiers,
 	}
+}
+
+// waitsForTypeParameter reports whether t is keyof a type parameter, or a
+// conditional type whose check or extends side is a type parameter or waits
+// for one, so that no conditional checking it can be decided yet.
+// genericParamsOf names the type parameters the sides of a conditional hold
+// in their structure: tuple and array elements, union and intersection
+// members, and the members of object type literals (not of classes or
+// interfaces, which a conditional compares by their own declarations).
+func genericParamsOf(sides ...types.Type) map[string]bool {
+	params := map[string]bool{}
+	seen := map[types.Type]bool{}
+	var walk func(t types.Type, depth int)
+	walk = func(t types.Type, depth int) {
+		if t == nil || depth > 6 || seen[t] {
+			return
+		}
+		seen[t] = true
+		switch tt := t.(type) {
+		case *types.TypeParameterType:
+			if tt.Parameter != nil {
+				params[tt.Parameter.Name] = true
+			}
+		case *types.TupleType:
+			for _, e := range tt.ElementTypes {
+				walk(e, depth+1)
+			}
+			walk(tt.RestElementType, depth+1)
+		case *types.ArrayType:
+			walk(tt.ElementType, depth+1)
+		case *types.ReadonlyType:
+			walk(tt.InnerType, depth+1)
+		case *types.UnionType:
+			for _, m := range tt.Types {
+				walk(m, depth+1)
+			}
+		case *types.IntersectionType:
+			for _, m := range tt.Types {
+				walk(m, depth+1)
+			}
+		case *types.ObjectType:
+			if _, _, lazy := tt.LazySource(); tt.ClassMeta != nil || lazy || len(tt.Bases()) > 0 {
+				return
+			}
+			for _, name := range types.SortedPropertyNames(tt.Props()) {
+				walk(tt.Props()[name], depth+1)
+			}
+		}
+	}
+	for _, side := range sides {
+		walk(side, 0)
+	}
+	return params
+}
+
+// hasGenericKeyof reports whether t is, or is a union or intersection
+// holding, keyof of a generic type: a type parameter, a mapped type over
+// keyof one, or an indexed access not known yet.
+func hasGenericKeyof(t types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch tt := t.(type) {
+	case *types.KeyofType:
+		switch op := tt.OperandType.(type) {
+		case *types.TypeParameterType:
+			return true
+		case *types.IndexedAccessType:
+			return indexedAccessWaits(op)
+		case *types.MappedType:
+			if k, ok := op.ConstraintType.(*types.KeyofType); ok {
+				return hasGenericKeyof(k, depth+1)
+			}
+			_, isParam := op.ConstraintType.(*types.TypeParameterType)
+			return isParam
+		}
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if hasGenericKeyof(m, depth+1) {
+				return true
+			}
+		}
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if hasGenericKeyof(m, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// indexedAccessWaits reports whether T[K] is not known yet: its object or
+// index is a type parameter, or an `infer` variable not inferred yet, possibly
+// through further indexed accesses (`$Value['_def']['type']`).
+func indexedAccessWaits(ia *types.IndexedAccessType) bool {
+	for depth := 0; ia != nil && depth < 16; depth++ {
+		if _, idxIsParam := ia.IndexType.(*types.TypeParameterType); idxIsParam {
+			return true
+		}
+		switch obj := ia.ObjectType.(type) {
+		case *types.TypeParameterType, *types.InferType:
+			return true
+		case *types.IndexedAccessType:
+			ia = obj
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func waitsForTypeParameter(t types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch tt := t.(type) {
+	case *types.KeyofType:
+		_, isParam := tt.OperandType.(*types.TypeParameterType)
+		return isParam
+	case *types.ConditionalType:
+		for _, side := range []types.Type{tt.CheckType, tt.ExtendsType} {
+			if _, isParam := side.(*types.TypeParameterType); isParam || waitsForTypeParameter(side, depth+1) {
+				return true
+			}
+			// expect-type's IsAny<Actual> is `[Actual] extends [Secret]`.
+			if len(genericParamsOf(side)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // evaluateConditionalType evaluates a conditional type after substitution.
@@ -2593,11 +5031,12 @@ func (c *Checker) substituteMappedType(mappedType *types.MappedType, typeParams 
 //	("a" extends "b" ? never : "a") | ("b" extends "b" ? never : "b") | ("c" extends "b" ? never : "c")
 //	= "a" | never | "c" = "a" | "c"
 func (c *Checker) evaluateConditionalType(checkType, extendsType, trueType, falseType types.Type) types.Type {
+	defer c.suspendIndexedConstraint()()
 	// Handle KeyofType in checkType: expand to union of literal keys
 	if keyofType, ok := checkType.(*types.KeyofType); ok {
 		if objType, ok := keyofType.OperandType.(*types.ObjectType); ok {
 			var keyTypes []types.Type
-			for propName := range objType.Properties {
+			for propName := range objType.Props() {
 				keyTypes = append(keyTypes, &types.LiteralType{Value: vm.String(propName)})
 			}
 			if len(keyTypes) > 0 {
@@ -2611,6 +5050,9 @@ func (c *Checker) evaluateConditionalType(checkType, extendsType, trueType, fals
 		var resultTypes []types.Type
 		for _, member := range unionCheck.Types {
 			result := c.computeConditionalType(member, extendsType, trueType, falseType)
+			if result == nil {
+				return &types.ConditionalType{CheckType: checkType, ExtendsType: extendsType, TrueType: trueType, FalseType: falseType}
+			}
 			if result != types.Never {
 				resultTypes = append(resultTypes, result)
 			}
@@ -2621,8 +5063,12 @@ func (c *Checker) evaluateConditionalType(checkType, extendsType, trueType, fals
 		return types.NewUnionType(resultTypes...)
 	}
 
-	// Non-union: evaluate directly
-	return c.computeConditionalType(checkType, extendsType, trueType, falseType)
+	// Non-union: evaluate directly; a conditional that cannot be decided
+	// yet stays one.
+	if result := c.computeConditionalType(checkType, extendsType, trueType, falseType); result != nil {
+		return result
+	}
+	return &types.ConditionalType{CheckType: checkType, ExtendsType: extendsType, TrueType: trueType, FalseType: falseType}
 }
 
 // substituteInType performs type substitution based on a substitution map
@@ -2632,6 +5078,8 @@ func (c *Checker) substituteInType(typ types.Type, substitutions map[string]type
 	}
 
 	switch t := typ.(type) {
+	case *types.StringMappingType:
+		return types.NewStringMappingType(t.Kind, c.substituteInType(t.Type, substitutions))
 	case *types.TypeParameterType:
 		if t.Parameter != nil {
 			if replacement, exists := substitutions[t.Parameter.Name]; exists {
@@ -2749,13 +5197,25 @@ func (c *Checker) resolveTemplateLiteralTypeExpression(node *parser.TemplateLite
 
 // substituteTypesPreservingInfer performs type substitution but preserves InferType nodes
 func (c *Checker) substituteTypesPreservingInfer(typ types.Type, substitution map[string]types.Type) types.Type {
+	return c.substituteTypesPreservingInferVisited(typ, substitution, make(map[types.Type]types.Type))
+}
+
+// substituteTypesPreservingInferVisited is substituteTypesPreservingInfer
+// sharing the caller's substitution memo, so one instantiation copies each
+// shared part once.
+func (c *Checker) substituteTypesPreservingInferVisited(typ types.Type, substitution map[string]types.Type, visited map[types.Type]types.Type) types.Type {
 	if typ == nil {
 		return nil
 	}
 
 	switch t := typ.(type) {
 	case *types.InferType:
-		// Don't substitute infer types - they should remain as inference placeholders
+		// Don't substitute infer types - they should remain as inference
+		// placeholders - unless an enclosing conditional inferred it
+		// (substituteInferredTypes; the nested one's own are shadowed).
+		if replacement, ok := substitution[inferKey(t.TypeParameter)]; ok {
+			return replacement
+		}
 		return typ
 
 	case *types.TypeParameterType:
@@ -2769,53 +5229,75 @@ func (c *Checker) substituteTypesPreservingInfer(typ types.Type, substitution ma
 
 	case *types.ArrayType:
 		// Recursively preserve infer in array element type
-		substitutedElement := c.substituteTypesPreservingInfer(t.ElementType, substitution)
+		substitutedElement := c.substituteTypesPreservingInferVisited(t.ElementType, substitution, visited)
 		return &types.ArrayType{ElementType: substitutedElement}
 
 	case *types.UnionType:
 		// Recursively preserve infer in union members
 		var substitutedTypes []types.Type
 		for _, memberType := range t.Types {
-			substituted := c.substituteTypesPreservingInfer(memberType, substitution)
+			substituted := c.substituteTypesPreservingInferVisited(memberType, substitution, visited)
 			substitutedTypes = append(substitutedTypes, substituted)
 		}
 		return types.NewUnionType(substitutedTypes...)
 
 	case *types.ObjectType:
+		// A callable with members besides its call signatures is copied by
+		// the regular substitution, which keeps them.
+		if len(t.CallSigs()) > 0 && (len(t.Props()) > 0 || len(t.ConstructSigs()) > 0 || len(t.IndexSigs()) > 0) {
+			return c.substituteTypesWithVisited(typ, substitution, visited)
+		}
 		// For function types, recursively handle call signatures
-		if len(t.CallSignatures) > 0 {
-			newSigs := make([]*types.Signature, len(t.CallSignatures))
-			for i, sig := range t.CallSignatures {
+		if len(t.CallSigs()) > 0 {
+			// A callable may return itself (`type C = () => C`): the copy
+			// is memoized before its signatures are substituted.
+			if done, ok := visited[t]; ok && visited != nil {
+				return done
+			}
+			newObj := types.NewObjectType()
+			if visited != nil {
+				visited[t] = newObj
+			}
+			newSigs := make([]*types.Signature, len(t.CallSigs()))
+			for i, sig := range t.CallSigs() {
 				// Substitute in signature parameters and return type while preserving infer
 				newParamTypes := make([]types.Type, len(sig.ParameterTypes))
 				for j, paramType := range sig.ParameterTypes {
-					newParamTypes[j] = c.substituteTypesPreservingInfer(paramType, substitution)
+					newParamTypes[j] = c.substituteTypesPreservingInferVisited(paramType, substitution, visited)
 				}
-				newReturnType := c.substituteTypesPreservingInfer(sig.ReturnType, substitution)
+				newReturnType := c.substituteTypesPreservingInferVisited(sig.ReturnType, substitution, visited)
 
 				newSigs[i] = &types.Signature{
 					TypeParameters:    sig.TypeParameters,
+					OuterSubstitution: sig.OuterSubstitution,
 					ParameterNames:    sig.ParameterNames,
 					ParameterTypes:    newParamTypes,
 					ReturnType:        newReturnType,
 					OptionalParams:    sig.OptionalParams,
 					IsVariadic:        sig.IsVariadic,
+					StrictVariance:    sig.StrictVariance,
 					RestParameterType: sig.RestParameterType,
 				}
 			}
 
-			// Create new ObjectType with substituted signatures
-			newObj := types.NewObjectType()
 			for _, sig := range newSigs {
 				newObj.WithCallSignature(sig)
 			}
 			return newObj
 		}
+		// An object type without `infer` in it (the RuntimeConfigOptions<
+		// TContext, TMeta> of `TOptions extends RuntimeConfigOptions<...>`)
+		// is substituted as usual.
+		var inferNames []string
+		collectInferTypeNames(t, &inferNames, map[types.Type]bool{})
+		if len(inferNames) == 0 {
+			return c.substituteTypesWithVisited(typ, substitution, visited)
+		}
 		return typ
 
 	default:
 		// For other types, fall back to regular substitution
-		return c.substituteTypes(typ, substitution)
+		return c.substituteTypesWithVisited(typ, substitution, visited)
 	}
 }
 
@@ -2856,8 +5338,10 @@ func (c *Checker) computeTemplateLiteralType(tlt *types.TemplateLiteralType) typ
 // 'Color.Red', 'N.MyType', or arbitrarily deep 'A.B.C.D'.
 // node.Object may be an *Identifier (simple name) or another *MemberExpression (chained).
 func (c *Checker) resolveEnumMemberTypeExpression(node *parser.MemberExpression) types.Type {
-	debugPrintf("// [Checker resolveEnumMemberType] Resolving %s.%s\n",
-		node.Object.String(), node.Property.String())
+	if checkerDebug {
+		debugPrintf("// [Checker resolveEnumMemberType] Resolving %s.%s\n",
+			node.Object.String(), node.Property.String())
+	}
 
 	memberIdent, ok := node.Property.(*parser.Identifier)
 	if !ok {
@@ -2870,18 +5354,21 @@ func (c *Checker) resolveEnumMemberTypeExpression(node *parser.MemberExpression)
 	var containerType types.Type
 	switch obj := node.Object.(type) {
 	case *parser.Identifier:
+		c.resolvePendingNamespace(obj.Value)
 		// Prefer the type env for NamespaceType. Enums live in the value env as
 		// *types.EnumType (their type-env entry is the union of members, not EnumType).
 		if t, found := c.env.ResolveType(obj.Value); found {
 			if _, isNs := t.(*types.NamespaceType); isNs {
 				containerType = t
+			} else if ns := c.env.ResolveMergedNamespace(obj.Value); ns != nil {
+				containerType = ns
 			}
 		}
 		if containerType == nil {
 			if t, _, found := c.env.Resolve(obj.Value); found {
 				containerType = t
 			} else {
-				c.addError(node.Object, fmt.Sprintf("Cannot find name '%s'", obj.Value))
+				c.addCannotFindNamespaceError(node.Object, c.env, obj.Value)
 				return nil
 			}
 		}
@@ -2890,6 +5377,12 @@ func (c *Checker) resolveEnumMemberTypeExpression(node *parser.MemberExpression)
 		if containerType == nil {
 			return nil
 		}
+	case *parser.ImportTypeExpression:
+		ns := c.importTypeNamespace(obj)
+		if ns == nil {
+			return types.Any
+		}
+		containerType = ns
 	default:
 		c.addError(node.Object, "enum member access requires identifier before '.'")
 		return nil
@@ -2900,7 +5393,11 @@ func (c *Checker) resolveEnumMemberTypeExpression(node *parser.MemberExpression)
 		if member := ct.LookupTypeMember(memberName); member != nil {
 			return member
 		}
-		c.addError(node.Property, fmt.Sprintf("Namespace '%s' has no exported member '%s'", node.Object.String(), memberName))
+		if obj, ok := node.Object.(*parser.Identifier); ok && c.isLibGlobalValue(obj.Value) {
+			// A lib namespace (Intl, ...) whose member Paserati does not model.
+			return types.Any
+		}
+		c.addErrorWithCode(node.Property, errors.TS2694, fmt.Sprintf("Namespace '%s' has no exported member '%s'.", node.Object.String(), memberName))
 		return nil
 	case *types.EnumType:
 		memberType, exists := ct.Members[memberName]
@@ -2908,11 +5405,894 @@ func (c *Checker) resolveEnumMemberTypeExpression(node *parser.MemberExpression)
 			c.addError(node.Property, fmt.Sprintf("property '%s' does not exist on enum %s", memberName, node.Object.String()))
 			return nil
 		}
-		debugPrintf("// [Checker resolveEnumMemberType] Resolved %s.%s to %s\n",
-			node.Object.String(), memberName, memberType.String())
+		if checkerDebug {
+			debugPrintf("// [Checker resolveEnumMemberType] Resolved %s.%s to %s\n",
+				node.Object.String(), memberName, memberType.String())
+		}
 		return memberType
 	default:
-		c.addError(node.Object, fmt.Sprintf("'%s' is not a namespace or enum type", node.Object.String()))
-		return nil
+		// FIXME: a qualified name through an alias, class or other value
+		// that is not a namespace here is unresolved; tsc resolves the
+		// merged or aliased namespace (or reports TS2503/TS2833).
+		return types.Any
 	}
+}
+
+// overloadableCallSignatures returns the call signatures of a method type that
+// can take part in an overload set (a plain callable object or a generic
+// function), with a generic function's type parameters recorded on the
+// signature itself.
+func overloadableCallSignatures(t types.Type) ([]*types.Signature, bool) {
+	switch tt := t.(type) {
+	case *types.ObjectType:
+		if tt.IsCallable() && len(tt.Props()) == 0 && len(tt.ConstructSigs()) == 0 {
+			return tt.GetCallSignatures(), true
+		}
+	case *types.GenericType:
+		if body, ok := tt.Body.(*types.ObjectType); ok && body.IsCallable() && len(body.Props()) == 0 && len(body.ConstructSigs()) == 0 {
+			var out []*types.Signature
+			for _, sig := range body.GetCallSignatures() {
+				cp := *sig
+				cp.TypeParameters = append([]*types.TypeParameter(nil), tt.TypeParameters...)
+				out = append(out, &cp)
+			}
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+// isNumericIndexType reports whether t is `number` or a number literal.
+func isNumericIndexType(t types.Type) bool {
+	if t == types.Number {
+		return true
+	}
+	lit, ok := t.(*types.LiteralType)
+	return ok && (lit.Value.Type() == vm.TypeIntegerNumber || lit.Value.Type() == vm.TypeFloatNumber)
+}
+
+// walkTypeofPath follows the members of a `typeof a.b.c` path through the type
+// of its first segment, reporting at node when a member is missing.
+func (c *Checker) walkTypeofPath(node parser.Node, path []string, varType types.Type) (types.Type, bool) {
+	for i := 1; i < len(path); i++ {
+		seg := path[i]
+		// A generic class's constructor is a GenericType; its static members live on the body.
+		if generic, ok := varType.(*types.GenericType); ok {
+			if body, isObj := generic.Body.(*types.ObjectType); isObj {
+				varType = body
+			}
+		}
+		switch t := varType.(type) {
+		case *types.ObjectType:
+			if prop, ok := t.EffectiveProperty(seg); ok {
+				varType = prop
+			} else {
+				// FIXME: members a type query reaches through the prototype,
+				// index signatures or symbol keys are not resolved here.
+				return types.Any, true
+			}
+		case *types.NamespaceType:
+			if prop, ok := t.ValueShape.Props()[seg]; ok {
+				varType = prop
+			} else if member := t.LookupTypeMember(seg); member != nil {
+				varType = member
+			} else {
+				c.addErrorWithCode(node, errors.TS2694, fmt.Sprintf("Namespace '%s' has no exported member '%s'.", path[i-1], seg))
+				return nil, false
+			}
+		default:
+			if varType == types.Any {
+				continue // `typeof anyValue.member` is any
+			}
+			c.addError(node, fmt.Sprintf("cannot access member '%s' on non-object type", seg))
+			return nil, false
+		}
+	}
+
+	return varType, true
+}
+
+// speculativeTypeofPath walks a deferred dotted typeof path without reporting;
+// ok is false while a member is not known yet.
+func (c *Checker) speculativeTypeofPath(path []string, varType types.Type) (result types.Type, ok bool) {
+	ok = c.speculate(func() {
+		result, _ = c.walkTypeofPath(&parser.Identifier{Token: &lexer.Token{}, Value: path[0]}, path, varType)
+	})
+	if result == nil {
+		ok = false
+	}
+	return result, ok
+}
+
+// inferAsAny replaces `infer X` in a conditional's true branch with any.
+func (c *Checker) inferAsAny(t types.Type) types.Type {
+	switch tt := t.(type) {
+	case *types.InferType:
+		return types.Any
+	case *types.ArrayType:
+		return &types.ArrayType{ElementType: c.inferAsAny(tt.ElementType)}
+	case *types.UnionType:
+		members := make([]types.Type, len(tt.Types))
+		for i, m := range tt.Types {
+			members[i] = c.inferAsAny(m)
+		}
+		return types.NewUnionType(members...)
+	}
+	return t
+}
+
+// removeUndefinedMember drops `undefined` from a union (`-?` modifier).
+func removeUndefinedMember(t types.Type) types.Type {
+	union, ok := t.(*types.UnionType)
+	if !ok {
+		return t
+	}
+	var kept []types.Type
+	for _, m := range union.Types {
+		if m != types.Undefined {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == len(union.Types) || len(kept) == 0 {
+		return t
+	}
+	return types.NewUnionType(kept...)
+}
+
+// structuralObject reduces an object type, a mapped type that expands to one,
+// or an intersection of those to a single object type, so a homomorphic
+// mapped type over it (zod's flatten<T> = { [k in keyof T]: T[k] }) sees
+// every property with its modifiers. An intersected property has the
+// intersection of the member types and is optional only when every member
+// that has it marks it optional.
+func (c *Checker) structuralObject(t types.Type) (*types.ObjectType, bool) {
+	switch tt := t.(type) {
+	case *types.ObjectType:
+		return tt, true
+	case *types.MappedType:
+		if expanded, ok := c.expandMappedType(tt).(*types.ObjectType); ok {
+			return expanded, true
+		}
+	case *types.IntersectionType:
+		merged := types.NewObjectType()
+		optional := map[string]bool{}
+		readonly := map[string]bool{}
+		for _, member := range tt.Types {
+			obj, ok := c.structuralObject(member)
+			if !ok {
+				return nil, false
+			}
+			for _, name := range obj.PropertyNames() {
+				prop := obj.Props()[name]
+				if prev, exists := merged.Props()[name]; exists {
+					// An optional member reads as T | undefined, so where
+					// optionality differs the required side's type decides
+					// whether undefined survives (tsc intersects the
+					// declared types of the properties).
+					if c.strictNullChecks && optional[name] != obj.OptionalProps()[name] {
+						if optional[name] {
+							prev = types.NewUnionType(prev, types.Undefined)
+						} else {
+							prop = types.NewUnionType(prop, types.Undefined)
+						}
+					}
+					merged.SetProperty(name, types.NewIntersectionType(prev, prop))
+					optional[name] = optional[name] && obj.OptionalProps()[name]
+					readonly[name] = readonly[name] && obj.ReadOnlyProps()[name]
+				} else {
+					merged.SetProperty(name, prop)
+					optional[name] = obj.OptionalProps()[name]
+					readonly[name] = obj.ReadOnlyProps()[name]
+				}
+			}
+			merged.Materialize()
+			merged.IndexSignatures = append(merged.IndexSigs(), obj.IndexSigs()...)
+			merged.Materialize()
+			merged.CallSignatures = append(merged.CallSigs(), obj.CallSigs()...)
+		}
+		for name, opt := range optional {
+			if opt {
+				merged.OptionalProps()[name] = true
+			}
+		}
+		for name, ro := range readonly {
+			if ro {
+				if merged.ReadOnlyProps() == nil {
+					merged.Materialize()
+					merged.ReadOnlyProperties = map[string]bool{}
+				}
+				merged.ReadOnlyProps()[name] = true
+			}
+		}
+		return merged, true
+	}
+	return nil, false
+}
+
+// lookupTypeNoPending is ResolveType without side effects: nil when name is
+// not (yet) a type.
+func (c *Checker) lookupTypeNoPending(name string) types.Type {
+	if t, ok := c.env.ResolveType(name); ok {
+		return t
+	}
+	return nil
+}
+
+type genericInstKey struct {
+	generic *types.GenericType
+	args    string
+}
+
+// instantiationCache holds the instantiations of generics whose declarations
+// are complete. The checkers of one program share it (a generic declared in
+// one module is instantiated by every module importing it), so an entry is
+// valid only while its generic's body is the one it was made from.
+type instantiationCache struct {
+	complete map[*types.GenericType]bool
+	inst     map[genericInstKey]types.Type
+	closed   map[*types.GenericType]bool // see genericClosed
+	early    map[*types.GenericType][]earlyInstance
+	// refilled holds the instances each generic had before it was complete,
+	// which the cache does not hold, for refillInstances.
+	refilled map[*types.GenericType][]*types.ObjectType
+}
+
+// earlyInstance is an instantiation made before its generic's declaration
+// was complete: `next(): Grow<Wrap<T>>` inside `interface Grow<T>` copies the
+// body as declared so far. Once the declaration completes, the instance is
+// refilled from the complete body.
+type earlyInstance struct {
+	obj          *types.ObjectType
+	substitution map[string]types.Type
+}
+
+func newInstantiationCache() *instantiationCache {
+	return &instantiationCache{
+		complete: map[*types.GenericType]bool{},
+		inst:     map[genericInstKey]types.Type{},
+		closed:   map[*types.GenericType]bool{},
+		early:    map[*types.GenericType][]earlyInstance{},
+		refilled: map[*types.GenericType][]*types.ObjectType{},
+	}
+}
+
+// reopen forgets g's instantiations: a declaration merging into g is about
+// to change its body in place. It reports whether g was complete; the
+// instances already handed out are kept for refillInstances.
+func (ic *instantiationCache) reopen(g *types.GenericType) bool {
+	if !ic.complete[g] {
+		return false
+	}
+	delete(ic.complete, g)
+	delete(ic.closed, g)
+	for key, inst := range ic.inst {
+		if key.generic == g {
+			if obj, ok := inst.(*types.ObjectType); ok {
+				ic.refilled[g] = append(ic.refilled[g], obj)
+			}
+			delete(ic.inst, key)
+		}
+	}
+	return true
+}
+
+// markGenericComplete records that the generic declared as name (type and,
+// for a class, constructor) has its final body.
+func (c *Checker) markGenericComplete(name string) {
+	if g, ok := c.lookupTypeNoPending(name).(*types.GenericType); ok {
+		c.completeGeneric(g)
+	}
+	if v, _, ok := c.env.Resolve(name); ok {
+		if g, isGeneric := v.(*types.GenericType); isGeneric {
+			c.completeGeneric(g)
+		}
+	}
+}
+
+func (c *Checker) completeGeneric(g *types.GenericType) {
+	c.instCache.complete[g] = true
+	early := c.instCache.early[g]
+	delete(c.instCache.early, g)
+	body, ok := g.Body.(*types.ObjectType)
+	if !ok {
+		return
+	}
+	for _, e := range early {
+		c.instCache.refilled[g] = append(c.instCache.refilled[g], e.obj)
+	}
+	if !c.genericClosed(g) {
+		// Only a closed generic's instances stop the walks for type
+		// parameters at their arguments; refilled, an open one's
+		// `next(): Grow<Wrap<T>>` chain would lead those walks on forever.
+		return
+	}
+	for _, e := range early {
+		if e.obj.Instantiates != g || len(e.obj.GenericArgs) != len(g.TypeParameters) {
+			continue
+		}
+		e.obj.ResetMembers()
+		c.substituteMembersLazily(body, e.obj, e.substitution, map[types.Type]types.Type{body: e.obj})
+		e.obj.ClosedInstance = true
+	}
+}
+
+// refillInstances gives the instances of the complete generic g already made
+// the members of g's body again, after a module augmentation merged members
+// into the body in place (an instance's members are a substituted copy).
+func (c *Checker) refillInstances(g *types.GenericType) {
+	body, ok := g.Body.(*types.ObjectType)
+	if !ok || !c.instCache.complete[g] {
+		return
+	}
+	refill := func(obj *types.ObjectType) {
+		if obj == nil || obj == body || obj.Instantiates != g || len(obj.GenericArgs) != len(g.TypeParameters) {
+			return
+		}
+		substitution := make(map[string]types.Type, len(g.TypeParameters))
+		for i, p := range g.TypeParameters {
+			substitution[p.Name] = obj.GenericArgs[i]
+		}
+		obj.ResetMembers()
+		c.substituteMembersLazily(body, obj, substitution, map[types.Type]types.Type{body: obj})
+	}
+	for key, inst := range c.instCache.inst {
+		if key.generic == g {
+			obj, _ := inst.(*types.ObjectType)
+			refill(obj)
+		}
+	}
+	for _, obj := range c.instCache.refilled[g] {
+		refill(obj)
+	}
+}
+
+// objectMayMention is mayMentionTypeParamNames with a visited set reused
+// across calls (substitution asks once per object it meets). When it reports
+// no mention, seen holds every object the walk entered, none of which
+// mentions names either; it is valid until the next call.
+func (c *Checker) objectMayMention(t types.Type, names map[string]types.Type) (mentions bool, seen map[types.Type]bool) {
+	// Reading a lazily substituted object's members mid-walk substitutes,
+	// which asks again: a nested call takes a set of its own instead of
+	// clearing the one this walk is using.
+	seen, shadowed := c.mentionScratch, c.mentionShadowed
+	c.mentionScratch, c.mentionShadowed = nil, nil
+	if seen == nil {
+		seen, shadowed = make(map[types.Type]bool), make(map[string]map[types.Type]bool)
+	} else {
+		clear(seen)
+		clear(shadowed)
+	}
+	mentions = mayMentionTypeParamNames(t, names, seen, shadowed)
+	c.mentionScratch, c.mentionShadowed = seen, shadowed
+	return mentions, seen
+}
+
+// mayMentionTypeParamNames reports whether t can refer to a type parameter
+// named in names. It is conservative: a kind of type it does not walk counts
+// as a mention, so a false result means substitution leaves t unchanged. An
+// object's display arguments (GenericArgs) count: instantiations are compared
+// through them.
+func mayMentionTypeParamNames(t types.Type, names map[string]types.Type, visited map[types.Type]bool, shadowed map[string]map[types.Type]bool) bool {
+	return mayMentionTypeParamNamesAt(t, names, visited, shadowed, 0)
+}
+
+// maxMentionDepth bounds the walk: an infinitely expanding instantiation
+// (interface L<T> { next: L<L<T>> }) yields a fresh lazy object at every
+// level, which visited cannot catch. Past it the answer is "may mention".
+const maxMentionDepth = 64
+
+func mayMentionTypeParamNamesAt(t types.Type, names map[string]types.Type, visited map[types.Type]bool, shadowed map[string]map[types.Type]bool, depth int) bool {
+	if depth > maxMentionDepth {
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	switch tt := t.(type) {
+	case *types.Primitive, *types.LiteralType:
+		return false
+	case *types.TypeParameterType:
+		if tt.Parameter == nil {
+			return true
+		}
+		_, ok := names[tt.Parameter.Name]
+		return ok
+	case *types.ArrayType:
+		return mayMentionTypeParamNamesAt(tt.ElementType, names, visited, shadowed, depth+1)
+	case *types.ReadonlyType:
+		return mayMentionTypeParamNamesAt(tt.InnerType, names, visited, shadowed, depth+1)
+	case *types.UnionType:
+		for _, m := range tt.Types {
+			if mayMentionTypeParamNamesAt(m, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.IntersectionType:
+		for _, m := range tt.Types {
+			if mayMentionTypeParamNamesAt(m, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.InstantiatedType:
+		// Substitution changes `Promise<Page>` or a forward `BrowserType<X>`
+		// only through its arguments. Counting them as mentions made every
+		// object reaching one (all of playwright's) a copy per substitution.
+		for _, a := range tt.TypeArguments {
+			if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.GenericTypeAliasForwardReference:
+		// A reference with an argument that did not resolve is kept as it
+		// is by substitution. Counting it as a mention made every object
+		// reaching fastify's FastifyInstance a copy per substitution, and
+		// comparing the copies never finished.
+		for _, a := range tt.TypeArguments {
+			if a == nil {
+				return false
+			}
+		}
+		for _, a := range tt.TypeArguments {
+			if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.InferType:
+		// Declared by its conditional; substitution leaves it alone, unless
+		// it is what the conditional inferred (substituteInferredTypes).
+		_, inferred := names[inferKey(tt.TypeParameter)]
+		return inferred
+	case *types.ConditionalType:
+		// Like tsc's couldContainTypeVariables. The true branch means the
+		// conditional's own `infer T`, not an outer T: playwright's
+		// Unboxed<Arg> (reachable from nearly every object) counted as
+		// mentioning any T, so instantiating anything copied the graph.
+		if mayMentionTypeParamNamesAt(tt.CheckType, names, visited, shadowed, depth+1) ||
+			mayMentionTypeParamNamesAt(tt.ExtendsType, names, visited, shadowed, depth+1) ||
+			mayMentionTypeParamNamesAt(tt.FalseType, names, visited, shadowed, depth+1) {
+			return true
+		}
+		var inferred []*types.TypeParameter
+		var inferNames []string
+		collectInferTypeNames(tt.ExtendsType, &inferNames, map[types.Type]bool{})
+		for _, n := range inferNames {
+			inferred = append(inferred, &types.TypeParameter{Name: n})
+		}
+		trueNames, trueVisited := names, visited
+		if unshadowed, shadows := unshadowedNames(names, inferred); shadows {
+			trueNames, trueVisited = unshadowed, shadowedVisited(shadowed, unshadowed)
+		}
+		return mayMentionTypeParamNamesAt(tt.TrueType, trueNames, trueVisited, shadowed, depth+1)
+	case *types.MappedType:
+		// `[key in K]: V` binds its own key in V: hookable's nested mapped
+		// types counted as mentioning every outer `key`, so expanding one
+		// copied tsdown's whole hook graph per key.
+		if mayMentionTypeParamNamesAt(tt.ConstraintType, names, visited, shadowed, depth+1) {
+			return true
+		}
+		valueNames, valueVisited := names, visited
+		if unshadowed, shadows := unshadowedNames(names, []*types.TypeParameter{{Name: tt.TypeParameter}}); shadows {
+			valueNames, valueVisited = unshadowed, shadowedVisited(shadowed, unshadowed)
+		}
+		return mayMentionTypeParamNamesAt(tt.ValueType, valueNames, valueVisited, shadowed, depth+1)
+	case *types.KeyofType:
+		return mayMentionTypeParamNamesAt(tt.OperandType, names, visited, shadowed, depth+1)
+	case *types.IndexedAccessType:
+		return mayMentionTypeParamNamesAt(tt.ObjectType, names, visited, shadowed, depth+1) ||
+			mayMentionTypeParamNamesAt(tt.IndexType, names, visited, shadowed, depth+1)
+	case *types.TupleType:
+		for _, e := range tt.ElementTypes {
+			if mayMentionTypeParamNamesAt(e, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return mayMentionTypeParamNamesAt(tt.RestElementType, names, visited, shadowed, depth+1)
+	case *types.StringMappingType:
+		return mayMentionTypeParamNamesAt(tt.Type, names, visited, shadowed, depth+1)
+	case *types.TemplateLiteralType:
+		for _, part := range tt.Parts {
+			if !part.IsLiteral && mayMentionTypeParamNamesAt(part.Type, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.ObjectType:
+		if visited[t] {
+			return false
+		}
+		visited[t] = true
+		if tt.ClosedInstance {
+			if _, ok := names["this"]; ok {
+				return true
+			}
+			for _, a := range tt.GenericArgs {
+				if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		if source, subst, lazy := tt.LazySource(); lazy {
+			// Its members will be source's with subst applied: a name can
+			// come from source (unless subst replaces it) or from what subst
+			// puts in. Reading them would fill them in, substituting and so
+			// asking again, on and on through recursive generics.
+			for _, v := range subst {
+				if mayMentionTypeParamNamesAt(v, names, visited, shadowed, depth+1) {
+					return true
+				}
+			}
+			sourceNames, sourceVisited := names, visited
+			for name := range subst {
+				if _, ok := names[name]; ok {
+					sourceNames = maps.Clone(names)
+					for n := range subst {
+						delete(sourceNames, n)
+					}
+					sourceVisited = shadowedVisited(shadowed, sourceNames)
+					break
+				}
+			}
+			return len(sourceNames) > 0 && mayMentionTypeParamNamesAt(source, sourceNames, sourceVisited, shadowed, depth+1)
+		}
+		if tt.ClassMeta != nil && tt.ClassMeta.IsClassInstance && !tt.Pending {
+			// A class instance mentions outer parameters only through its
+			// type arguments (its members name the class's own parameters,
+			// already replaced by those arguments) and the polymorphic this:
+			// walking zod's class graph on every substitution never finished.
+			if _, ok := names["this"]; ok {
+				return true
+			}
+			for _, a := range tt.GenericArgs {
+				if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range tt.Props() {
+			if mayMentionTypeParamNamesAt(p, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		for _, a := range tt.GenericArgs {
+			if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		for _, b := range tt.Bases() {
+			if mayMentionTypeParamNamesAt(b, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		for _, sigs := range [][]*types.Signature{tt.CallSigs(), tt.ConstructSigs()} {
+			for _, sig := range sigs {
+				if sig == nil {
+					continue
+				}
+				sigNames, sigVisited := names, visited
+				if unshadowed, shadows := unshadowedNames(names, sig.TypeParameters); shadows {
+					// `waitForEvent<T>(...)` means its own T: an outer T
+					// doesn't reach it.
+					sigNames, sigVisited = unshadowed, shadowedVisited(shadowed, unshadowed)
+				}
+				for _, p := range sig.ParameterTypes {
+					if mayMentionTypeParamNamesAt(p, sigNames, sigVisited, shadowed, depth+1) {
+						return true
+					}
+				}
+				if mayMentionTypeParamNamesAt(sig.ReturnType, sigNames, sigVisited, shadowed, depth+1) ||
+					mayMentionTypeParamNamesAt(sig.RestParameterType, sigNames, sigVisited, shadowed, depth+1) ||
+					mayMentionTypeParamNamesAt(sig.ThisType, sigNames, sigVisited, shadowed, depth+1) {
+					return true
+				}
+				// Not the signature's own type parameters' constraints and
+				// defaults deeper down: substitution keeps them, so counting
+				// them made every object reaching an instantiated
+				// ElementHandle<T> (`evaluate<R, Arg, O extends T = T>`)
+				// mention T forever. The method being substituted itself
+				// (`on<K extends keyof T & string>(name: K): K`) mentions T
+				// there: its copy carries the outer substitution its
+				// constraint is read through.
+				if depth == 0 && len(sig.TypeParameters) > 0 {
+					for _, tp := range sig.TypeParameters {
+						if tp != nil && mayMentionTypeParamNamesAt(tp.Constraint, sigNames, sigVisited, shadowed, depth+1) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		for _, sig := range tt.IndexSigs() {
+			if sig != nil && (mayMentionTypeParamNamesAt(sig.KeyType, names, visited, shadowed, depth+1) || mayMentionTypeParamNamesAt(sig.ValueType, names, visited, shadowed, depth+1) || mayMentionTypeParamNamesAt(sig.ConstraintType, names, visited, shadowed, depth+1)) {
+				return true
+			}
+		}
+		return false
+	case *types.ParameterizedForwardReferenceType:
+		for _, a := range tt.TypeArguments {
+			if mayMentionTypeParamNamesAt(a, names, visited, shadowed, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *types.TypePredicateType:
+		return mayMentionTypeParamNamesAt(tt.Type, names, visited, shadowed, depth+1)
+	}
+	// substituteTypesWithVisited returns every other kind as it is (a
+	// generic's declaration, typeof, an enum, a plain forward reference).
+	return false
+}
+
+// shadowedVisited is the visited set of a walk for the names still in scope
+// under a shadowing declaration. What is settled for fewer names isn't for
+// all of them, so each set of names gets its own, shared by every place it
+// is reached from: a fresh one per generic method or conditional re-walked
+// playwright's graph from each of them.
+func shadowedVisited(shadowed map[string]map[types.Type]bool, names map[string]types.Type) map[types.Type]bool {
+	keys := make([]string, 0, len(names))
+	for name := range names {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	key := strings.Join(keys, ",")
+	set := shadowed[key]
+	if set == nil {
+		set = make(map[types.Type]bool)
+		shadowed[key] = set
+	}
+	return set
+}
+
+// unshadowedNames drops from names the type parameters a generic signature
+// declares itself, reporting whether it declared any of them.
+// mappedKeyCaptures reports whether substituting into the value of a mapped
+// type with key name would put a type that mentions a parameter called name
+// where the value mentions another substituted parameter.
+func mappedKeyCaptures(substitution map[string]types.Type, name string, value types.Type) bool {
+	key := map[string]types.Type{name: nil}
+	for param, t := range substitution {
+		if param == name || t == nil {
+			continue
+		}
+		// The value is usually small (`T[P]`) and t may be a whole library
+		// graph, so the value is asked first.
+		if !mayMentionTypeParamNames(value, map[string]types.Type{param: t}, map[types.Type]bool{}, map[string]map[types.Type]bool{}) {
+			continue
+		}
+		if typeMayMentionName(t, name, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// mentionCache memoizes typeMayMentionName: the substituted types are often
+// whole library graphs (zod's schema types), walked again for every mapped
+// type instantiated with them.
+var mentionCache sync.Map // mentionKey -> bool
+
+type mentionKey struct {
+	t    types.Type
+	name string
+}
+
+// typeMayMentionName reports whether t may mention a type parameter called
+// name (key is {name: nil}).
+func typeMayMentionName(t types.Type, name string, key map[string]types.Type) bool {
+	k := mentionKey{t, name}
+	if v, ok := mentionCache.Load(k); ok {
+		return v.(bool)
+	}
+	r := mayMentionTypeParamNames(t, key, map[types.Type]bool{}, map[string]map[types.Type]bool{})
+	mentionCache.Store(k, r)
+	return r
+}
+
+func unshadowedNames[V any](names map[string]V, own []*types.TypeParameter) (map[string]V, bool) {
+	var out map[string]V
+	for _, tp := range own {
+		if tp == nil {
+			continue
+		}
+		if _, ok := names[tp.Name]; !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(names)
+		}
+		delete(out, tp.Name)
+	}
+	return out, out != nil
+}
+
+// substituteMembersLazily makes result's members typ's, substituted when
+// first read.
+func (c *Checker) substituteMembersLazily(typ, result *types.ObjectType, substitution map[string]types.Type, visited map[types.Type]types.Type) {
+	// The caller may reuse its map for another substitution.
+	subst, env := maps.Clone(substitution), c.env
+	result.SetLazyMembers(typ, subst, func(ot *types.ObjectType) {
+		// Substitute as where the instantiation was written (`typeof x`
+		// resolves in that scope); what it reports was reported there.
+		saved := c.env
+		c.env = env
+		c.speculate(func() { c.substituteMembers(typ, ot, subst, visited) })
+		c.env = saved
+	})
+}
+
+
+// substituteMembers fills in result's members: typ's, substituted.
+func (c *Checker) substituteMembers(typ, result *types.ObjectType, substitution map[string]types.Type, visited map[types.Type]types.Type) {
+	sub := func(t types.Type) types.Type { return c.substituteTypesWithVisited(t, substitution, visited) }
+	result.Properties = make(map[string]types.Type, len(typ.Props()))
+	result.OptionalProperties = make(map[string]bool, len(typ.OptionalProps()))
+	result.ReadOnlyProperties = make(map[string]bool, len(typ.ReadOnlyProps()))
+	// Inherited members come from the bases: ZodObject<..., Output>
+	// reads _output through `extends ZodType<Output, ...>`.
+	if bases := typ.Bases(); len(bases) > 0 {
+		result.BaseTypes = make([]types.Type, len(bases))
+		for i, base := range bases {
+			result.BaseTypes[i] = sub(base)
+		}
+	}
+	for _, propName := range typ.PropertyNames() {
+		result.SetProperty(propName, sub(typ.Props()[propName]))
+	}
+	for propName, isOptional := range typ.OptionalProps() {
+		result.OptionalProperties[propName] = isOptional
+	}
+	for propName, isReadOnly := range typ.ReadOnlyProps() {
+		result.ReadOnlyProperties[propName] = isReadOnly
+	}
+	if sigs := typ.IndexSigs(); sigs != nil {
+		index := make([]*types.IndexSignature, len(sigs))
+		for i, sig := range sigs {
+			index[i] = &types.IndexSignature{
+				ParamName:      sig.ParamName,
+				KeyType:        sub(sig.KeyType),
+				ValueType:      sub(sig.ValueType),
+				IsMapped:       sig.IsMapped,
+				TypeParameter:  sig.TypeParameter,
+				ConstraintType: sub(sig.ConstraintType),
+			}
+		}
+		result.IndexSignatures = index
+	}
+	// Signature slices are assigned once complete: a recursive visit of
+	// result meanwhile (it is in visited) must not see empty slots.
+	if sigs := typ.CallSigs(); sigs != nil {
+		result.CallSignatures = c.substituteSignatures(sigs, substitution, visited)
+	}
+	if sigs := typ.ConstructSigs(); sigs != nil {
+		result.ConstructSignatures = c.substituteSignatures(sigs, substitution, visited)
+	}
+}
+
+func (c *Checker) substituteSignatures(sigs []*types.Signature, substitution map[string]types.Type, visited map[types.Type]types.Type) []*types.Signature {
+	out := make([]*types.Signature, len(sigs))
+	for i, sig := range sigs {
+		sigSubstitution, sigVisited := substitution, visited
+		if unshadowed, shadows := unshadowedNames(substitution, sig.TypeParameters); shadows {
+			if len(unshadowed) == 0 {
+				out[i] = sig
+				continue
+			}
+			// The memo belongs to the full substitution.
+			sigSubstitution, sigVisited = unshadowed, make(map[types.Type]types.Type)
+		}
+		sub := func(t types.Type) types.Type { return c.substituteTypesWithVisited(t, sigSubstitution, sigVisited) }
+		// A method's own type parameters constrained by the outer ones
+		// (`create<TOptions extends RuntimeConfigOptions<TContext, TMeta>>`
+		// of a TRPCBuilder<object, object>) keep their identity; the call
+		// substitutes their constraints (constraintOf).
+		outer := sig.OuterSubstitution
+		for _, tp := range sig.TypeParameters {
+			if tp != nil && tp.Constraint != nil {
+				outer = mergeOuterSubstitution(sig.OuterSubstitution, sigSubstitution)
+				break
+			}
+		}
+		params := make([]types.Type, len(sig.ParameterTypes))
+		for j, p := range sig.ParameterTypes {
+			params[j] = sub(p)
+		}
+		out[i] = &types.Signature{
+			TypeParameters:    sig.TypeParameters,
+			OuterSubstitution: outer,
+			ParameterNames:    sig.ParameterNames,
+			ParameterTypes:    params,
+			ReturnType:        sub(sig.ReturnType),
+			OptionalParams:    sig.OptionalParams,
+			IsVariadic:        sig.IsVariadic,
+			StrictVariance:    sig.StrictVariance,
+			RestParameterType: sub(sig.RestParameterType),
+		}
+	}
+	return out
+}
+
+// mergeOuterSubstitution adds a later substitution's entries (a `this`
+// binding) to an earlier outer substitution, whose own entries stay.
+func mergeOuterSubstitution(earlier, later map[string]types.Type) map[string]types.Type {
+	if len(earlier) == 0 {
+		return later
+	}
+	merged := maps.Clone(earlier)
+	for name, t := range later {
+		if _, ok := merged[name]; !ok {
+			merged[name] = t
+		}
+	}
+	return merged
+}
+
+// checkIndexedAccessKeyExists reports TS2339 for `T['nope']` where T is an
+// object type without that property. An interface indexing itself
+// (`backdropBlur: ThemeConfig['blur']`) is still being declared here, so the
+// check runs once all declarations are done.
+func (c *Checker) checkIndexedAccessKeyExists(indexNode parser.Node, objectType, indexType types.Type) {
+	lit, ok := indexType.(*types.LiteralType)
+	if !ok || lit.Value.Type() != vm.TypeString {
+		return
+	}
+	if _, ok := objectType.(*types.ObjectType); !ok {
+		return
+	}
+	key := lit.Value.AsString()
+	c.deferRelationCheck(func() {
+		obj, ok := c.settleType(objectType).(*types.ObjectType)
+		if !ok || obj.Pending || c.hasOpaqueBase(obj, 0) {
+			return
+		}
+		if _, exists := obj.EffectiveProperty(key); exists {
+			return
+		}
+		for _, sig := range obj.IndexSigs() {
+			if sig.KeyType == types.String {
+				return
+			}
+		}
+		c.addErrorWithCode(indexNode, errors.TS2339, fmt.Sprintf("Property '%s' does not exist on type '%s'.", key, obj.String()))
+	})
+}
+
+// hasOpaqueBase reports whether obj extends something whose members are not
+// known here: @types/node's `interface Response extends _Response {}`, where
+// _Response is a conditional type on globalThis. A key missing from what is
+// known may come from it.
+func (c *Checker) hasOpaqueBase(obj *types.ObjectType, depth int) bool {
+	if depth > 16 {
+		return true
+	}
+	for _, base := range obj.Bases() {
+		b := c.settleType(base)
+		if inst, ok := b.(*types.InstantiatedType); ok {
+			b = inst.Substitute()
+		}
+		baseObj, ok := b.(*types.ObjectType)
+		if !ok || baseObj.Pending {
+			return true
+		}
+		if baseObj != obj && c.hasOpaqueBase(baseObj, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// isConcreteNonArrayType reports whether t is a primitive, a literal or a
+// plain object type, none of which can be an array.
+func isConcreteNonArrayType(t types.Type) bool {
+	switch tt := t.(type) {
+	case *types.Primitive, *types.LiteralType:
+		return t != types.Any && t != types.Never && t != types.Unknown
+	case *types.ObjectType:
+		return !tt.IsCallable() && len(tt.IndexSigs()) == 0 && tt.Props()["length"] == nil
+	}
+	return false
 }

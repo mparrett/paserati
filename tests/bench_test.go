@@ -29,16 +29,13 @@ func compileFile(tb testing.TB, filename string) *vm.Chunk {
 	return chunk
 }
 
-// BenchmarkFactorial runs scripts/factorial.ts: recursive factorial over 1e6
-// outer iterations, so roughly 5M calls and returns per iteration, with a fused
-// pre-decrement on the parameter.
-//
-// It was called BenchmarkFibPlaceholderRun and there is also a scripts/fib.ts,
-// which nothing benchmarks (nooga#53). The workload was always the real one and
-// the numbers were always sound; only the label was wrong, and it was wrong in a
-// way that misled — attributing a delta here to an array-index guard only looks
-// reasonable until you notice factorial.ts has no arrays in it.
+// BenchmarkFactorial runs scripts/factorial.ts: recursive calls plus a fused
+// `--` on a parameter. Previously named BenchmarkFibPlaceholderRun, which
+// described neither the workload (it compiles factorial.ts, not fib.ts) nor
+// its status (it's a real, live benchmark, not a placeholder) - see #53.
 func BenchmarkFactorial(b *testing.B) {
+	// Compile once outside the loop.
+	// Use the correct filename provided by the user.
 	chunk := compileFile(b, "scripts/factorial.ts")
 	paserati := driver.NewPaserati()
 

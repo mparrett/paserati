@@ -20,23 +20,15 @@ func propsDebugPrintf(format string, args ...interface{}) {
 // This type is used to decouple the types package from builtins
 type GetMethodType func(objectType string, methodName string) Type
 
-// prototypeMethodResolver is used to resolve prototype methods
-// This will be set by the checker package to avoid circular imports
-var prototypeMethodResolver GetMethodType
-
-// SetPrototypeMethodResolver sets the resolver for prototype methods
-// This should be called by the checker package during initialization
-func SetPrototypeMethodResolver(resolver GetMethodType) {
-	prototypeMethodResolver = resolver
-}
-
 // GetPropertyType returns the type of a property access on the given type
 // isOptionalChaining determines whether to be permissive about missing properties
-func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bool) Type {
+func (r *Relation) GetPropertyType(objectType Type, propertyName string, isOptionalChaining bool) Type {
 	// Widen the object type for checks
-	widenedObjectType := GetWidenedType(objectType)
-	propsDebugPrintf("GetPropertyType: objectType=%T (%s), propertyName=%s, widened=%T (%s)\n",
-		objectType, objectType.String(), propertyName, widenedObjectType, widenedObjectType.String())
+	widenedObjectType := r.GetWidenedType(objectType)
+	if propsDebug {
+		propsDebugPrintf("GetPropertyType: objectType=%T (%s), propertyName=%s, widened=%T (%s)\n",
+			objectType, objectType.String(), propertyName, widenedObjectType, widenedObjectType.String())
+	}
 
 	if widenedObjectType == Any {
 		return Any // Property access on 'any' results in 'any'
@@ -47,8 +39,8 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 			return Number // string.length is number
 		} else {
 			// Check prototype registry for String methods
-			if prototypeMethodResolver != nil {
-				if methodType := prototypeMethodResolver("string", propertyName); methodType != nil {
+			if r.PrototypeMethods != nil {
+				if methodType := r.PrototypeMethods("string", propertyName); methodType != nil {
 					return methodType
 				}
 			}
@@ -60,29 +52,29 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 			return Never
 		}
 	} else if widenedObjectType == Number {
-		if prototypeMethodResolver != nil {
-			if methodType := prototypeMethodResolver("number", propertyName); methodType != nil {
+		if r.PrototypeMethods != nil {
+			if methodType := r.PrototypeMethods("number", propertyName); methodType != nil {
 				return methodType
 			}
 		}
 		return Never
 	} else if widenedObjectType == Boolean {
-		if prototypeMethodResolver != nil {
-			if methodType := prototypeMethodResolver("boolean", propertyName); methodType != nil {
+		if r.PrototypeMethods != nil {
+			if methodType := r.PrototypeMethods("boolean", propertyName); methodType != nil {
 				return methodType
 			}
 		}
 		return Never
 	} else if widenedObjectType == Symbol {
-		if prototypeMethodResolver != nil {
-			if methodType := prototypeMethodResolver("symbol", propertyName); methodType != nil {
+		if r.PrototypeMethods != nil {
+			if methodType := r.PrototypeMethods("symbol", propertyName); methodType != nil {
 				return methodType
 			}
 		}
 		return Never
 	} else if widenedObjectType == BigInt {
-		if prototypeMethodResolver != nil {
-			if methodType := prototypeMethodResolver("bigint", propertyName); methodType != nil {
+		if r.PrototypeMethods != nil {
+			if methodType := r.PrototypeMethods("bigint", propertyName); methodType != nil {
 				return methodType
 			}
 		}
@@ -95,16 +87,17 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 				return Number // Array.length is number
 			} else {
 				// Check prototype registry for Array methods
-				if prototypeMethodResolver != nil {
-					if methodType := prototypeMethodResolver("array", propertyName); methodType != nil {
+				if r.PrototypeMethods != nil {
+					if methodType := r.PrototypeMethods("array", propertyName); methodType != nil {
 						return methodType
 					}
 				}
 				return Never
 			}
 		case *ObjectType:
-			// Look for the property in the object's fields
-			fieldType, exists := obj.Properties[propertyName]
+			// Look for the property in the object's fields, inherited ones
+			// (a class's base members) included
+			fieldType, exists := obj.EffectiveProperty(propertyName)
 			if exists {
 				// Property found
 				if fieldType == nil { // Should ideally not happen if checker populates correctly
@@ -114,13 +107,13 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 				}
 			} else {
 				// Property not found in object's own properties, check Object.prototype
-				if prototypeMethodResolver != nil {
-					if prototypeMethodType := prototypeMethodResolver("object", propertyName); prototypeMethodType != nil {
+				if r.PrototypeMethods != nil {
+					if prototypeMethodType := r.PrototypeMethods("object", propertyName); prototypeMethodType != nil {
 						return prototypeMethodType
 					}
 				}
 
-				for _, indexSig := range obj.IndexSignatures {
+				for _, indexSig := range obj.IndexSigs() {
 					if indexSig.KeyType == String || indexSig.KeyType == Any {
 						if indexSig.ValueType == nil {
 							return Any
@@ -139,12 +132,29 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 		// Legacy FunctionType and CallableType cases removed - use ObjectType with CallSignatures instead
 		case *IntersectionType:
 			// Handle property access on intersection types
-			return GetPropertyTypeFromIntersection(obj, propertyName)
+			return r.GetPropertyTypeFromIntersection(obj, propertyName)
+		case *UnionType:
+			// A union member of an intersection ((A | B) & C, which tsc
+			// normalizes to (A & C) | (B & C)): the property exists when
+			// every member has it.
+			parts := make([]Type, 0, len(obj.Types))
+			for _, member := range obj.Types {
+				propType := r.GetPropertyType(member, propertyName, isOptionalChaining)
+				if propType == Never {
+					return Never
+				}
+				parts = append(parts, propType)
+			}
+			return NewUnionType(parts...)
 		case *InstantiatedType:
 			// Handle property access on instantiated generic types (e.g., Iterator<number>)
 			// Substitute the type parameters and recursively get the property
 			substituted := obj.Substitute()
-			return GetPropertyType(substituted, propertyName, isOptionalChaining)
+			return r.GetPropertyType(substituted, propertyName, isOptionalChaining)
+		case *GenericTypeAliasForwardReference:
+			// A generic nothing declared (a lib interface Paserati does not
+			// model, such as AsyncIterator): member access reads it as any.
+			return Any
 		default:
 			// This covers cases where widenedObjectType was not String, Any, ArrayType, ObjectType, etc.
 			return Never
@@ -155,16 +165,32 @@ func GetPropertyType(objectType Type, propertyName string, isOptionalChaining bo
 // GetPropertyTypeFromIntersection returns the type of a property accessed on an intersection type.
 // The property exists if it exists on ANY of the constituent types.
 // The resulting type is the intersection of the property types from all types that have it.
-func GetPropertyTypeFromIntersection(intersection *IntersectionType, propertyName string) Type {
+func (r *Relation) GetPropertyTypeFromIntersection(intersection *IntersectionType, propertyName string) Type {
 	var resultTypes []Type
+	var optional []bool
+	someOptional, someRequired := false, false
 
 	for _, member := range intersection.Types {
-		propType := GetPropertyType(member, propertyName, false)
+		propType := r.GetPropertyType(member, propertyName, false)
 		if propType != Never {
 			// Property exists on this member - collect its type
 			resultTypes = append(resultTypes, propType)
+			obj, isObj := member.(*ObjectType)
+			opt := isObj && obj.OptionalProps()[propertyName]
+			optional = append(optional, opt)
+			someOptional = someOptional || opt
+			someRequired = someRequired || !opt
 		}
 		// If property doesn't exist on this member, that's okay for intersections
+	}
+	// An optional member reads as T | undefined: where optionality differs,
+	// the required side decides whether undefined survives the intersection.
+	if r.StrictNullChecks && someOptional && someRequired {
+		for i, opt := range optional {
+			if opt {
+				resultTypes[i] = NewUnionType(resultTypes[i], Undefined)
+			}
+		}
 	}
 
 	if len(resultTypes) == 0 {
@@ -247,7 +273,7 @@ func MergeObjectTypes(objectTypes []*ObjectType) *ObjectType {
 	mergedOptional := make(map[string]bool)
 
 	for _, objType := range objectTypes {
-		for propName, propType := range objType.Properties {
+		for propName, propType := range objType.Props() {
 			if existingType, exists := mergedProperties[propName]; exists {
 				// Property exists in multiple objects - intersect the types
 				mergedProperties[propName] = NewIntersectionType(existingType, propType)
@@ -256,7 +282,7 @@ func MergeObjectTypes(objectTypes []*ObjectType) *ObjectType {
 			}
 
 			// Property is optional only if it's optional in ALL objects that have it
-			isOptionalInThis := objType.OptionalProperties != nil && objType.OptionalProperties[propName]
+			isOptionalInThis := objType.OptionalProps() != nil && objType.OptionalProps()[propName]
 			if !isOptionalInThis {
 				// Property is required in this object, so it's required in the intersection
 				mergedOptional[propName] = false

@@ -31,6 +31,9 @@ func (r *ReferenceErrorInitializer) InitTypes(ctx *TypeContext) error {
 		WithSimpleCallSignature([]types.Type{types.String}, referenceErrorProtoType).
 		WithSimpleConstructSignature([]types.Type{}, referenceErrorProtoType).
 		WithSimpleConstructSignature([]types.Type{types.String}, referenceErrorProtoType).
+		WithProperty("captureStackTrace", types.NewObjectType().
+			WithSimpleCallSignature([]types.Type{types.Any}, types.Void).
+			WithSimpleCallSignature([]types.Type{types.Any, types.Any}, types.Void)).
 		WithProperty("prototype", referenceErrorProtoType)
 
 	// Define the constructor globally
@@ -59,8 +62,10 @@ func (r *ReferenceErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 	referenceErrorConstructor := vm.NewNativeFunction(1, true, "ReferenceError", func(args []vm.Value) (vm.Value, error) {
 		// Get message argument
 		var message string
+		hasMessage := false
 		if len(args) > 0 && args[0].Type() != vm.TypeUndefined {
 			message = args[0].ToString()
+			hasMessage = true
 		}
 
 		// Per spec: OrdinaryCreateFromConstructor(newTarget, "%ReferenceErrorPrototype%")
@@ -78,21 +83,29 @@ func (r *ReferenceErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 		referenceErrorInstancePtr := referenceErrorInstance.AsPlainObject()
 
 		// Set [[ErrorData]] internal slot (used by Error.isError to distinguish real errors)
-		referenceErrorInstancePtr.SetOwnNonEnumerable("[[ErrorData]]", vm.Undefined)
+		referenceErrorInstancePtr.SetInternal("[[ErrorData]]", vm.Undefined)
 
-		// Set properties (override name, set message and stack)
-		referenceErrorInstancePtr.SetOwnNonEnumerable("name", vm.NewString("ReferenceError"))
-		referenceErrorInstancePtr.SetOwnNonEnumerable("message", vm.NewString(message))
+		// Per spec, "name" lives only on the prototype: an instance has no own
+		// "name" until user code assigns one, and that assignment must create
+		// an ordinary enumerable own property (so it survives JSON.stringify).
+		// "message" is installed via CreateNonEnumerableDataPropertyOrThrow,
+		// and only when a message argument was actually supplied.
+		if hasMessage {
+			referenceErrorInstancePtr.SetOwnNonEnumerable("message", vm.NewString(message))
+		}
 
-		// Capture stack trace at the time of ReferenceError creation
-		stackTrace := vmInstance.CaptureStackTrace()
-		referenceErrorInstancePtr.SetOwnNonEnumerable("stack", vm.NewString(stackTrace))
+		// Capture stack trace at the time of ReferenceError creation, honoring
+		// Error.stackTraceLimit / Error.prepareStackTrace if set (#492).
+		if err := vmInstance.InstallErrorStack(referenceErrorInstance, nil); err != nil {
+			return vm.Undefined, err
+		}
 
 		// Per ECMAScript 20.5.8.1 InstallErrorCause:
 		// If options is an Object and HasProperty(options, "cause") is true,
 		// install the cause property
 		if len(args) > 1 && args[1].IsObject() {
-			if optObj := args[1].AsPlainObject(); optObj != nil {
+			if args[1].Type() == vm.TypeObject {
+				optObj := args[1].AsPlainObject()
 				if cause, hasCause := optObj.Get("cause"); hasCause {
 					referenceErrorInstancePtr.SetOwnNonEnumerable("cause", cause)
 				}
@@ -103,13 +116,14 @@ func (r *ReferenceErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 	})
 
 	// Make it a proper constructor with prototype property
-	if ctorObj := referenceErrorConstructor.AsNativeFunction(); ctorObj != nil {
+	if referenceErrorConstructor.Type() == vm.TypeNativeFunction {
+		ctorObj := referenceErrorConstructor.AsNativeFunction()
 		// Convert to object with properties
 		ctorWithProps := vm.NewConstructorWithProps(ctorObj.Arity, ctorObj.Variadic, ctorObj.Name, ctorObj.Fn)
 		ctorPropsObj := ctorWithProps.AsNativeFunctionWithProps()
 
 		// Add prototype property
-		ctorPropsObj.Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(referenceErrorPrototype))
+		ctorPropsObj.Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(referenceErrorPrototype))
 
 		// Per ECMAScript 19.5.6.2, the [[Prototype]] of a NativeError constructor is Error
 		if !vmInstance.ErrorConstructor.IsUndefined() {

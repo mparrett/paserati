@@ -2,7 +2,11 @@ package checker
 
 import (
 	"fmt"
+	"slices"
+	"sort"
+	"strings"
 
+	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
 )
@@ -10,18 +14,57 @@ import (
 // isValidRestParameterType checks if a type is valid for a rest parameter.
 // Valid types are array types and tuple types (including variadic tuples).
 func isValidRestParameterType(t types.Type) bool {
+	t = types.GetEffectiveType(t)
 	switch tt := t.(type) {
-	case *types.ArrayType:
-		return true
-	case *types.TupleType:
+	case *types.ArrayType, *types.TupleType:
 		return true
 	case *types.TypeParameterType:
-		// A type parameter with an array/tuple constraint is valid (e.g., Args extends any[])
+		// A type parameter is fine when its constraint is an array/tuple type
+		// (e.g. Args extends any[]); an unconstrained one is not.
 		if tt.Parameter != nil && tt.Parameter.Constraint != nil {
 			return isValidRestParameterType(tt.Parameter.Constraint)
 		}
+		return false
+	case *types.UnionType:
+		for _, member := range tt.Types {
+			if !isValidRestParameterType(member) {
+				return false
+			}
+		}
+		return true
+	case *types.IntersectionType:
+		for _, member := range tt.Types {
+			if isValidRestParameterType(member) {
+				return true
+			}
+		}
+		return false
+	case *types.Primitive:
+		// `any` (and never) are assignable to any array type.
+		return tt == types.Any || tt == types.Never
+	case *types.LiteralType:
+		return false
+	case *types.ObjectType:
+		// Interfaces extending Array carry no members here, so an empty object
+		// type gets the benefit of the doubt; one with members is not an array.
+		if len(tt.CallSigs()) != 0 || len(tt.ConstructSigs()) != 0 {
+			return false
+		}
+		if len(tt.Props()) == 0 {
+			return true
+		}
+		// An interface extending Array or ReadonlyArray inherits their members.
+		props := tt.Props()
+		for _, name := range []string{"length", "concat", "slice", "forEach"} {
+			if _, ok := props[name]; !ok {
+				return false
+			}
+		}
+		return true
 	}
-	return false
+	// Conditional, indexed-access, infer and other deferred types cannot be
+	// judged here.
+	return true
 }
 
 // getAwaitedType implements the checker-side part of TypeScript's async return
@@ -33,6 +76,31 @@ func (c *Checker) getAwaitedType(t types.Type) types.Type {
 	}
 
 	t = types.GetEffectiveType(t)
+
+	// Awaited distributes over a union: `T | Promise<T>` awaits to T.
+	if u, ok := t.(*types.UnionType); ok {
+		members := make([]types.Type, len(u.Types))
+		changed := false
+		for i, m := range u.Types {
+			members[i] = c.getAwaitedType(m)
+			changed = changed || members[i] != m
+		}
+		if changed {
+			return types.NewUnionType(members...)
+		}
+		return t
+	}
+
+	// An intersection is awaited through its `then` member, which is the
+	// first thenable constituent's (`Promise<T> & { tag }` awaits to T).
+	if inter, ok := t.(*types.IntersectionType); ok {
+		for _, m := range inter.Types {
+			if a := c.getAwaitedType(m); a != types.GetEffectiveType(m) {
+				return a
+			}
+		}
+		return t
+	}
 
 	if instType, ok := t.(*types.InstantiatedType); ok {
 		if instType.Generic != nil && instType.Generic.Name == "Promise" && len(instType.TypeArguments) > 0 {
@@ -46,13 +114,22 @@ func (c *Checker) getAwaitedType(t types.Type) types.Type {
 	}
 
 	if objType, ok := t.(*types.ObjectType); ok {
-		if thenProp, hasThen := objType.Properties["then"]; hasThen {
-			if thenFuncType, ok := thenProp.(*types.ObjectType); ok && len(thenFuncType.CallSignatures) > 0 {
-				sig := thenFuncType.CallSignatures[0]
+		if thenProp, hasThen := objType.EffectiveProperty("then"); hasThen {
+			// A generic then (`then<TResult1, TResult2>(...)`) is its body.
+			if g, isGeneric := thenProp.(*types.GenericType); isGeneric {
+				thenProp = g.Body
+			}
+			if thenFuncType, ok := thenProp.(*types.ObjectType); ok && len(thenFuncType.CallSigs()) > 0 {
+				sig := thenFuncType.CallSigs()[0]
 				if len(sig.ParameterTypes) > 0 {
-					if callbackFuncType, ok := sig.ParameterTypes[0].(*types.ObjectType); ok && len(callbackFuncType.CallSignatures) > 0 {
-						callbackSig := callbackFuncType.CallSignatures[0]
+					// onfulfilled may be optional: `(value: T) => ... | undefined | null`.
+					callback := types.RemoveNullishTypes(sig.ParameterTypes[0])
+					if callbackFuncType, ok := callback.(*types.ObjectType); ok && len(callbackFuncType.CallSigs()) > 0 {
+						callbackSig := callbackFuncType.CallSigs()[0]
 						if len(callbackSig.ParameterTypes) > 0 {
+							if value := callbackSig.ParameterTypes[0]; value != t {
+								return c.getAwaitedType(value)
+							}
 							return callbackSig.ParameterTypes[0]
 						}
 					}
@@ -66,6 +143,7 @@ func (c *Checker) getAwaitedType(t types.Type) types.Type {
 
 // FunctionCheckContext holds the common context for function checking
 type FunctionCheckContext struct {
+	ThisType                 types.Type              // this of a JavaScript constructor function or prototype method
 	FunctionName             string                  // For logging and recursion
 	TypeParameters           []*parser.TypeParameter // Generic type parameters (if any)
 	Parameters               []*parser.Parameter     // Parameter nodes
@@ -79,11 +157,40 @@ type FunctionCheckContext struct {
 	AllowOverloadCompletion  bool                    // Whether to check for overload completion
 	ContextualParameterTypes []types.Type            // Contextual parameter types from expected signature
 	ContextualReturnType     types.Type              // Contextual return type (nil for generic inference)
+	// InferUnderContext: the return expressions are contextually typed by
+	// the expected return type but not checked against it, and the return
+	// type is inferred from them (tsc does not elaborate a block-bodied or
+	// conditional-arm arrow into its returns).
+	InferUnderContext bool
+	// MayReturnNever: a body that cannot complete and has no return
+	// statement returns never (see inferBodyReturnType).
+	MayReturnNever bool
+	// ErrorNode is where a diagnostic about the whole function goes (tsc's
+	// getErrorSpanForNode): its name, else the function itself. nil for
+	// signatures without a body.
+	ErrorNode parser.Node
 }
 
 // resolveFunctionParameters resolves parameter types and creates the parameter environment setup
 // Returns: signature, paramTypes, paramNames, restParameterType, restParameterName, typeParamEnv
+// checkOptionalBindingParameters reports TS2463 once for each optional
+// binding pattern parameter of a function with a body (the parser rewrites
+// those parameters and marks them OptionalPattern).
+func (c *Checker) checkOptionalBindingParameters(params []*parser.Parameter) {
+	for _, param := range params {
+		if param == nil || !param.OptionalPattern || c.reportedOptionalPatterns[param] {
+			continue
+		}
+		if c.reportedOptionalPatterns == nil {
+			c.reportedOptionalPatterns = map[*parser.Parameter]bool{}
+		}
+		c.reportedOptionalPatterns[param] = true
+		c.addErrorWithCode(param, errors.TS2463, "A binding pattern parameter cannot be optional in an implementation signature.")
+	}
+}
+
 func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.Signature, []types.Type, []*parser.Identifier, types.Type, *parser.Identifier, *Environment) {
+	c.checkOptionalBindingParameters(ctx.Parameters)
 	// 1. First, create an environment for type parameters if this is a generic function
 	var typeParamEnv *Environment = c.env
 
@@ -100,7 +207,7 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 			}
 
 			if !typeParamEnv.DefineTypeParameter(typeParam.Name, typeParam) {
-				c.addError(typeParamNode.Name, fmt.Sprintf("duplicate type parameter name: %s", typeParam.Name))
+				c.redeclarationReportedByBinder()
 			}
 
 			typeParams[i] = typeParam
@@ -141,7 +248,7 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 						// some valid instantiation that would satisfy the constraint.
 						// For now, we're permissive and allow all type parameter defaults.
 						// TODO: Implement proper constraint satisfaction checking
-					} else if !types.IsAssignable(defaultType, constraintType) {
+					} else if !c.satisfiesTypeArgConstraint(defaultType, constraintType)() {
 						c.addError(typeParamNode.DefaultType, fmt.Sprintf("default type '%s' does not satisfy constraint '%s'", defaultType.String(), constraintType.String()))
 					}
 				}
@@ -150,8 +257,10 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 			typeParam.Constraint = constraintType
 			typeParam.Default = defaultType
 
-			debugPrintf("// [Checker Function Common] Defined type parameter '%s' with constraint %s\n",
-				typeParam.Name, constraintType.String())
+			if checkerDebug {
+				debugPrintf("// [Checker Function Common] Defined type parameter '%s' with constraint %s\n",
+					typeParam.Name, constraintType.String())
+			}
 		}
 	}
 
@@ -195,7 +304,7 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 			// Rest parameter type should be an array or tuple type
 			if resolvedRestType != nil {
 				if !isValidRestParameterType(resolvedRestType) {
-					c.addError(ctx.RestParameter.TypeAnnotation, fmt.Sprintf("rest parameter type must be an array type, got '%s'", resolvedRestType.String()))
+					c.addErrorWithCode(ctx.RestParameter.TypeAnnotation, errors.TS2370, "A rest parameter must be of an array type.")
 					resolvedRestType = &types.ArrayType{ElementType: types.Any}
 				}
 			}
@@ -215,7 +324,7 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 	var expectedReturnType types.Type
 	if ctx.ReturnTypeAnnotation != nil {
 		originalEnv := c.env
-		c.env = typeParamEnv // Use environment that includes type parameters
+		c.env = c.returnTypeEnv(typeParamEnv, ctx.Parameters, paramTypes) // type parameters, and the parameters for `typeof p`
 		expectedReturnType = c.resolveTypeAnnotation(ctx.ReturnTypeAnnotation)
 		c.env = originalEnv
 	}
@@ -228,13 +337,14 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 
 	signature := &types.Signature{
 		TypeParameters:    c.signatureTypeParameters(ctx.TypeParameters),
-		ParameterNames:    parameterNameStrings(ctx.Parameters),
+		ParameterNames:    parameterNameStrings(ctx.Parameters, ctx.RestParameter),
 		ParameterTypes:    paramTypes,
 		ReturnType:        expectedReturnType,
 		OptionalParams:    optionalParams,
 		IsVariadic:        ctx.RestParameter != nil,
 		RestParameterType: restParameterType,
 	}
+	dropThisParam(signature, ctx.Parameters)
 
 	return signature, paramTypes, paramNames, restParameterType, restParameterName, typeParamEnv
 }
@@ -244,8 +354,16 @@ func (c *Checker) resolveFunctionParameters(ctx *FunctionCheckContext) (*types.S
 func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext) (*types.Signature, []types.Type, []*parser.Identifier, types.Type, *parser.Identifier, *Environment) {
 	// If no contextual parameter types, fall back to regular resolution
 	if len(ctx.ContextualParameterTypes) == 0 {
-		return c.resolveFunctionParameters(ctx)
+		sig, paramTypes, paramNames, restType, restName, env := c.resolveFunctionParameters(ctx)
+		// A parameterless callback still takes the contextual return type.
+		if sig != nil && ctx.ReturnTypeAnnotation == nil && ctx.ContextualReturnType != nil && sig.ReturnType == nil {
+			cp := *sig
+			cp.ReturnType = ctx.ContextualReturnType
+			sig = &cp
+		}
+		return sig, paramTypes, paramNames, restType, restName, env
 	}
+	c.checkOptionalBindingParameters(ctx.Parameters)
 
 	// 1. First, create an environment for type parameters if this is a generic function
 	var typeParamEnv *Environment = c.env
@@ -279,7 +397,7 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 				c.env = originalEnv
 
 				// Validate that default type satisfies constraint if both are present
-				if defaultType != nil && constraintType != types.Any && !types.IsAssignable(defaultType, constraintType) {
+				if defaultType != nil && constraintType != types.Any && !c.satisfiesTypeArgConstraint(defaultType, constraintType)() {
 					c.addError(typeParamNode.DefaultType, fmt.Sprintf("default type '%s' does not satisfy constraint '%s'", defaultType.String(), constraintType.String()))
 				}
 			}
@@ -306,10 +424,18 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 
 		var paramType types.Type
 
+		// Contextual parameter types do not count an explicit `this` parameter.
+		ctxIdx := i
+		if len(ctx.Parameters) > 0 && ctx.Parameters[0].IsThis {
+			ctxIdx--
+		}
+
 		// Use contextual type if available and no explicit annotation
-		if i < len(ctx.ContextualParameterTypes) && param.TypeAnnotation == nil {
-			paramType = ctx.ContextualParameterTypes[i]
-			debugPrintf("// [Checker FuncContextual] Using contextual type for param '%s': %s\n", param.Name.Value, paramType.String())
+		if ctxIdx >= 0 && ctxIdx < len(ctx.ContextualParameterTypes) && param.TypeAnnotation == nil && !param.IsThis {
+			paramType = ctx.ContextualParameterTypes[ctxIdx]
+			if checkerDebug {
+				debugPrintf("// [Checker FuncContextual] Using contextual type for param '%s': %s\n", param.Name.Value, paramType.String())
+			}
 		} else if param.TypeAnnotation != nil {
 			// Use explicit annotation
 			originalEnv := c.env
@@ -326,6 +452,9 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 
 		paramTypes = append(paramTypes, paramType)
 		optionalParams = append(optionalParams, param.DefaultValue != nil)
+		if param.IsThis {
+			param.ComputedType = paramType
+		}
 	}
 
 	// 3. Handle rest parameter
@@ -350,7 +479,7 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 	var returnType types.Type
 	if ctx.ReturnTypeAnnotation != nil {
 		originalEnv := c.env
-		c.env = typeParamEnv
+		c.env = c.returnTypeEnv(typeParamEnv, ctx.Parameters, paramTypes)
 		returnType = c.resolveTypeAnnotation(ctx.ReturnTypeAnnotation)
 		c.env = originalEnv
 	} else if ctx.ContextualReturnType != nil {
@@ -363,13 +492,14 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 
 	// 5. Create preliminary signature
 	signature := &types.Signature{
-		ParameterNames:    parameterNameStrings(ctx.Parameters),
+		ParameterNames:    parameterNameStrings(ctx.Parameters, ctx.RestParameter),
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
 		OptionalParams:    optionalParams,
 		IsVariadic:        ctx.RestParameter != nil,
 		RestParameterType: restParameterType,
 	}
+	dropThisParam(signature, ctx.Parameters)
 
 	return signature, paramTypes, paramNames, restParameterType, restParameterName, typeParamEnv
 }
@@ -378,15 +508,20 @@ func (c *Checker) resolveFunctionParametersWithContext(ctx *FunctionCheckContext
 func (c *Checker) setupFunctionEnvironment(ctx *FunctionCheckContext, paramTypes []types.Type, paramNames []*parser.Identifier, restParameterType types.Type, restParameterName *parser.Identifier, preliminarySignature *types.Signature, typeParamEnv *Environment) *Environment {
 	debugPrintf("// [Checker Function Common] Creating scope for '%s'. Current Env: %p\n", ctx.FunctionName, c.env)
 	originalEnv := c.env
-	// Use the type parameter environment as the base for the function body environment
-	funcEnv := NewEnclosedEnvironment(typeParamEnv)
+	// Use the type parameter environment as the base for the function body
+	// environment. NewFunctionEnvironment, not NewEnclosedEnvironment: this is a
+	// function scope, and GetFunctionScope (which is where every `var` binding
+	// lands) walks up until it finds one. A block-scoped env here let a `var` in
+	// any function body escape to the *enclosing* function or global scope -
+	// `function outer(){ function inner(){ var w = 1; } return w; }` resolved w.
+	funcEnv := NewFunctionEnvironment(typeParamEnv)
 	c.env = funcEnv
 
 	// Define regular parameters (skip 'this' parameters which have nil nameNode)
 	for i, nameNode := range paramNames {
 		if i < len(paramTypes) && nameNode != nil {
 			if !funcEnv.Define(nameNode.Value, paramTypes[i], false) {
-				c.addError(nameNode, fmt.Sprintf("duplicate parameter name: %s", nameNode.Value))
+				c.redeclarationReportedByBinder()
 			}
 		}
 	}
@@ -394,9 +529,11 @@ func (c *Checker) setupFunctionEnvironment(ctx *FunctionCheckContext, paramTypes
 	// Define rest parameter if present
 	if restParameterName != nil && restParameterType != nil {
 		if !funcEnv.Define(restParameterName.Value, restParameterType, false) {
-			c.addError(restParameterName, fmt.Sprintf("duplicate parameter name: %s", restParameterName.Value))
+			c.redeclarationReportedByBinder()
 		}
-		debugPrintf("// [Checker Function Common] Defined rest parameter '%s' with type: %s\n", restParameterName.Value, restParameterType.String())
+		if checkerDebug {
+			debugPrintf("// [Checker Function Common] Defined rest parameter '%s' with type: %s\n", restParameterName.Value, restParameterType.String())
+		}
 	}
 
 	// Define function itself for recursion if allowed and named
@@ -408,18 +545,61 @@ func (c *Checker) setupFunctionEnvironment(ctx *FunctionCheckContext, paramTypes
 		}
 	}
 
+	c.checkParameterDefaults(ctx, paramTypes)
+
 	return originalEnv
+}
+
+// checkParameterDefaults checks the default value of each annotated parameter
+// against its declared type, reporting TS2322 on the parameter name (like a
+// variable declaration). Each parameter node is checked once.
+func (c *Checker) checkParameterDefaults(ctx *FunctionCheckContext, paramTypes []types.Type) {
+	for i, param := range ctx.Parameters {
+		if param == nil || param.DefaultValue == nil || param.TypeAnnotation == nil || i >= len(paramTypes) || paramTypes[i] == nil {
+			continue
+		}
+		if c.checkedParameterDefaults == nil {
+			c.checkedParameterDefaults = make(map[*parser.Parameter]bool)
+		}
+		if c.checkedParameterDefaults[param] {
+			continue
+		}
+		c.checkedParameterDefaults[param] = true
+		c.visitWithContext(param.DefaultValue, &ContextualType{ExpectedType: paramTypes[i], IsContextual: true})
+		defaultType := param.DefaultValue.GetComputedType()
+		if defaultType == nil || c.assignableToFresh(param.DefaultValue, defaultType, paramTypes[i]) {
+			continue
+		}
+		var errNode parser.Node = param.DefaultValue
+		if param.Name != nil {
+			errNode = param.Name
+		}
+		c.reportNotAssignable(errNode, param.DefaultValue, defaultType, paramTypes[i], headAssign)
+	}
 }
 
 // checkFunctionBody visits the function body and handles return type inference
 func (c *Checker) checkFunctionBody(ctx *FunctionCheckContext, expectedReturnType types.Type) types.Type {
+	c.validateParamListBasic(ctx.Parameters)
+	c.noteImplicitAnyParameters(ctx)
+
 	// Set return context
 	outerExpectedReturnType := c.currentExpectedReturnType
 	outerInferredReturnTypes := c.currentInferredReturnTypes
 	outerInferredYieldTypes := c.currentInferredYieldTypes
 
+	outerStableParams := c.stableParams
+	c.stableParams = stableParameters(ctx.Parameters, ctx.Body)
+	defer func() { c.stableParams = outerStableParams }()
+
 	c.currentExpectedReturnType = expectedReturnType
 	c.currentInferredReturnTypes = nil
+	outerUnchecked := c.uncheckedReturns
+	c.uncheckedReturns = ctx.InferUnderContext && expectedReturnType != nil
+	defer func() { c.uncheckedReturns = outerUnchecked }()
+	if c.uncheckedReturns {
+		c.currentInferredReturnTypes = []types.Type{}
+	}
 	c.currentInferredYieldTypes = []types.Type{} // Always collect yield types for generators
 	if expectedReturnType == nil {
 		c.currentInferredReturnTypes = []types.Type{}
@@ -430,18 +610,33 @@ func (c *Checker) checkFunctionBody(ctx *FunctionCheckContext, expectedReturnTyp
 	outerInGeneratorFunction := c.inGeneratorFunction
 	c.inAsyncFunction = ctx.IsAsync
 	c.inGeneratorFunction = ctx.IsGenerator
+	outerNextTyped := c.generatorNextTyped
+	c.generatorNextTyped = ctx.ReturnTypeAnnotation != nil || (ctx.ContextualReturnType != nil && ctx.ContextualReturnType != types.Any) ||
+		(expectedReturnType != nil && expectedReturnType != types.Any) || c.argumentGenerators[ctx.Body]
+	defer func() { c.generatorNextTyped = outerNextTyped }()
 
 	// Reset loop/switch/label context for new function scope
 	outerLoopDepth := c.loopDepth
 	outerSwitchDepth := c.switchDepth
 	outerActiveLabels := c.activeLabels
+	outerCrossTargets := c.crossFunctionTargets
+	c.crossFunctionTargets = outerCrossTargets || outerLoopDepth > 0 || outerSwitchDepth > 0 || len(outerActiveLabels) > 0
 	c.loopDepth = 0
 	c.switchDepth = 0
 	c.activeLabels = make(map[string]bool)
 	c.functionNestingDepth++
+	if !ctx.IsArrow {
+		c.nonArrowFunctionDepth++
+	}
+	outerInArrow := c.innermostFunctionIsArrow
+	c.innermostFunctionIsArrow = ctx.IsArrow
 
 	// Set up 'this' context - check for explicit 'this' parameter
 	outerThisType := c.currentThisType
+	outerImplicitThis := c.implicitAnyThis
+	if !ctx.IsArrow {
+		c.implicitAnyThis = false
+	}
 	hasExplicitThisParam := false
 	for _, param := range ctx.Parameters {
 		if param.IsThis {
@@ -449,7 +644,9 @@ func (c *Checker) checkFunctionBody(ctx *FunctionCheckContext, expectedReturnTyp
 			// Use the resolved type from parameter resolution
 			if param.ComputedType != nil {
 				c.currentThisType = param.ComputedType
-				debugPrintf("// [Checker Function Body] Using explicit this parameter type: %s\n", param.ComputedType.String())
+				if checkerDebug {
+					debugPrintf("// [Checker Function Body] Using explicit this parameter type: %s\n", param.ComputedType.String())
+				}
 			} else {
 				c.currentThisType = types.Any
 			}
@@ -457,23 +654,64 @@ func (c *Checker) checkFunctionBody(ctx *FunctionCheckContext, expectedReturnTyp
 		}
 	}
 
-	if !hasExplicitThisParam {
+	if !hasExplicitThisParam && ctx.ThisType != nil && !ctx.IsArrow {
+		c.currentThisType = ctx.ThisType
+	} else if !hasExplicitThisParam {
 		// No explicit 'this' parameter - only set to 'any' if not already set by calling context
-		if c.currentThisType == nil {
+		// (an arrow at the top level keeps the file's `this`).
+		if c.currentThisType == nil && !ctx.IsArrow {
 			c.currentThisType = types.Any
+			// A function with no this of its own: reading it is TS2683.
+			c.implicitAnyThis = !ctx.IsArrow && !c.hasContextualThis(ctx.Body)
 			debugPrintf("// [Checker Function Body] No explicit this parameter and no context, setting this to any for function literal\n")
 		} else {
-			debugPrintf("// [Checker Function Body] No explicit this parameter, but context already set this to: %s\n", c.currentThisType.String())
+			if checkerDebug {
+				debugPrintf("// [Checker Function Body] No explicit this parameter, but context already set this to: %s\n", c.currentThisType.String())
+			}
 		}
 	}
 
 	var finalReturnType types.Type
 
 	// Visit body
-	c.visit(ctx.Body)
+	c.hoistFunctionBodyVars(ctx.Body)
+	if exprBody, ok := ctx.Body.(parser.Expression); ok && ctx.IsArrow && expectedReturnType != nil {
+		// An expression body is contextually typed by the return type, like a
+		// return statement's value: `(n): [number, number] => [n, n]`.
+		contextType := expectedReturnType
+		if ctx.IsAsync {
+			contextType = c.getAwaitedType(contextType)
+		}
+		c.visitWithContext(exprBody, &ContextualType{ExpectedType: contextType})
+	} else {
+		c.visitFunctionBody(ctx.Body)
+	}
+	if block, ok := ctx.Body.(*parser.BlockStatement); ok && !c.uncheckedReturns {
+		c.checkMissingReturn(ctx.ReturnTypeAnnotation, expectedReturnType, block, ctx.IsAsync, ctx.IsGenerator)
+	}
+	if c.uncheckedReturns {
+		var inferred types.Type
+		if exprBody, ok := ctx.Body.(parser.Expression); ok {
+			inferred = exprBody.GetComputedType()
+		} else {
+			inferred = c.inferBodyReturnType(ctx, nil)
+		}
+		if inferred == nil {
+			inferred = types.Any
+		}
+		// The inferred type stands in for the contextual one when it fits,
+		// unless it is any or the context still names type parameters being
+		// inferred: then the body's own type is what inference needs.
+		if inferred != types.Any && !c.typeContainsTypeParameter(expectedReturnType) && c.rel.IsAssignable(inferred, expectedReturnType) {
+			inferred = expectedReturnType
+		}
+		finalReturnType = inferred
+	}
 
 	// Handle different body types
-	if ctx.IsArrow {
+	if c.uncheckedReturns {
+		// Inferred above.
+	} else if ctx.IsArrow {
 		// Special handling for arrow function expression bodies
 		if exprBody, ok := ctx.Body.(parser.Expression); ok {
 			bodyType := exprBody.GetComputedType()
@@ -497,38 +735,92 @@ func (c *Checker) checkFunctionBody(ctx *FunctionCheckContext, expectedReturnTyp
 				if _, ok := targetType.(*types.TypePredicateType); ok {
 					targetType = types.Boolean
 				}
-				if !c.isAssignableWithExpansion(sourceType, targetType) {
-					c.addError(exprBody, fmt.Sprintf("cannot return expression of type '%s' from arrow function with return type annotation '%s'", bodyType.String(), expectedReturnType.String()))
+				bodyExpr := exprBody
+				// A parameterless callback only contextually typed here keeps
+				// the type of a body that does not fit: relating it to the
+				// parameter then reports (and elaborates) the mismatch, as tsc
+				// does (`foo(() => g)` is "did you mean to call").
+				deferToCaller := ctx.ReturnTypeAnnotation == nil && ctx.ContextualReturnType != nil &&
+					len(ctx.ContextualParameterTypes) == 0 && len(ctx.Parameters) == 0 && ctx.RestParameter == nil
+				if deferToCaller && !c.assignableToFresh(bodyExpr, sourceType, targetType) {
+					finalReturnType = bodyType
+				} else {
+					fits := true
+					if bodyExpr != nil && !c.assignableToFresh(bodyExpr, sourceType, targetType) {
+						c.reportNotAssignable(exprBody, bodyExpr, sourceType, targetType, headAssign)
+						fits = false
+					} else if bodyExpr == nil && !c.isAssignableWithExpansion(sourceType, targetType) {
+						c.reportNotAssignable(exprBody, nil, sourceType, targetType, headAssign)
+						fits = false
+					}
+					finalReturnType = expectedReturnType
+					if ctx.ReturnTypeAnnotation == nil && fits && !ctx.IsAsync {
+						// Unannotated, the arrow returns its body's type: the
+						// contextual type only typed the body (tsc's
+						// getReturnTypeFromBody), and widens a literal it
+						// does not ask for.
+						finalReturnType = bodyType
+						if lit, ok := bodyType.(*types.LiteralType); ok && !literalKeptByContext(lit, expectedReturnType) {
+							finalReturnType = c.rel.GetWidenedType(lit)
+						}
+					}
 				}
-				finalReturnType = expectedReturnType
 			} else {
 				finalReturnType = bodyType
 			}
 		} else {
 			// Block body for arrow function - use normal inference
-			finalReturnType = c.inferFinalReturnType(expectedReturnType, ctx.FunctionName)
+			finalReturnType = c.inferBodyReturnType(ctx, expectedReturnType)
 		}
 	} else {
 		// Regular function - use normal inference
-		finalReturnType = c.inferFinalReturnType(expectedReturnType, ctx.FunctionName)
+		finalReturnType = c.inferBodyReturnType(ctx, expectedReturnType)
+	}
+
+	if block, ok := ctx.Body.(*parser.BlockStatement); ok && !c.uncheckedReturns {
+		var inferred types.Type
+		if ctx.ReturnTypeAnnotation == nil {
+			inferred = finalReturnType
+		}
+		c.checkImplicitReturns(ctx.ErrorNode, ctx.ReturnTypeAnnotation, expectedReturnType, inferred, block, ctx.IsAsync, ctx.IsGenerator)
 	}
 
 	// Restore return context, this context, and async/generator context
 	c.currentExpectedReturnType = outerExpectedReturnType
 	c.currentInferredReturnTypes = outerInferredReturnTypes
+	c.bodyYieldTypes = c.currentInferredYieldTypes
 	c.currentInferredYieldTypes = outerInferredYieldTypes
 	c.currentThisType = outerThisType
+	c.implicitAnyThis = outerImplicitThis
 	c.inAsyncFunction = outerInAsyncFunction
 	c.inGeneratorFunction = outerInGeneratorFunction
 	c.loopDepth = outerLoopDepth
+	c.crossFunctionTargets = outerCrossTargets
 	c.switchDepth = outerSwitchDepth
 	c.activeLabels = outerActiveLabels
 	c.functionNestingDepth--
+	if !ctx.IsArrow {
+		c.nonArrowFunctionDepth--
+	}
+	c.innermostFunctionIsArrow = outerInArrow
 
 	return finalReturnType
 }
 
 // inferFinalReturnType handles return type inference logic
+// inferBodyReturnType is inferFinalReturnType for ctx's block body: a body
+// with no return statement whose end is unreachable returns never when the
+// function may (tsc's mayReturnNever: function expressions, arrows and
+// object literal methods, not declarations or class methods).
+func (c *Checker) inferBodyReturnType(ctx *FunctionCheckContext, expectedReturnType types.Type) types.Type {
+	if expectedReturnType == nil && ctx.MayReturnNever && !ctx.IsGenerator && len(c.currentInferredReturnTypes) == 0 {
+		if block, ok := ctx.Body.(*parser.BlockStatement); ok && !c.endReachable(block) {
+			return types.Never
+		}
+	}
+	return c.inferFinalReturnType(expectedReturnType, ctx.FunctionName)
+}
+
 func (c *Checker) inferFinalReturnType(expectedReturnType types.Type, functionName string) types.Type {
 	if expectedReturnType != nil {
 		return expectedReturnType
@@ -539,9 +831,10 @@ func (c *Checker) inferFinalReturnType(expectedReturnType types.Type, functionNa
 		return types.Void // Functions with no return statements have void return type
 	}
 
-	// Use NewUnionType to combine inferred return types
-	finalType := types.NewUnionType(c.currentInferredReturnTypes...)
-	debugPrintf("// [Checker Function Common] Inferred return type for '%s': %s\n", functionName, finalType.String())
+	finalType := returnTypeOfReturns(c.currentInferredReturnTypes)
+	if checkerDebug {
+		debugPrintf("// [Checker Function Common] Inferred return type for '%s': %s\n", functionName, finalType.String())
+	}
 	return finalType
 }
 
@@ -555,29 +848,95 @@ func (c *Checker) createFinalFunctionType(ctx *FunctionCheckContext, paramTypes 
 	// Create final signature
 	sig := &types.Signature{
 		TypeParameters:    c.signatureTypeParameters(ctx.TypeParameters),
-		ParameterNames:    parameterNameStrings(ctx.Parameters),
+		ParameterNames:    parameterNameStrings(ctx.Parameters, ctx.RestParameter),
 		ParameterTypes:    paramTypes,
 		ReturnType:        finalReturnType,
 		OptionalParams:    optionalParams,
 		IsVariadic:        ctx.RestParameter != nil,
 		RestParameterType: restParameterType,
+		WrittenParams:     allParametersAnnotated(ctx.Parameters, ctx.RestParameter),
 	}
+	dropThisParam(sig, ctx.Parameters)
 
 	// Create unified ObjectType with call signature
 	return types.NewFunctionType(sig)
 }
 
-func parameterNameStrings(params []*parser.Parameter) []string {
-	if len(params) == 0 {
+func parameterNameStrings(params []*parser.Parameter, rest *parser.RestParameter) []string {
+	if len(params) == 0 && rest == nil {
 		return nil
 	}
-	names := make([]string, len(params))
+	names := make([]string, len(params), len(params)+1)
 	for i, param := range params {
-		if param != nil && param.Name != nil {
+		if param != nil && param.SourcePattern != nil {
+			names[i] = bindingNameText(param.SourcePattern)
+		} else if param != nil && param.Name != nil {
 			names[i] = param.Name.Value
+		} else if param != nil && param.Pattern != nil {
+			names[i] = bindingNameText(param.Pattern)
 		}
 	}
+	// The rest parameter's name follows (types.Signature.ParameterNames).
+	if rest != nil && rest.Name != nil {
+		names = append(names, rest.Name.Value)
+	} else if rest != nil && rest.Pattern != nil {
+		names = append(names, bindingNameText(rest.Pattern))
+	}
 	return names
+}
+
+// bindingNameText prints a parameter's binding name as tsc does in a
+// signature: a destructuring pattern without its initializers, `{ a, b: c }`
+// or `[x, ...y]`.
+func bindingNameText(e parser.Expression) string {
+	element := func(target parser.Expression, isRest bool) string {
+		s := bindingNameText(target)
+		if isRest {
+			s = "..." + s
+		}
+		return s
+	}
+	switch p := e.(type) {
+	case nil:
+		return ""
+	case *parser.Identifier:
+		return p.Value
+	case *parser.ObjectParameterPattern:
+		parts := make([]string, 0, len(p.Properties)+1)
+		for _, prop := range p.Properties {
+			if prop == nil {
+				continue
+			}
+			key := bindingNameText(prop.Key)
+			if k, ok := prop.Key.(*parser.Identifier); ok {
+				key = k.Value
+			}
+			target := bindingNameText(prop.Target)
+			if prop.Target == nil || target == key {
+				parts = append(parts, key)
+			} else {
+				parts = append(parts, key+": "+target)
+			}
+		}
+		if p.RestProperty != nil {
+			parts = append(parts, element(p.RestProperty.Target, true))
+		}
+		if len(parts) == 0 {
+			return "{}"
+		}
+		return "{ " + strings.Join(parts, ", ") + " }"
+	case *parser.ArrayParameterPattern:
+		parts := make([]string, 0, len(p.Elements))
+		for _, el := range p.Elements {
+			if el == nil {
+				parts = append(parts, "")
+				continue
+			}
+			parts = append(parts, element(el.Target, el.IsRest))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	return e.String()
 }
 
 func (c *Checker) signatureTypeParameters(typeParamNodes []*parser.TypeParameter) []*types.TypeParameter {
@@ -591,4 +950,204 @@ func (c *Checker) signatureTypeParameters(typeParamNodes []*parser.TypeParameter
 		}
 	}
 	return typeParams
+}
+
+// returnTypeEnv is the scope a return type annotation resolves in: the type
+// parameters plus the parameters themselves, which the annotation may name in a
+// type query (`(a: X): typeof a`).
+func (c *Checker) returnTypeEnv(typeParamEnv *Environment, params []*parser.Parameter, paramTypes []types.Type) *Environment {
+	env := typeParamEnv
+	for i, p := range params {
+		if p == nil || p.IsThis || p.Name == nil || i >= len(paramTypes) {
+			continue
+		}
+		if env == typeParamEnv {
+			env = NewEnclosedEnvironment(typeParamEnv)
+		}
+		env.Define(p.Name.Value, paramTypes[i], false)
+	}
+	return env
+}
+
+// dropThisParam removes an explicit `this` parameter from a signature. It
+// constrains the receiver, not the arguments, so it takes no part in call
+// arity or assignability.
+func dropThisParam(sig *types.Signature, params []*parser.Parameter) {
+	if len(params) == 0 || params[0] == nil || !params[0].IsThis || len(sig.ParameterTypes) == 0 {
+		return
+	}
+	sig.ThisType = sig.ParameterTypes[0]
+	sig.ParameterTypes = sig.ParameterTypes[1:]
+	if len(sig.ParameterNames) > 0 {
+		sig.ParameterNames = sig.ParameterNames[1:]
+	}
+	if len(sig.OptionalParams) > 0 {
+		sig.OptionalParams = sig.OptionalParams[1:]
+	}
+}
+
+// implicitAnyParam is a parameter that so far has no written, initial or
+// contextual type.
+type implicitAnyParam struct {
+	name *parser.Identifier
+	rest bool
+}
+
+// noteImplicitAnyParameters records the parameters of a function being checked
+// that have no written type, no initializer and no contextual type
+// (noImplicitAny). A function may be checked more than once, first without and
+// then with a contextual signature, so the report waits for the end of the
+// program (reportImplicitAnyParameters) and a contextual visit withdraws it.
+func (c *Checker) noteImplicitAnyParameters(ctx *FunctionCheckContext) {
+	if !c.noImplicitAny {
+		return
+	}
+	if c.implicitAnyParams == nil {
+		c.implicitAnyParams = make(map[parser.Node]implicitAnyParam)
+	}
+	for i, param := range ctx.Parameters {
+		if param == nil || param.IsThis || param.Name == nil || param.TypeAnnotation != nil || param.DefaultValue != nil ||
+			param.Pattern != nil || param.IsDestructuring || strings.HasPrefix(param.Name.Value, "__destructured_param_") {
+			continue
+		}
+		if (i < len(ctx.ContextualParameterTypes) && ctx.ContextualParameterTypes[i] != nil) || c.contextualParams[param] {
+			delete(c.implicitAnyParams, param)
+			continue
+		}
+		c.implicitAnyParams[param] = implicitAnyParam{name: param.Name}
+	}
+	if rest := ctx.RestParameter; rest != nil && rest.Name != nil && rest.TypeAnnotation == nil {
+		if len(ctx.ContextualParameterTypes) > len(ctx.Parameters) || c.contextualParams[rest] {
+			delete(c.implicitAnyParams, rest)
+		} else {
+			c.implicitAnyParams[rest] = implicitAnyParam{name: rest.Name, rest: true}
+		}
+	}
+}
+
+// reportImplicitAnyParameters reports TS7006 / TS7019 for every parameter
+// still without a type once the whole program has been checked.
+func (c *Checker) reportImplicitAnyParameters() {
+	pending := make([]implicitAnyParam, 0, len(c.implicitAnyParams))
+	for _, p := range c.implicitAnyParams {
+		pending = append(pending, p)
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		return parser.GetTokenFromNode(pending[i].name).StartPos < parser.GetTokenFromNode(pending[j].name).StartPos
+	})
+	for _, p := range pending {
+		if p.rest {
+			c.addErrorWithCode(p.name, errors.TS7019, fmt.Sprintf("Rest parameter '%s' implicitly has an 'any[]' type.", p.name.Value))
+		} else {
+			c.addErrorWithCode(p.name, errors.TS7006, fmt.Sprintf("Parameter '%s' implicitly has an 'any' type.", p.name.Value))
+		}
+	}
+	c.implicitAnyParams = nil
+}
+
+// hasContextualThis reports whether the function with the given body gets
+// its this from where it is written, as tsc's getContextualThisParameterType
+// does: a method or property value of an object literal (this is the
+// literal) and the value assigned to `obj.x` or `obj[x]` (this is obj).
+func (c *Checker) hasContextualThis(body parser.Node) bool {
+	if c.program == nil || isNilNode(body) {
+		return false
+	}
+	if c.contextualThisBodies == nil || c.contextualThisProgram != c.program {
+		c.contextualThisProgram = c.program
+		c.contextualThisBodies = map[parser.Node]bool{}
+		mark := func(fn parser.Expression) {
+			switch f := fn.(type) {
+			case *parser.FunctionLiteral:
+				if f.Body != nil {
+					c.contextualThisBodies[f.Body] = true
+				}
+			case *parser.ShorthandMethod:
+				if f.Body != nil {
+					c.contextualThisBodies[f.Body] = true
+				}
+			case *parser.MethodDefinition:
+				if f.Value != nil && f.Value.Body != nil {
+					c.contextualThisBodies[f.Value.Body] = true
+				}
+			}
+		}
+		forEachDescendant(c.program, func(n parser.Node) {
+			switch e := n.(type) {
+			case *parser.ObjectLiteral:
+				for _, p := range e.Properties {
+					if p != nil {
+						mark(p.Value)
+					}
+				}
+			case *parser.ShorthandMethod:
+				mark(e)
+			case *parser.CallExpression:
+				// FIXME: a function literal argument may get its this from
+				// the callee's parameter type (a listener's `this: Target`),
+				// which is not modelled here; stay quiet for method calls.
+				if _, isMember := e.Function.(*parser.MemberExpression); isMember {
+					for _, a := range e.Arguments {
+						mark(a)
+					}
+				}
+			case *parser.AssignmentExpression:
+				switch e.Left.(type) {
+				case *parser.MemberExpression, *parser.IndexExpression:
+					mark(e.Value)
+				}
+			}
+		})
+	}
+	return c.contextualThisBodies[body]
+}
+
+// returnTypeOfReturns is the type the returns of a function body make: bare
+// `return;` statements (recorded as void) make it void, or contribute
+// undefined beside returns with values, as in tsc.
+func returnTypeOfReturns(returned []types.Type) types.Type {
+	allVoid := true
+	for _, t := range returned {
+		if t != types.Void {
+			allVoid = false
+			break
+		}
+	}
+	if allVoid {
+		return types.Void
+	}
+	// never[] (a returned `[]`) is a subtype of every other returned array:
+	// tsc's subtype reduction leaves `string[]` of string[] | never[].
+	hasArray := slices.ContainsFunc(returned, func(t types.Type) bool {
+		switch t := t.(type) {
+		case *types.ArrayType:
+			return t.ElementType != types.Never
+		case *types.TupleType:
+			return true
+		}
+		return false
+	})
+	normalized := make([]types.Type, 0, len(returned))
+	for _, t := range returned {
+		if t == types.Void {
+			t = types.Undefined
+		}
+		if arr, ok := t.(*types.ArrayType); ok && hasArray && arr.ElementType == types.Never {
+			continue
+		}
+		normalized = append(normalized, t)
+	}
+	return types.NewUnionType(normalized...)
+}
+
+// allParametersAnnotated reports whether every parameter of a function has a
+// type annotation, so that tsc prints a function expression's parameters as
+// written (see types.Signature.WrittenParams).
+func allParametersAnnotated(params []*parser.Parameter, rest *parser.RestParameter) bool {
+	for _, p := range params {
+		if p == nil || p.TypeAnnotation == nil {
+			return false
+		}
+	}
+	return rest == nil || rest.TypeAnnotation != nil
 }

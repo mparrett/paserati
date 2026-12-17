@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"strconv"
 	"unsafe"
 )
 
@@ -106,39 +107,22 @@ func (vm *VM) handleCallableProperty(objVal Value, propName string) (Value, bool
 		}
 	}
 
-	// Walk the closure's [[Prototype]] chain for inherited static properties (class inheritance)
-	// This handles `class C extends B { }` where C.staticMethod should find B.staticMethod
-	// Only walk user-defined class constructors (Closure/Function), stop at built-in prototypes
-	if closure != nil && closure.Fn.Prototype.Type() != TypeNull && closure.Fn.Prototype.Type() != TypeUndefined {
-		proto := closure.Fn.Prototype
-		for proto.Type() != TypeNull && proto.Type() != TypeUndefined {
-			switch proto.Type() {
-			case TypeClosure:
-				cl := proto.AsClosure()
-				if cl.Properties != nil {
-					if prop, exists := cl.Properties.GetOwn(propName); exists {
-						return prop, true
-					}
-				}
-				proto = cl.Fn.Prototype
-			case TypeFunction:
-				fn := proto.AsFunction()
-				if fn.Properties != nil {
-					if prop, exists := fn.Properties.GetOwn(propName); exists {
-						return prop, true
-					}
-				}
-				proto = fn.Prototype
-			default:
-				// Stop at built-in prototypes (NativeFunctionWithProps like Function.prototype)
-				// These are handled by the FunctionPrototype lookup below
-				proto = Null
+	// Special handling for "prototype" property (not available on bound functions)
+	// Only constructors and generators have an intrinsic one; for an arrow,
+	// an async function or a method it is an ordinary property that exists
+	// only once something defines it.
+	if fn != nil && propName == "prototype" && !fn.hasIntrinsicPrototype() {
+		if closure != nil && closure.Properties != nil {
+			if p, ok := closure.Properties.GetOwn("prototype"); ok {
+				return p, true
 			}
 		}
-	}
-
-	// Special handling for "prototype" property (not available on bound functions)
-	if fn != nil && propName == "prototype" {
+		if fn.Properties != nil {
+			if p, ok := fn.Properties.GetOwn("prototype"); ok {
+				return p, true
+			}
+		}
+	} else if fn != nil && propName == "prototype" {
 		if closure != nil {
 			// For closures, use GetPrototypeWithVM which checks closure.Properties first
 			result := closure.GetPrototypeWithVM(vm)
@@ -304,6 +288,162 @@ func (vm *VM) handleCallableProperty(objVal Value, propName string) (Value, bool
 		}
 	}
 
+	// Walk the closure's [[Prototype]] chain for inherited static properties (class inheritance).
+	// This runs only after every own property (Properties, intrinsic name and
+	// length) has missed: an own property always shadows an inherited one, so a
+	// subclass keeps its own name/length even when its parent redefined them.
+	// This handles `class C extends B { }` where C.staticMethod should find B.staticMethod
+	// Only walk user-defined class constructors (Closure/Function), stop at built-in prototypes
+	// NOTE: never resolve "prototype" itself here. closure.GetProto() is the function's
+	// internal [[Prototype]] slot (e.g. GeneratorFunction.prototype for `function*(){}`), which
+	// is a distinct concept from the function's own visible `.prototype` property. Generator
+	// functions' [[Prototype]] carries an own "prototype" property pointing at the *shared*
+	// GeneratorPrototype singleton — matching on it here would hand out that shared object
+	// instead of lazily creating a fresh per-instance prototype below.
+	// A built-in constructor with an explicit [[Prototype]] (Uint8Array's is
+	// %TypedArray%) inherits its statics (from, of) the same way.
+	inheritFrom := Undefined
+	if closure != nil {
+		inheritFrom = closure.GetProto()
+	} else if objVal.Type() == TypeNativeFunctionWithProps {
+		if p := vm.prototypeOf(objVal); p != vm.FunctionPrototype && p != objVal {
+			inheritFrom = p
+		}
+	}
+	if propName != "prototype" && inheritFrom.Type() != TypeNull && inheritFrom.Type() != TypeUndefined {
+		proto := inheritFrom
+		for proto.Type() != TypeNull && proto.Type() != TypeUndefined {
+			switch proto.Type() {
+			case TypeClosure:
+				cl := proto.AsClosure()
+				if cl.Properties != nil {
+					// Check accessor properties (getters/setters) before plain data
+					// properties — e.g. chalk's `level` getter defined via
+					// Object.defineProperty on a Function-typed prototype.
+					if getter, _, _, _, exists := cl.Properties.GetOwnAccessor(propName); exists {
+						if getter.Type() != TypeUndefined {
+							res, err := vm.Call(getter, objVal, nil)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+								} else {
+									vm.throwException(NewString(err.Error()))
+								}
+								return Undefined, false
+							}
+							return res, true
+						}
+						return Undefined, true
+					}
+					if prop, exists := cl.Properties.GetOwn(propName); exists {
+						return prop, true
+					}
+				}
+				proto = cl.GetProto()
+			case TypeFunction:
+				fn := proto.AsFunction()
+				if fn.Properties != nil {
+					// Check accessor properties (getters/setters) before plain data
+					// properties — see TypeClosure case above for rationale.
+					if getter, _, _, _, exists := fn.Properties.GetOwnAccessor(propName); exists {
+						if getter.Type() != TypeUndefined {
+							res, err := vm.Call(getter, objVal, nil)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+								} else {
+									vm.throwException(NewString(err.Error()))
+								}
+								return Undefined, false
+							}
+							return res, true
+						}
+						return Undefined, true
+					}
+					if prop, exists := fn.Properties.GetOwn(propName); exists {
+						return prop, true
+					}
+				}
+				proto = fn.Prototype
+			case TypeObject:
+				// Object.setPrototypeOf(fn, plainObject) — e.g. chalk's createChalk.prototype
+				po := proto.AsPlainObject()
+				if po == nil {
+					proto = Null
+					break
+				}
+				if getter, _, _, _, exists := po.GetOwnAccessor(propName); exists {
+					if getter.Type() != TypeUndefined {
+						res, err := vm.Call(getter, objVal, nil)
+						if err != nil {
+							if ee, ok := err.(ExceptionError); ok {
+								vm.throwException(ee.GetExceptionValue())
+							} else {
+								vm.throwException(NewString(err.Error()))
+							}
+							return Undefined, false
+						}
+						return res, true
+					}
+					return Undefined, true
+				}
+				if prop, exists := po.GetOwn(propName); exists {
+					return prop, true
+				}
+				proto = po.GetPrototype()
+			case TypeNativeFunctionWithProps, TypeNativeFunction:
+				// `caller` and `arguments` are modelled only as
+				// Function.prototype's %ThrowTypeError% poison-pill accessors
+				// here; ordinary non-strict functions carry no own legacy
+				// versions to shadow them. Reaching the pill through this new
+				// link would turn every legacy `f.caller` read into a throw,
+				// where both this VM (undefined) and V8 (null) answer with a
+				// value - so leave those two to the handling further down.
+				if propName == "caller" || propName == "arguments" {
+					proto = Null
+					break
+				}
+				// A built-in constructor standing in the chain, i.e.
+				// `class P extends Promise {}`. This used to hit the default
+				// below and stop dead, so a class extending a native
+				// constructor inherited none of its statics - Promise.resolve,
+				// Uint8Array.from, Map.groupBy and friends were all undefined
+				// on the subclass. Function.prototype is itself one of these
+				// and is reached the same way, which is what the old comment
+				// meant by "handled by the FunctionPrototype lookup below";
+				// finding call/apply/bind here instead gives the same answer.
+				props := OwnPropertiesTable(proto)
+				if props == nil {
+					proto = Null
+					break
+				}
+				if getter, _, _, _, exists := props.GetOwnAccessor(propName); exists {
+					if getter.Type() != TypeUndefined {
+						res, err := vm.Call(getter, objVal, nil)
+						if err != nil {
+							if ee, ok := err.(ExceptionError); ok {
+								vm.throwException(ee.GetExceptionValue())
+							} else {
+								vm.throwException(NewString(err.Error()))
+							}
+							return Undefined, false
+						}
+						return res, true
+					}
+					return Undefined, true
+				}
+				if prop, exists := props.GetOwn(propName); exists {
+					return prop, true
+				}
+				proto = props.GetPrototype()
+			default:
+				// Any other kind can't carry static properties in this VM's
+				// model; stop rather than spin.
+				proto = Null
+			}
+		}
+	}
+
 	// Expose .constructor on functions to return the appropriate constructor
 	if propName == "constructor" {
 		// For async functions, return the AsyncFunction constructor
@@ -400,6 +540,13 @@ func (vm *VM) handleCallableProperty(objVal Value, propName string) (Value, bool
 			UpdatePrototypeStats("function_proto", 1)
 			return method, true
 		}
+		// Function.prototype's own "length" and "name" are intrinsic (not in
+		// its table): a function whose own one was deleted inherits them.
+		if (propName == "length" || propName == "name") && !objVal.Is(funcPrototype) {
+			if v, ok := vm.handleCallableProperty(funcPrototype, propName); ok {
+				return v, true
+			}
+		}
 		// Walk prototype chain to Object.prototype
 		proto := funcProtoObj.Properties.GetPrototype()
 		for proto.Type() != TypeNull && proto.Type() != TypeUndefined {
@@ -462,6 +609,102 @@ func (vm *VM) checkFunctionProtoAccessorSetter(propName string, objVal *Value, v
 	return false, false, InterpretOK, Undefined
 }
 
+// checkCustomProtoChainAccessorSetter walks a Closure/Function's *custom*
+// [[Prototype]] chain (set via Object.setPrototypeOf, e.g. chalk's
+// `Object.setPrototypeOf(builder, proto)` where proto is itself a Function)
+// looking for an inherited accessor property with a setter. This mirrors the
+// getter-side walk in handleCallableProperty: without it, `fn.level = v` where
+// `level` is a setter defined on a Function-typed prototype silently creates
+// a shadowing own data property on fn instead of invoking the inherited
+// setter, matching the getter bug's root cause (issue #223).
+func (vm *VM) checkCustomProtoChainAccessorSetter(startProto Value, propName string, objVal *Value, valueToSet *Value) (handled bool, ok bool, status InterpretResult, val Value) {
+	proto := startProto
+	for proto.Type() != TypeNull && proto.Type() != TypeUndefined {
+		switch proto.Type() {
+		case TypeClosure:
+			cl := proto.AsClosure()
+			if cl.Properties != nil {
+				if _, setter, _, _, exists := cl.Properties.GetOwnAccessor(propName); exists {
+					if setter.Type() == TypeUndefined {
+						// Accessor exists but has no setter: per spec this is a
+						// silent no-op in sloppy mode (throwing is handled by
+						// the caller's strict-mode logic elsewhere, if any).
+						return true, true, InterpretOK, *valueToSet
+					}
+					_, err := vm.Call(setter, *objVal, []Value{*valueToSet})
+					if err != nil {
+						if ee, ok := err.(ExceptionError); ok {
+							vm.throwException(ee.GetExceptionValue())
+						} else {
+							vm.throwException(NewString(err.Error()))
+						}
+						return true, false, InterpretRuntimeError, Undefined
+					}
+					return true, true, InterpretOK, *valueToSet
+				}
+				if _, exists := cl.Properties.GetOwn(propName); exists {
+					// Inherited plain data property: per spec, assignment
+					// creates a new own property on the receiver rather than
+					// mutating the inherited one, so stop walking and let the
+					// caller fall through to its normal own-property set path.
+					return false, false, InterpretOK, Undefined
+				}
+			}
+			proto = cl.GetProto()
+		case TypeFunction:
+			fnProto := proto.AsFunction()
+			if fnProto.Properties != nil {
+				if _, setter, _, _, exists := fnProto.Properties.GetOwnAccessor(propName); exists {
+					if setter.Type() == TypeUndefined {
+						return true, true, InterpretOK, *valueToSet
+					}
+					_, err := vm.Call(setter, *objVal, []Value{*valueToSet})
+					if err != nil {
+						if ee, ok := err.(ExceptionError); ok {
+							vm.throwException(ee.GetExceptionValue())
+						} else {
+							vm.throwException(NewString(err.Error()))
+						}
+						return true, false, InterpretRuntimeError, Undefined
+					}
+					return true, true, InterpretOK, *valueToSet
+				}
+				if _, exists := fnProto.Properties.GetOwn(propName); exists {
+					return false, false, InterpretOK, Undefined
+				}
+			}
+			proto = fnProto.Prototype
+		case TypeObject:
+			po := proto.AsPlainObject()
+			if po == nil {
+				return false, false, InterpretOK, Undefined
+			}
+			if _, setter, _, _, exists := po.GetOwnAccessor(propName); exists {
+				if setter.Type() == TypeUndefined {
+					return true, true, InterpretOK, *valueToSet
+				}
+				_, err := vm.Call(setter, *objVal, []Value{*valueToSet})
+				if err != nil {
+					if ee, ok := err.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+					} else {
+						vm.throwException(NewString(err.Error()))
+					}
+					return true, false, InterpretRuntimeError, Undefined
+				}
+				return true, true, InterpretOK, *valueToSet
+			}
+			if _, exists := po.GetOwn(propName); exists {
+				return false, false, InterpretOK, Undefined
+			}
+			proto = po.GetPrototype()
+		default:
+			return false, false, InterpretOK, Undefined
+		}
+	}
+	return false, false, InterpretOK, Undefined
+}
+
 // handlePrimitiveMethod handles prototype method lookup for primitive types
 func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool) {
 	// Handle undefined/null objects
@@ -488,26 +731,59 @@ func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool)
 		// prototype whose chain runs S.prototype -> Array.prototype, so a method
 		// override on the subclass resolves before the intrinsic builtin. Normal
 		// arrays leave it unset and fall back to the realm's Array.prototype.
+		// An explicit Object.setPrototypeOf(arr, null) (#418) must leave
+		// `prototype` nil rather than fall to the intrinsic below it -
+		// TypeNull is a real, deliberately-stored override (see subclass.go's
+		// InstancePrototypeOverride), not "unset".
+		// An own property - an index accessor or element - shadows anything
+		// inherited; opGetProp's array step reads it.
+		if arr := objVal.AsArray(); arr != nil {
+			if arr.HasAccessors() {
+				if _, _, _, _, ok := arr.GetOwnAccessor(propName); ok {
+					return Undefined, false
+				}
+			}
+			if idx, ok := tryParseArrayIndex(propName); ok && ArrayHasOwnIndex(arr, idx) {
+				return Undefined, false
+			}
+		}
 		if arr := objVal.AsArray(); arr != nil && arr.prototype.Type() == TypeObject {
 			prototype = arr.prototype.AsPlainObject()
-		} else {
+		} else if arr == nil || arr.prototype.Type() != TypeNull {
 			prototype = vm.ArrayPrototype.AsPlainObject()
 		}
 	case TypeMap:
 		if mp := objVal.AsMap(); mp != nil && mp.prototype.Type() == TypeObject {
 			prototype = mp.prototype.AsPlainObject()
-		} else if vm.MapPrototype.Type() == TypeObject {
-			prototype = vm.MapPrototype.AsPlainObject()
+		} else if mp == nil || mp.prototype.Type() != TypeNull {
+			if vm.MapPrototype.Type() == TypeObject {
+				prototype = vm.MapPrototype.AsPlainObject()
+			}
 		}
 	case TypeSet:
 		if st := objVal.AsSet(); st != nil && st.prototype.Type() == TypeObject {
 			prototype = st.prototype.AsPlainObject()
-		} else if vm.SetPrototype.Type() == TypeObject {
-			prototype = vm.SetPrototype.AsPlainObject()
+		} else if st == nil || st.prototype.Type() != TypeNull {
+			if vm.SetPrototype.Type() == TypeObject {
+				prototype = vm.SetPrototype.AsPlainObject()
+			}
 		}
 	case TypeRegExp:
-		if vm.RegExpPrototype.Type() == TypeObject {
-			prototype = vm.RegExpPrototype.AsPlainObject()
+		// Same per-instance override handling as TypeArray/TypeMap/TypeSet/
+		// TypePromise above (subclassing, or an explicit
+		// Object.setPrototypeOf - #418): this case used to ignore any
+		// override entirely and always resolve through the intrinsic
+		// RegExp.prototype, which both silently defeated `class S extends
+		// RegExp {}` method overrides and, worse, kept resolving methods
+		// like `.test` through the intrinsic even after
+		// Object.setPrototypeOf(re, null) - disagreeing with
+		// Object.getPrototypeOf(re), which correctly reported null.
+		if re := objVal.AsRegExpObject(); re != nil && re.GetPrototype().Type() == TypeObject {
+			prototype = re.GetPrototype().AsPlainObject()
+		} else if re == nil || re.GetPrototype().Type() != TypeNull {
+			if vm.RegExpPrototype.Type() == TypeObject {
+				prototype = vm.RegExpPrototype.AsPlainObject()
+			}
 		}
 	case TypeSymbol:
 		if vm.SymbolPrototype.Type() == TypeObject {
@@ -517,33 +793,65 @@ func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool)
 		if vm.BigIntPrototype.Type() == TypeObject {
 			prototype = vm.BigIntPrototype.AsPlainObject()
 		}
-	case TypeGenerator:
-		// Check if generator has a custom prototype, otherwise use default
-		genObj := objVal.AsGenerator()
-		if genObj.Prototype != nil {
-			prototype = genObj.Prototype
-		} else if vm.GeneratorPrototype.Type() == TypeObject {
-			prototype = vm.GeneratorPrototype.AsPlainObject()
-		}
-	case TypeAsyncGenerator:
-		// Check if async generator has a custom prototype, otherwise use default
-		asyncGenObj := objVal.AsAsyncGenerator()
-		if asyncGenObj.Prototype != nil {
-			prototype = asyncGenObj.Prototype
-		} else if vm.AsyncGeneratorPrototype.Type() == TypeObject {
-			prototype = vm.AsyncGeneratorPrototype.AsPlainObject()
-		}
+	// TypeGenerator/TypeAsyncGenerator are deliberately NOT handled here
+	// (unlike every other exotic kind above): their per-instance Prototype
+	// field can hold any object-kind Value or an explicit Null override
+	// since #418, which this function's *PlainObject-typed `prototype` local
+	// can't represent. opGetProp's own dedicated Generator/AsyncGenerator
+	// blocks (which run right after this function returns unhandled) use
+	// finishProtoChainGet instead, which walks correctly regardless of what
+	// kind of value is in the chain - see those blocks for the real logic.
 	case TypePromise:
-		if vm.PromisePrototype.Type() == TypeObject {
-			prototype = vm.PromisePrototype.AsPlainObject()
+		if pr := objVal.AsPromise(); pr != nil && pr.prototype.Type() == TypeObject {
+			// Per-instance [[Prototype]] override set by a subclass ctor
+			// (`class S extends Promise {}`) takes precedence, so an
+			// overridden method like `then` resolves to the subclass's
+			// before falling back to the intrinsic - see paserati#198.
+			prototype = pr.prototype.AsPlainObject()
+		} else if pr == nil || pr.prototype.Type() != TypeNull {
+			// An explicit Object.setPrototypeOf(promise, null) (#418) must
+			// leave `prototype` nil, not fall back to the intrinsic.
+			if vm.PromisePrototype.Type() == TypeObject {
+				prototype = vm.PromisePrototype.AsPlainObject()
+			}
 		}
 	case TypeTypedArray:
 		// Get the appropriate typed array prototype based on element type
 		ta := objVal.AsTypedArray()
 		if ta != nil {
+			// A canonical numeric key is an integer-indexed element read
+			// (10.4.5.4): the element when the index is valid, otherwise
+			// undefined - never the prototype chain. String and BigInt keys
+			// (`ta["1"]`, `ta[1n]`) reach here from OpGetIndex; without this
+			// they fell through to the prototype and read undefined
+			// (paserati#587). Same test as the `in` operator's case.
+			if propName == "-0" {
+				return Undefined, true
+			}
+			if f, err := strconv.ParseFloat(propName, 64); err == nil && NumberValue(f).ToString() == propName {
+				if f >= 0 && f == float64(int(f)) && int(f) < ta.GetLength() {
+					return ta.GetElement(int(f)), true
+				}
+				return Undefined, true
+			}
 			// Check own properties first (e.g., overridden constructor)
 			if val, ok := ta.GetOwnProperty(propName); ok {
 				return val, true
+			}
+			// A per-instance [[Prototype]] override (subclassing a native
+			// TypedArray constructor, or a custom newTarget.prototype via
+			// Reflect.construct/GetPrototypeFromConstructor) takes precedence
+			// over the intrinsic default resolved below.
+			if ta.GetPrototype().Type() == TypeObject {
+				prototype = ta.GetPrototype().AsPlainObject()
+				break
+			}
+			// An explicit Object.setPrototypeOf(typedArray, null) (#418)
+			// must leave `prototype` nil (no prototype at all) rather than
+			// fall through to the intrinsic %TypedArray%.prototype resolved
+			// below - TypeNull is a deliberately-stored override, not "unset".
+			if ta.GetPrototype().Type() == TypeNull {
+				break
 			}
 			// Resolve prototype dynamically via global constructors to avoid missing VM fields
 			switch ta.GetElementType() {
@@ -610,6 +918,15 @@ func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool)
 						}
 					}
 				}
+			case TypedArrayFloat16:
+				if ctor, ok := vm.GetGlobal("Float16Array"); ok {
+					if ctor.Type() == TypeNativeFunctionWithProps {
+						fn := ctor.AsNativeFunctionWithProps()
+						if p, hit := fn.Properties.GetOwn("prototype"); hit {
+							prototype = p.AsPlainObject()
+						}
+					}
+				}
 			case TypedArrayFloat32:
 				if ctor, ok := vm.GetGlobal("Float32Array"); ok {
 					if ctor.Type() == TypeNativeFunctionWithProps {
@@ -652,6 +969,29 @@ func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool)
 		return Undefined, false
 	}
 
+	// [[Get]] checks the object's own properties before its prototype's. Only
+	// the TypeTypedArray case above did that; every other exotic kind walked
+	// straight to the prototype, so a property the instance genuinely owned was
+	// shadowed whenever the prototype happened to have one of the same name -
+	// most visibly `constructor`, which made
+	// `p.constructor = C; p.constructor` answer the intrinsic (and left
+	// test262's built-ins/Promise/prototype/then/ctor-custom.js unreachable
+	// even with correct SpeciesConstructor support).
+	//
+	// A RegExp's own accessor is left to opGetProp's RegExp step, which can
+	// propagate a throwing getter; this helper has no error channel and would
+	// otherwise swallow the throw and fall through to the prototype.
+	if objVal.Type() == TypeRegExp {
+		if props := OwnPropertiesTable(objVal); props != nil {
+			if _, _, _, _, isAcc := props.GetOwnAccessor(propName); isAcc {
+				return Undefined, false
+			}
+		}
+	}
+	if v, ok := vm.getOwnInstanceProperty(objVal, propName); ok {
+		return v, true
+	}
+
 	if prototype != nil {
 		// Walk the prototype chain to find the method (handles inheritance like TypedArray.prototype -> Uint8Array.prototype)
 		current := prototype
@@ -692,33 +1032,57 @@ func (vm *VM) handlePrimitiveMethod(objVal Value, propName string) (Value, bool)
 func (vm *VM) effectiveBuiltinPrototype(objVal Value) Value {
 	switch objVal.Type() {
 	case TypeArray:
-		if arr := objVal.AsArray(); arr != nil {
+		if objVal.Type() == TypeArray {
+			arr := objVal.AsArray()
 			if proto := arr.GetPrototype(); proto.IsObject() {
 				return proto
+			} else if proto.Type() == TypeNull {
+				// An explicit Object.setPrototypeOf(arr, null) (#418) must
+				// end the chain here, not fall back to the intrinsic below -
+				// TypeNull is a deliberately-stored override, not "unset".
+				return Null
 			}
 		}
 		return vm.ArrayPrototype
 	case TypeMap:
-		if mp := objVal.AsMap(); mp != nil {
+		if objVal.Type() == TypeMap {
+			mp := objVal.AsMap()
 			if proto := mp.GetPrototype(); proto.IsObject() {
 				return proto
+			} else if proto.Type() == TypeNull {
+				return Null
 			}
 		}
 		return vm.MapPrototype
 	case TypeSet:
-		if st := objVal.AsSet(); st != nil {
+		if objVal.Type() == TypeSet {
+			st := objVal.AsSet()
 			if proto := st.GetPrototype(); proto.IsObject() {
 				return proto
+			} else if proto.Type() == TypeNull {
+				return Null
 			}
 		}
 		return vm.SetPrototype
 	case TypeWeakRef:
-		if wr := objVal.AsWeakRef(); wr != nil {
+		if objVal.Type() == TypeWeakRef {
+			wr := objVal.AsWeakRef()
 			if proto := wr.GetPrototype(); proto.IsObject() {
 				return proto
+			} else if proto.Type() == TypeNull {
+				return Null
 			}
 		}
 		return vm.WeakRefPrototype
+	case TypeFinalizationRegistry:
+		if fr := objVal.AsFinalizationRegistry(); fr != nil {
+			if proto := fr.GetPrototype(); proto.IsObject() {
+				return proto
+			} else if proto.Type() == TypeNull {
+				return Null
+			}
+		}
+		return vm.FinalizationRegistryPrototype
 	}
 	return Undefined
 }
@@ -742,6 +1106,11 @@ func (vm *VM) getPropertyByKeyFromPrototypeChain(proto Value, key PropertyKey) (
 			}
 			proto = dict.GetPrototype()
 		default:
+			// Other kinds (an array, a function, ...) standing in as a
+			// prototype: walk the rest of the chain generically (#571).
+			if key.isString() {
+				return vm.getInheritedGeneric(proto, key.name)
+			}
 			return Undefined, false
 		}
 	}
@@ -751,6 +1120,122 @@ func (vm *VM) getPropertyByKeyFromPrototypeChain(proto Value, key PropertyKey) (
 func (vm *VM) hasPropertyByKeyFromPrototypeChain(proto Value, key PropertyKey) bool {
 	_, ok := vm.getPropertyByKeyFromPrototypeChain(proto, key)
 	return ok
+}
+
+// HasPropertyOnPrototypeChain reports whether key is found somewhere on
+// objVal's prototype chain (e.g. Array.prototype and beyond, for a
+// TypeArray objVal - see effectiveBuiltinPrototype for every builtin type
+// this resolves a starting prototype for) - the "or inherited" half of
+// HasProperty (`in`, Reflect.has), which an own-property-only check like
+// ArrayHasOwnIndex/ArrayHasOwnNamedProperty deliberately does not cover.
+// Exported so pkg/builtins (which cannot reach the unexported
+// effectiveBuiltinPrototype/hasPropertyByKeyFromPrototypeChain/
+// keyFromString directly - pkg/builtins imports pkg/vm, not the other way
+// around) can implement the same "own property, else walk the prototype
+// chain" precedence OpIn already uses, instead of silently treating every
+// object type's own-property check as the complete answer.
+func (vm *VM) HasPropertyOnPrototypeChain(objVal Value, key PropertyKey) bool {
+	return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(objVal), key)
+}
+
+// HasPropertyOnGivenPrototypeChain is HasPropertyOnPrototypeChain for a
+// caller that already knows which prototype value to start walking from
+// (e.g. PromisePrototype or ObjectPrototype), rather than one
+// effectiveBuiltinPrototype can derive purely from an object's own
+// runtime type - effectiveBuiltinPrototype only resolves a starting
+// prototype for Array/Map/Set/WeakRef/FinalizationRegistry, so it cannot
+// serve every builtin kind a caller like Reflect.has needs to walk.
+func (vm *VM) HasPropertyOnGivenPrototypeChain(proto Value, key PropertyKey) bool {
+	return vm.hasPropertyByKeyFromPrototypeChain(proto, key)
+}
+
+// HasOwnFunctionIntrinsic reports whether a callable (Function, Closure,
+// NativeFunction, NativeFunctionWithProps) has "name", "length", or
+// "prototype" as an own property right now. name/length are synthesized
+// lazily rather than stored in a Properties table, and tracked as deleted
+// via DeletedName/DeletedLength rather than actually removed from
+// anywhere (see MaterializeIntrinsicOwnProperties and
+// object_init.go's GetOwnPropertyDescriptor, which this mirrors exactly).
+//
+// "prototype" is own only for TypeFunction/TypeClosure, and only when the
+// function is not an arrow function (arrow functions are never
+// constructible and never get a synthesized own "prototype" - see
+// FunctionObject.IsArrowFunction). TypeNativeFunction never has one at
+// all (a native method isn't a constructor); TypeNativeFunctionWithProps
+// (a native CONSTRUCTOR like Array, Object, Map, ...) can have a real own
+// "prototype", but as an actual entry in its own Properties table set at
+// setup time, not a synthesized intrinsic - callers need to check that
+// table themselves rather than treat "prototype" as automatically true
+// for every callable kind (a real, previously-shipped bug: `"prototype"
+// in nativeMethod` would incorrectly answer true for a plain native
+// method that never had one).
+//
+// Returns false for name/length/prototype when the callable kind doesn't
+// synthesize that particular one, and for any OTHER key entirely - a
+// caller must still fall back to its own Properties-table and
+// prototype-chain checks for those.
+func HasOwnFunctionIntrinsic(target Value, name string) bool {
+	switch target.Type() {
+	case TypeFunction:
+		fn := target.AsFunction()
+		switch name {
+		case "name":
+			return !fn.DeletedName
+		case "length":
+			return !fn.DeletedLength
+		case "prototype":
+			return fn.hasIntrinsicPrototype()
+		}
+	case TypeClosure:
+		fn := target.AsClosure().Fn
+		switch name {
+		case "name":
+			return !fn.DeletedName
+		case "length":
+			return !fn.DeletedLength
+		case "prototype":
+			return fn.hasIntrinsicPrototype()
+		}
+	case TypeNativeFunction:
+		nf := target.AsNativeFunction()
+		switch name {
+		case "name":
+			return !nf.DeletedName
+		case "length":
+			return !nf.DeletedLength
+		}
+	case TypeNativeFunctionWithProps:
+		nfp := target.AsNativeFunctionWithProps()
+		switch name {
+		case "name":
+			return !nfp.DeletedName
+		case "length":
+			return !nfp.DeletedLength
+		}
+	}
+	return false
+}
+
+// HasFunctionPrototypeProperty is hasFunctionPrototypeProperty, exported
+// for pkg/builtins: Reflect.has's callable cases (Function, Closure,
+// NativeFunction, NativeFunctionWithProps, BoundFunction) need the exact
+// same "own side table, then FunctionPrototype" fallback OpIn's own
+// callable cases already use internally, for a string key.
+func (vm *VM) HasFunctionPrototypeProperty(propKey string) bool {
+	return vm.hasFunctionPrototypeProperty(propKey)
+}
+
+// HasFunctionPrototypeSymbolProperty is HasFunctionPrototypeProperty for a
+// symbol key (e.g. Symbol.hasInstance), exported for pkg/builtins so
+// Reflect.has's callable case can use the exact same walk OpIn's own
+// callable cases use internally (vm.go's hasFunctionPrototypeSymbolProperty)
+// instead of unconditionally answering false for any symbol key beyond a
+// callable's own side table - which would otherwise have `in` (which does
+// walk this chain) disagree with Reflect.has for an inherited symbol
+// property, the same "in disagrees with Reflect.has" bug class fixed
+// elsewhere in this function for string keys.
+func (vm *VM) HasFunctionPrototypeSymbolProperty(key PropertyKey) bool {
+	return vm.hasFunctionPrototypeSymbolProperty(key)
 }
 
 // handleSpecialProperties handles special properties like .length
@@ -765,34 +1250,14 @@ func (vm *VM) handleSpecialProperties(objVal Value, propName string) (Value, boo
 		case TypeArray:
 			arr := AsArray(objVal)
 			return Number(float64(arr.Length())), true
-		case TypeArguments:
-			args := AsArguments(objVal)
-			// Check if length has been overridden
-			if v, ok := args.GetNamedProp("length"); ok {
-				return v, true
-			}
-			return Number(float64(args.Length())), true
 		case TypeString:
 			str := AsString(objVal)
 			// Use UTF-16 code unit count for correct JavaScript string length
 			return Number(float64(UTF16Length(str))), true
 		}
 	}
-	if propName == "callee" {
-		switch objVal.Type() {
-		case TypeArguments:
-			args := AsArguments(objVal)
-			if !args.IsStrict() {
-				// Check if callee has been overridden
-				if v, ok := args.GetNamedProp("callee"); ok {
-					return v, true
-				}
-				return args.callee, true
-			}
-			// In strict mode, don't handle here - let opGetProp throw TypeError
-			return Undefined, false
-		}
-	}
+	// arguments' length and callee resolve through ArgumentsOwnProperty in
+	// opGetProp (redefinition, deletion, strict callee's accessor - #535).
 
 	if propName == "size" {
 		switch objVal.Type() {
@@ -810,29 +1275,7 @@ func (vm *VM) handleSpecialProperties(objVal Value, propName string) (Value, boo
 		regexObj := objVal.AsRegExpObject()
 		if regexObj != nil {
 			if propName == "lastIndex" {
-				return Number(float64(regexObj.GetLastIndex())), true
-			}
-		}
-	}
-
-	// Handle ArrayBuffer properties
-	if objVal.Type() == TypeArrayBuffer {
-		buffer := objVal.AsArrayBuffer()
-		if buffer != nil {
-			switch propName {
-			case "byteLength":
-				return Number(float64(len(buffer.GetData()))), true
-			}
-		}
-	}
-
-	// Handle SharedArrayBuffer properties
-	if objVal.Type() == TypeSharedArrayBuffer {
-		buffer := objVal.AsSharedArrayBuffer()
-		if buffer != nil {
-			switch propName {
-			case "byteLength":
-				return Number(float64(buffer.ByteLength())), true
+				return regexObj.LastIndexValue(), true
 			}
 		}
 	}
@@ -843,12 +1286,24 @@ func (vm *VM) handleSpecialProperties(objVal Value, propName string) (Value, boo
 		if ta != nil {
 			switch propName {
 			case "length":
+				if ta.IsOutOfBounds() {
+					return IntegerValue(0), true
+				}
 				return Number(float64(ta.GetLength())), true
 			case "byteLength":
+				if ta.IsOutOfBounds() {
+					return IntegerValue(0), true
+				}
 				return Number(float64(ta.GetByteLength())), true
 			case "byteOffset":
+				if ta.IsOutOfBounds() {
+					return IntegerValue(0), true
+				}
 				return Number(float64(ta.GetByteOffset())), true
 			case "buffer":
+				if ta.IsSharedBuffer() {
+					return Value{typ: TypeSharedArrayBuffer, obj: unsafe.Pointer(ta.GetSharedBuffer())}, true
+				}
 				return Value{typ: TypeArrayBuffer, obj: unsafe.Pointer(ta.GetBuffer())}, true
 			case "BYTES_PER_ELEMENT":
 				return Number(float64(ta.GetBytesPerElement())), true
@@ -913,7 +1368,7 @@ func (vm *VM) resolvePropertyWithCache(objVal Value, propName string, cache *Pro
 						if entry.offset < len(entry.prototypeObj.shape.fields) {
 							isAcc = entry.prototypeObj.shape.fields[entry.offset].isAccessor
 						}
-						cache.updateCacheProto(po.shape, propName, entry.prototypeObj.shape, entry.offset, int8(entry.prototypeDepth), isAcc)
+						cache.updateCacheProto(po, propName, entry.prototypeObj.shape, entry.offset, int8(entry.prototypeDepth), isAcc)
 					}
 					return entry.prototypeObj.properties[entry.offset], true
 				}
@@ -936,11 +1391,9 @@ func (vm *VM) resolvePropertyWithCache(objVal Value, propName string, cache *Pro
 				if current != nil {
 					// Find offset in prototype
 					offset := -1
-					for _, field := range current.shape.fields {
-						if field.name == propName {
-							offset = field.offset
-							break
-						}
+					if i := current.shape.lookupStringField(propName); i >= 0 {
+						field := current.shape.fields[i]
+						offset = field.offset
 					}
 
 					if offset >= 0 {
@@ -950,7 +1403,7 @@ func (vm *VM) resolvePropertyWithCache(objVal Value, propName string, cache *Pro
 							if offset < len(current.shape.fields) {
 								isAcc = current.shape.fields[offset].isAccessor
 							}
-							cache.updateCacheProto(po.shape, propName, current.shape, offset, int8(depth), isAcc)
+							cache.updateCacheProto(po, propName, current.shape, offset, int8(depth), isAcc)
 						}
 					}
 				}
@@ -982,11 +1435,10 @@ func (vm *VM) resolvePropertyMeta(objVal Value, propName string, cache *PropInli
 	po := AsPlainObject(objVal)
 
 	// 1) Own property fast detection via shape scan
-	for _, f := range po.shape.fields {
-		if f.keyKind == KeyKindString && f.name == propName {
-			// Inline cache update for own property happens at caller
-			return po, f.offset, f.isAccessor, true
-		}
+	if i := po.shape.lookupStringField(propName); i >= 0 {
+		f := po.shape.fields[i]
+		// Inline cache update for own property happens at caller
+		return po, f.offset, f.isAccessor, true
 	}
 
 	// 2) Prototype cache lookup when enabled
@@ -1003,7 +1455,7 @@ func (vm *VM) resolvePropertyMeta(objVal Value, propName string, cache *PropInli
 					if entry.offset < len(entry.prototypeObj.shape.fields) {
 						isAcc = entry.prototypeObj.shape.fields[entry.offset].isAccessor
 					}
-					cache.updateCacheProto(po.shape, propName, entry.prototypeObj.shape, entry.offset, int8(entry.prototypeDepth), isAcc)
+					cache.updateCacheProto(po, propName, entry.prototypeObj.shape, entry.offset, int8(entry.prototypeDepth), isAcc)
 				}
 				return entry.prototypeObj, entry.offset, entry.prototypeObj.shape.fields[entry.offset].isAccessor, true
 			}
@@ -1016,21 +1468,20 @@ func (vm *VM) resolvePropertyMeta(objVal Value, propName string, cache *PropInli
 	for current != nil && depth < 10 {
 		// Already checked own properties of base; skip this iteration for depth 0
 		if depth > 0 {
-			for _, f := range current.shape.fields {
-				if f.keyKind == KeyKindString && f.name == propName {
-					// Update caches
-					if protoCache != nil {
-						protoCache.Update(po.shape, current, depth, f.offset, Undefined, false)
-					}
-					if cache != nil {
-						cache.updateCacheProto(po.shape, propName, current.shape, f.offset, int8(depth), f.isAccessor)
-					}
-					return current, f.offset, f.isAccessor, true
+			if i := current.shape.lookupStringField(propName); i >= 0 {
+				f := current.shape.fields[i]
+				// Update caches
+				if protoCache != nil {
+					protoCache.Update(po.shape, current, depth, f.offset, Undefined, false)
 				}
+				if cache != nil {
+					cache.updateCacheProto(po, propName, current.shape, f.offset, int8(depth), f.isAccessor)
+				}
+				return current, f.offset, f.isAccessor, true
 			}
 		}
 		pv := current.GetPrototype()
-		if pv.IsObject() {
+		if pv.Type() == TypeObject {
 			current = pv.AsPlainObject()
 			depth++
 		} else if pv.Type() == TypeClosure || pv.Type() == TypeFunction || pv.Type() == TypeNativeFunction || pv.Type() == TypeNativeFunctionWithProps {

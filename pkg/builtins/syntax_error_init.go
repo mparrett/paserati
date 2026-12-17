@@ -31,6 +31,9 @@ func (s *SyntaxErrorInitializer) InitTypes(ctx *TypeContext) error {
 		WithSimpleCallSignature([]types.Type{types.String}, syntaxErrorProtoType).
 		WithSimpleConstructSignature([]types.Type{}, syntaxErrorProtoType).
 		WithSimpleConstructSignature([]types.Type{types.String}, syntaxErrorProtoType).
+		WithProperty("captureStackTrace", types.NewObjectType().
+			WithSimpleCallSignature([]types.Type{types.Any}, types.Void).
+			WithSimpleCallSignature([]types.Type{types.Any, types.Any}, types.Void)).
 		WithProperty("prototype", syntaxErrorProtoType)
 
 	// Define the constructor globally
@@ -59,8 +62,10 @@ func (s *SyntaxErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 	syntaxErrorConstructor := vm.NewNativeFunction(1, true, "SyntaxError", func(args []vm.Value) (vm.Value, error) {
 		// Get message argument
 		var message string
+		hasMessage := false
 		if len(args) > 0 && args[0].Type() != vm.TypeUndefined {
 			message = args[0].ToString()
+			hasMessage = true
 		}
 
 		// Per spec: OrdinaryCreateFromConstructor(newTarget, "%SyntaxErrorPrototype%")
@@ -78,21 +83,29 @@ func (s *SyntaxErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 		syntaxErrorInstancePtr := syntaxErrorInstance.AsPlainObject()
 
 		// Set [[ErrorData]] internal slot (used by Error.isError to distinguish real errors)
-		syntaxErrorInstancePtr.SetOwnNonEnumerable("[[ErrorData]]", vm.Undefined)
+		syntaxErrorInstancePtr.SetInternal("[[ErrorData]]", vm.Undefined)
 
-		// Set properties (override name, set message and stack)
-		syntaxErrorInstancePtr.SetOwnNonEnumerable("name", vm.NewString("SyntaxError"))
-		syntaxErrorInstancePtr.SetOwnNonEnumerable("message", vm.NewString(message))
+		// Per spec, "name" lives only on the prototype: an instance has no own
+		// "name" until user code assigns one, and that assignment must create
+		// an ordinary enumerable own property (so it survives JSON.stringify).
+		// "message" is installed via CreateNonEnumerableDataPropertyOrThrow,
+		// and only when a message argument was actually supplied.
+		if hasMessage {
+			syntaxErrorInstancePtr.SetOwnNonEnumerable("message", vm.NewString(message))
+		}
 
-		// Capture stack trace at the time of SyntaxError creation
-		stackTrace := vmInstance.CaptureStackTrace()
-		syntaxErrorInstancePtr.SetOwnNonEnumerable("stack", vm.NewString(stackTrace))
+		// Capture stack trace at the time of SyntaxError creation, honoring
+		// Error.stackTraceLimit / Error.prepareStackTrace if set (#492).
+		if err := vmInstance.InstallErrorStack(syntaxErrorInstance, nil); err != nil {
+			return vm.Undefined, err
+		}
 
 		// Per ECMAScript 20.5.8.1 InstallErrorCause:
 		// If options is an Object and HasProperty(options, "cause") is true,
 		// install the cause property
 		if len(args) > 1 && args[1].IsObject() {
-			if optObj := args[1].AsPlainObject(); optObj != nil {
+			if args[1].Type() == vm.TypeObject {
+				optObj := args[1].AsPlainObject()
 				if cause, hasCause := optObj.Get("cause"); hasCause {
 					syntaxErrorInstancePtr.SetOwnNonEnumerable("cause", cause)
 				}
@@ -103,13 +116,14 @@ func (s *SyntaxErrorInitializer) InitRuntime(ctx *RuntimeContext) error {
 	})
 
 	// Make it a proper constructor with prototype property
-	if ctorObj := syntaxErrorConstructor.AsNativeFunction(); ctorObj != nil {
+	if syntaxErrorConstructor.Type() == vm.TypeNativeFunction {
+		ctorObj := syntaxErrorConstructor.AsNativeFunction()
 		// Convert to object with properties
 		ctorWithProps := vm.NewConstructorWithProps(ctorObj.Arity, ctorObj.Variadic, ctorObj.Name, ctorObj.Fn)
 		ctorPropsObj := ctorWithProps.AsNativeFunctionWithProps()
 
 		// Add prototype property
-		ctorPropsObj.Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(syntaxErrorPrototype))
+		ctorPropsObj.Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(syntaxErrorPrototype))
 
 		// Per ECMAScript 19.5.6.2, the [[Prototype]] of a NativeError constructor is Error
 		if !vmInstance.ErrorConstructor.IsUndefined() {

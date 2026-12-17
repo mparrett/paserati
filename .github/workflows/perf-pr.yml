@@ -117,6 +117,9 @@ jobs:
           git checkout --force "$HEAD"
           # Inform-only: never fail the job on a regression (|| true). The
           # markdown report is the product; the exit code is ignored.
+          # $RFLAG comes from the base half (via GITHUB_ENV) so both halves use the
+          # same reducer — like-for-like even when the base was too old for the flag.
+          # shellcheck disable=SC2086  # RFLAG is intentionally split: "-reducer min" or empty
           go run ./cmd/bench-ratchet \
             -baseline "${RUNNER_TEMP}/base.json" \
             -count 3 -benchtime 500ms -timeout 15m \

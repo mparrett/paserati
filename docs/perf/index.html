@@ -702,7 +702,7 @@ function titleFor(s) {
     const fam = (name.split(".Benchmark")[1] || "").split("/")[0];
     if (fam === "GetOwn") return "GetOwn";
     if (fam.startsWith("Prototype")) return "Prototype";   // MethodAccess + CacheHitRate
-    return "Workloads";                                    // Fib, Matrix
+    return "Workloads";                                    // Factorial, Matrix
   }
   const members = {};                                      // group -> [series]
   names.forEach((n, i) => (members[groupOf(n)] ||= []).push(series[i]));

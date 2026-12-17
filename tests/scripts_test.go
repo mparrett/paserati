@@ -22,6 +22,16 @@ import (
 
 const scriptsDebug = false
 
+// TestMain turns on vm.StrictRegWindowChecks for this package's whole test
+// run, so a register-window release that doesn't match what was recorded at
+// push (the #399/#400/#402 B4 invariant) panics immediately instead of
+// silently drifting - see the checker's own doc comment for why this stays
+// off outside the test suite.
+func TestMain(m *testing.M) {
+	vm.StrictRegWindowChecks = true
+	os.Exit(m.Run())
+}
+
 // Expectation represents the expected outcome of a script.
 type Expectation struct {
 	ResultType string // "value", "runtime_error", "compile_error"
@@ -318,6 +328,14 @@ func compileAndInitializeVMNew(scriptPath string) *TestResult {
 	sourceCode := string(sourceBytes)
 	if strings.Contains(sourceCode, "// no-typecheck") {
 		paserati.SetIgnoreTypeErrors(true)
+	}
+	// "// skip-typecheck" runs the type checker not at all (SetSkipTypeCheck), as
+	// opposed to "// no-typecheck" which still runs it but tolerates its errors
+	// (SetIgnoreTypeErrors). This is the code path real npm JavaScript takes via
+	// `paserati --no-typecheck` / noderati (SetSkipTypeCheck(true)); some bugs
+	// only reproduce there because the checker never populates its own state.
+	if strings.Contains(sourceCode, "// skip-typecheck") {
+		paserati.SetSkipTypeCheck(true)
 	}
 
 	// Special handling for manual type import test

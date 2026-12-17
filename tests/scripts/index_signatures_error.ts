@@ -1,4 +1,4 @@
-// expect_compile_error: cannot assign type
+// expect_compile_error: Type 'number' is not assignable to type 'string'.
 
 // Test index signature type checking with invalid assignments
 

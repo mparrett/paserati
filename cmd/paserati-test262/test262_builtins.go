@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/builtins"
 	"github.com/nooga/paserati/pkg/types"
@@ -17,8 +18,13 @@ type test262ExceptionError struct{ v vm.Value }
 func (e test262ExceptionError) Error() string               { return "VM exception" }
 func (e test262ExceptionError) GetExceptionValue() vm.Value { return e.v }
 
-// Test262Initializer provides minimal Test262-specific globals
-type Test262Initializer struct{}
+// Test262Initializer provides minimal Test262-specific globals. print()
+// output goes to sink, where the runner reads the async completion
+// protocol ($DONE prints Test262:AsyncTestComplete / AsyncTestFailure).
+type Test262Initializer struct {
+	sink   *printSink
+	agents *agentHost // $262.agent; nil disables it
+}
 
 func (t *Test262Initializer) Name() string {
 	return "Test262Minimal"
@@ -69,16 +75,13 @@ func (t *Test262Initializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 	printFn := vm.NewNativeFunctionWithProps(0, true, "print", func(args []vm.Value) (vm.Value, error) {
 		parts := make([]string, len(args))
 		for i, arg := range args {
-			parts[i] = arg.Inspect()
+			parts[i] = arg.ToString()
 		}
-		if len(parts) > 0 {
-			fmt.Println(parts[0])
-			for i := 1; i < len(parts); i++ {
-				fmt.Print(" ", parts[i])
-			}
-			if len(parts) > 1 {
-				fmt.Println()
-			}
+		line := strings.Join(parts, " ")
+		if t.sink != nil {
+			t.sink.print(line)
+		} else {
+			fmt.Println(line)
 		}
 		return vm.Undefined, nil
 	})
@@ -101,6 +104,54 @@ func (t *Test262Initializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 			return vm.Undefined, nil
 		}
 		return vm.Undefined, nil
+	}))
+
+	harness262.SetOwn("AbstractModuleSource", builtins.NewAbstractModuleSource(ctx.VM))
+
+	// evalScriptIn runs source as a new Script in realm (the current one when
+	// nil). A parse/early error throws a SyntaxError and a runtime exception
+	// propagates as itself.
+	evalScriptIn := func(realm *vm.Realm, code string) (vm.Value, error) {
+		evalDriver, ok := ctx.Driver.(interface {
+			EvalScriptCode(string) (vm.Value, []error)
+		})
+		if !ok {
+			return vm.Undefined, ctx.VM.NewTypeError("evalScript is not supported")
+		}
+		var result vm.Value
+		var errs []error
+		if realm == nil {
+			result, errs = evalDriver.EvalScriptCode(code)
+		} else {
+			ctx.VM.WithRealm(realm, func() {
+				result, errs = evalDriver.EvalScriptCode(code)
+			})
+		}
+		if len(errs) == 0 {
+			return result, nil
+		}
+		if unwrapper, ok := errs[0].(interface{ Unwrap() error }); ok {
+			if cause := unwrapper.Unwrap(); cause != nil {
+				if exc, ok := cause.(vm.ExceptionError); ok {
+					return vm.Undefined, ctx.VM.NewExceptionError(exc.GetExceptionValue())
+				}
+			}
+		}
+		if exc, ok := errs[0].(vm.ExceptionError); ok {
+			return vm.Undefined, ctx.VM.NewExceptionError(exc.GetExceptionValue())
+		}
+		if realm == nil {
+			return vm.Undefined, ctx.VM.NewSyntaxError(errs[0].Error())
+		}
+		var err error
+		ctx.VM.WithRealm(realm, func() { err = ctx.VM.NewSyntaxError(errs[0].Error()) })
+		return vm.Undefined, err
+	}
+	harness262.SetOwn("evalScript", vm.NewNativeFunctionWithProps(1, false, "evalScript", func(args []vm.Value) (vm.Value, error) {
+		if len(args) < 1 {
+			return vm.Undefined, nil
+		}
+		return evalScriptIn(nil, args[0].ToString())
 	}))
 
 	harness262.SetOwn("createRealm", vm.NewNativeFunctionWithProps(0, false, "createRealm", func(args []vm.Value) (vm.Value, error) {
@@ -126,31 +177,17 @@ func (t *Test262Initializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 			if len(evalArgs) < 1 {
 				return vm.Undefined, nil
 			}
-			code := evalArgs[0].ToString()
-
-			// Execute code in the new realm's context
-			var result vm.Value
-			ctx.VM.WithRealm(newRealm, func() {
-				// Use eval driver if available
-				if evalDriver, ok := ctx.Driver.(interface {
-					EvalCode(string, bool) (vm.Value, []error)
-				}); ok {
-					val, errs := evalDriver.EvalCode(code, false)
-					if len(errs) > 0 {
-						// Return undefined on error for now
-						result = vm.Undefined
-					} else {
-						result = val
-					}
-				} else {
-					result = vm.Undefined
-				}
-			})
-			return result, nil
+			return evalScriptIn(newRealm, evalArgs[0].ToString())
 		}))
 
 		return vm.NewValueFromPlainObject(realmObj), nil
 	}))
+
+	if t.agents != nil {
+		agentObj := vm.NewObject(vm.Null).AsPlainObject()
+		t.agents.installMainAgentAPI(ctx.VM, agentObj)
+		harness262.SetOwn("agent", vm.NewValueFromPlainObject(agentObj))
+	}
 
 	if err := ctx.DefineGlobal("$262", vm.NewValueFromPlainObject(harness262)); err != nil {
 		return err
@@ -276,11 +313,4 @@ func (t *Test262Initializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 	// No need to redefine them here.
 
 	return nil
-}
-
-// GetTest262Initializers returns the minimal Test262-specific initializers
-func GetTest262Initializers() []builtins.BuiltinInitializer {
-	return []builtins.BuiltinInitializer{
-		&Test262Initializer{},
-	}
 }

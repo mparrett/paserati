@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	paseratiErrors "github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/lexer"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/source"
@@ -21,6 +22,31 @@ const moduleLoaderDebug = false
 func debugPrintf(format string, args ...interface{}) {
 	if moduleLoaderDebug {
 		fmt.Printf(format, args...)
+	}
+}
+
+// applyCompilerExports records the just-compiled module's exports and
+// re-syncs the VM's global-name lookup with the shared heap allocator.
+//
+// The re-sync closes a staleness gap (#107): VM.SyncGlobalNames is otherwise
+// only called once, right after the entry module's own compile finishes, so
+// a name a lazily-compiled dependency module registers into the shared heap
+// allocator during *this* compile would stay invisible to name-existence
+// checks keyed on the VM's copy (e.g. OpTypeofIdentifier) for the rest of
+// the program. Every module compiler shares one heap allocator instance, so
+// this compiler's own view of it already reflects every name registered so
+// far, not just this module's.
+func (ml *moduleLoader) applyCompilerExports(record *ModuleRecord, moduleCompiler Compiler) {
+	exportGlobalIndices := moduleCompiler.GetExportGlobalIndices()
+	exportIndices := make(map[string]uint16, len(exportGlobalIndices))
+	for name, idx := range exportGlobalIndices {
+		exportIndices[name] = uint16(idx)
+	}
+	record.ExportIndices = exportIndices
+	record.ReExports = moduleCompiler.GetReExports()
+
+	if ml.vmInstance != nil {
+		ml.vmInstance.SyncGlobalNames(moduleCompiler.GetAllGlobalNames())
 	}
 }
 
@@ -38,13 +64,107 @@ type moduleLoader struct {
 	// Type checking and compilation
 	checkerFactory  func() TypeChecker
 	compilerFactory func() Compiler
+	// parserOptions configures each parser the loader creates (nil: none).
+	parserOptions func(*parser.Parser)
 
 	// VM instance for native module initialization
 	vmInstance *vm.VM
 
+	// ahead parses modules in the background (EnableParseAhead); resolveMu
+	// keeps the resolvers that are not ConcurrentResolvers to one call at a
+	// time.
+	ahead     *parseAhead
+	resolveMu sync.Mutex
+
+	// loadDepth counts the loadModuleSequential calls in progress; declaring
+	// counts the modules being declared ahead of their turn (DeclareModule).
+	// A module first loaded while one is declared is only declared too, and
+	// its check finishes, in order, once the outermost load returns
+	// (deferredChecks): checked there and then, it would see the cycle's
+	// modules before any of them has declared what it exports.
+	loadDepth      int
+	declaring      int
+	deferredChecks []*ModuleRecord
+
+	// ambient answers non-relative specifiers that an ambient module
+	// declaration names (`declare module "fs" { ... }` in @types/node)
+	// before the resolvers are tried, as tsc does (SetAmbientModules).
+	ambient func(specifier string) map[string]types.Type
+	// ambientFiles indexes which referenced file declares each ambient
+	// module, so a module a file not checked yet declares can be checked on
+	// first import (@types/node's child_process imports "node:net").
+	ambientFiles map[string]ambientFile
+
 	// State
 	mutex       sync.RWMutex
 	initialized bool
+}
+
+// SetAmbientModules installs the lookup for ambient module declarations.
+func (ml *moduleLoader) SetAmbientModules(lookup func(specifier string) map[string]types.Type) {
+	ml.ambient = lookup
+}
+
+// ambientFile is a file that declares an ambient module, as referenced.
+type ambientFile struct{ spec, from string }
+
+// indexAmbientModules records which of refs, the files a file references,
+// declare which ambient modules.
+func (ml *moduleLoader) indexAmbientModules(refs []string, from string) {
+	if ml.ambient == nil {
+		return
+	}
+	for _, ref := range refs {
+		resolved, err := ml.resolveModule(ref, from)
+		if err != nil || resolved.Source == nil {
+			continue
+		}
+		content, err := io.ReadAll(resolved.Source)
+		_ = resolved.Source.Close()
+		if err != nil {
+			continue
+		}
+		for _, name := range AmbientModuleNames(string(content)) {
+			if ml.ambientFiles == nil {
+				ml.ambientFiles = map[string]ambientFile{}
+			}
+			if _, seen := ml.ambientFiles[name]; !seen {
+				ml.ambientFiles[name] = ambientFile{spec: ref, from: from}
+			}
+		}
+	}
+}
+
+// ambientRecord is the module record of an ambient module declaration, or
+// nil. It is built afresh on each lookup: later declaration files may add
+// to the module.
+func (ml *moduleLoader) ambientRecord(specifier string) *ModuleRecord {
+	if ml.ambient == nil || specifier == "" || strings.HasPrefix(specifier, ".") || strings.HasPrefix(specifier, "/") {
+		return nil
+	}
+	exports := ml.ambient(specifier)
+	if exports == nil {
+		file, ok := ml.ambientFiles[specifier]
+		if !ok {
+			return nil
+		}
+		// Check the file that declares it now. A file already loading
+		// (a cycle) comes back as is.
+		delete(ml.ambientFiles, specifier)
+		if _, err := ml.loadModuleSequential(file.spec, file.from); err != nil {
+			return nil
+		}
+		if exports = ml.ambient(specifier); exports == nil {
+			return nil
+		}
+	}
+	return &ModuleRecord{
+		Specifier:    specifier,
+		ResolvedPath: "ambient:" + specifier,
+		State:        ModuleCompiled,
+		LoadTime:     time.Now(),
+		Exports:      exports,
+	}
 }
 
 // NewModuleLoader creates a new module loader
@@ -98,23 +218,73 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 	// Check if this is a JSON module based on file extension
 	if strings.HasSuffix(specifier, ".json") {
-		debugPrintf("// [ModuleLoader] Detected .json extension, routing to loadJSONModule: %s\n", specifier)
-		return ml.loadJSONModule(specifier, fromPath)
+		// A declaration file for the JSON file ("data.d.json.ts", which a
+		// type resolver prefers) is loaded as a module instead.
+		res, err := ml.resolveModule(specifier, fromPath)
+		if res != nil && res.Source != nil {
+			_ = res.Source.Close()
+		}
+		if err != nil || strings.HasSuffix(res.ResolvedPath, ".json") {
+			debugPrintf("// [ModuleLoader] Detected .json extension, routing to loadJSONModule: %s\n", specifier)
+			return ml.loadJSONModule(specifier, fromPath)
+		}
 	}
 
-	// Check cache first
-	cachedRecord := ml.registry.Get(specifier)
+	if rec := ml.ambientRecord(specifier); rec != nil {
+		return rec, nil
+	}
+
+	// Check cache first. The key includes the importer: the same relative
+	// specifier text names different files from different directories (#183).
+	cacheKey := ModuleCacheKey(specifier, fromPath)
+	cachedRecord := ml.registry.Get(cacheKey)
 	debugPrintf("// [ModuleLoader] Cache check for %s: %v\n", specifier, cachedRecord != nil)
 	if cachedRecord != nil {
-		debugPrintf("// [ModuleLoader] Returning cached module: %s (has error: %v)\n", specifier, cachedRecord.GetError() != nil)
+		if moduleLoaderDebug {
+			debugPrintf("// [ModuleLoader] Returning cached module: %s (has error: %v)\n", specifier, cachedRecord.GetError() != nil)
+		}
 		return cachedRecord, nil
+	}
+
+	// A specifier that is already a canonical resolved path (the compiler emits
+	// those into bytecode, see Compiler.canonicalModulePath) maps straight to
+	// its record without going through the resolvers.
+	if existing := ml.registry.GetByResolvedPath(specifier); existing != nil {
+		ml.registry.Set(cacheKey, existing)
+		return existing, nil
 	}
 
 	// Resolve the module
 	resolved, err := ml.resolveModule(specifier, fromPath)
 	if err != nil {
+		// A relative specifier no file answers can still match a pattern
+		// ambient module (`declare module "*!text"`), as in tsc.
+		if ml.ambient != nil && (strings.HasPrefix(specifier, ".") || strings.HasPrefix(specifier, "/")) {
+			if exports := ml.ambient(specifier); exports != nil {
+				return &ModuleRecord{Specifier: specifier, ResolvedPath: "ambient:" + specifier, State: ModuleCompiled, LoadTime: time.Now(), Exports: exports}, nil
+			}
+		}
 		return nil, err
 	}
+
+	// Specifier aliases (fs vs node:fs) share one record keyed by resolved path.
+	if resolved.ResolvedPath != "" {
+		if existing := ml.registry.GetByResolvedPath(resolved.ResolvedPath); existing != nil {
+			if resolved.Source != nil {
+				_ = resolved.Source.Close()
+			}
+			ml.registry.Set(cacheKey, existing)
+			debugPrintf("// [ModuleLoader] Aliased specifier %s -> existing %s\n", specifier, resolved.ResolvedPath)
+			return existing, nil
+		}
+	}
+
+	ml.loadDepth++
+	defer func() {
+		if ml.loadDepth--; ml.loadDepth == 0 && ml.declaring == 0 {
+			ml.finishDeferredChecks()
+		}
+	}()
 
 	// Create module record
 	record := &ModuleRecord{
@@ -126,7 +296,7 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 	// Store in registry
 	debugPrintf("// [ModuleLoader] Storing in registry: specifier=%s, resolvedPath=%s\n", specifier, record.ResolvedPath)
-	ml.registry.Set(specifier, record)
+	ml.registry.Set(cacheKey, record)
 
 	// Actually parse the module
 	err = ml.parseModuleSequential(record, resolved)
@@ -137,10 +307,29 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 		return record, nil // Return record with error, don't fail completely
 	}
 
+	if ml.ahead != nil {
+		ml.ahead.startImportsOf(record)
+	}
+
+	// Files and type packages named by triple-slash directives load (and
+	// are checked) first: their declarations are often global (@types/node's
+	// index is nothing but `/// <reference path="..." />` lines).
+	if record.Source != nil {
+		refs := TripleSlashReferences(record.Source.Content)
+		ml.indexAmbientModules(refs, record.ResolvedPath)
+		for _, ref := range refs {
+			if _, err := ml.loadModuleSequential(ref, record.ResolvedPath); err != nil {
+				debugPrintf("// [ModuleLoader] reference %q from %s: %v\n", ref, record.ResolvedPath, err)
+			}
+		}
+	}
+
 	// Extract and load dependencies before type checking
 	debugPrintf("// [ModuleLoader] About to extract imports for: %s (AST=%v)\n", specifier, record.AST != nil)
 	importSpecs := extractImportSpecs(record.AST)
-	debugPrintf("// [ModuleLoader] Found %d import specs in %s\n", len(importSpecs), record.ResolvedPath)
+	if moduleLoaderDebug {
+		debugPrintf("// [ModuleLoader] Found %d import specs in %s\n", len(importSpecs), record.ResolvedPath)
+	}
 
 	// Load dependencies recursively
 	for _, importSpec := range importSpecs {
@@ -172,6 +361,56 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 	debugPrintf("// [ModuleLoader] Finished loading dependencies for: %s\n", specifier)
 
+	if ml.declaring > 0 && ml.checkerFactory != nil && !ml.config.SkipTypeCheck {
+		if ml.DeclareModule(record); record.declared != nil {
+			ml.deferredChecks = append(ml.deferredChecks, record)
+			return record, nil
+		}
+	}
+	// What this module imports is checked before it.
+	if ml.declaring == 0 {
+		ml.finishDeferredChecks()
+	}
+	return ml.checkAndCompile(record, specifier)
+}
+
+// typeOnlyExports asks a checker which exports are type-only.
+func typeOnlyExports(c TypeChecker) map[string]string {
+	if p, ok := c.(TypeOnlyExportsProvider); ok {
+		return p.TypeOnlyExports()
+	}
+	return nil
+}
+
+// check type-checks a module. The checker may not cope with the partial AST
+// of a module checked despite syntax errors; its parse errors are then all
+// that is reported.
+func (ml *moduleLoader) check(record *ModuleRecord, c TypeChecker) (errs []paseratiErrors.PaseratiError) {
+	if len(record.parseDiagnostics) > 0 {
+		defer func() {
+			if r := recover(); r != nil {
+				errs = nil
+			}
+		}()
+	}
+	return c.Check(record.AST)
+}
+
+// finishDeferredChecks checks the modules whose check waited for the load
+// that declared them to return (see deferredChecks).
+func (ml *moduleLoader) finishDeferredChecks() {
+	for len(ml.deferredChecks) > 0 {
+		record := ml.deferredChecks[0]
+		ml.deferredChecks = ml.deferredChecks[1:]
+		ml.loadDepth++
+		_, _ = ml.checkAndCompile(record, record.Specifier)
+		ml.loadDepth--
+	}
+}
+
+// checkAndCompile type checks and compiles record, whose dependencies are
+// loaded.
+func (ml *moduleLoader) checkAndCompile(record *ModuleRecord, specifier string) (vm.ModuleRecord, error) {
 	// Add type checking and compilation to sequential loading
 	debugPrintf("// [ModuleLoader] Sequential loading checkerFactory: %v, compilerFactory: %v\n",
 		ml.checkerFactory != nil, ml.compilerFactory != nil)
@@ -180,10 +419,33 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 		record.State = ModuleChecking
 		record.CheckTime = time.Now()
 
-		moduleChecker := ml.checkerFactory()
-		moduleChecker.EnableModuleMode(record.ResolvedPath, ml)
-
-		checkErrors := moduleChecker.Check(record.AST)
+		var moduleChecker TypeChecker
+		var checkErrors []paseratiErrors.PaseratiError
+		if d := record.declared; d != nil {
+			// Declared ahead of its turn (an import cycle): finish it.
+			record.declared = nil
+			moduleChecker = d.checker
+			checkErrors = d.finish()
+		} else {
+			moduleChecker = ml.checkerFactory()
+			moduleChecker.EnableModuleMode(record.ResolvedPath, ml)
+			exposeEarlyExports(record, moduleChecker)
+			checkErrors = ml.check(record, moduleChecker)
+		}
+		record.EarlyExport, record.EarlyExportNames = nil, nil
+		if parseErrs := record.parseDiagnostics; len(parseErrs) > 0 {
+			record.parseDiagnostics = nil
+			record.Diagnostics = append(append([]paseratiErrors.PaseratiError{}, parseErrs...), checkErrors...)
+			// A module with syntax errors is reported, never compiled.
+			record.State = ModuleError
+			record.Error = paseratiErrors.NewPositionedError("parsing failed", parseErrs[0])
+			if moduleChecker.IsModuleMode() && !record.isNative {
+				record.Exports = moduleChecker.GetModuleExports()
+				record.TypeOnlyExports = typeOnlyExports(moduleChecker)
+			}
+			return record, nil
+		}
+		record.Diagnostics = checkErrors
 
 		// Always extract exported types, even if type checking had errors.
 		// The checker registers exports during its passes regardless of errors,
@@ -192,20 +454,27 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 			// Skip type extraction for native modules - they already have their exports set
 			if !record.isNative {
 				record.Exports = moduleChecker.GetModuleExports()
+				record.TypeOnlyExports = typeOnlyExports(moduleChecker)
 				for name, typ := range record.Exports {
-					debugPrintf("// [ModuleLoader]   Export '%s': %s\n", name, typ.String())
+					if moduleLoaderDebug {
+						debugPrintf("// [ModuleLoader]   Export '%s': %s\n", name, typ.String())
+					}
 				}
 			} else {
-				debugPrintf("// [ModuleLoader] Skipping export extraction for native module %s (already has %d exports)\n", record.ResolvedPath, len(record.Exports))
+				if moduleLoaderDebug {
+					debugPrintf("// [ModuleLoader] Skipping export extraction for native module %s (already has %d exports)\n", record.ResolvedPath, len(record.Exports))
+				}
 			}
 		}
 
 		// If type checking failed and we're not ignoring errors, still allow compilation
 		// but store the error for later reporting
 		if len(checkErrors) > 0 && !ml.config.IgnoreTypeErrors {
-			record.Error = fmt.Errorf("type checking failed: %s", checkErrors[0].Error())
+			record.Error = paseratiErrors.NewPositionedError("type checking failed", checkErrors[0])
 			record.State = ModuleError
-			debugPrintf("// [ModuleLoader] Type check error in %s (exports still extracted): %s\n", specifier, checkErrors[0].Error())
+			if moduleLoaderDebug {
+				debugPrintf("// [ModuleLoader] Type check error in %s (exports still extracted): %s\n", specifier, checkErrors[0].Error())
+			}
 			return record, nil
 		}
 
@@ -221,8 +490,10 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 			chunk, compileErrors := moduleCompiler.Compile(record.AST)
 			if len(compileErrors) > 0 {
-				debugPrintf("// [ModuleLoader] Compilation error: %s\n", compileErrors[0].Error())
-				record.Error = fmt.Errorf("compilation failed: %s", compileErrors[0].Error())
+				if moduleLoaderDebug {
+					debugPrintf("// [ModuleLoader] Compilation error: %s\n", compileErrors[0].Error())
+				}
+				record.Error = paseratiErrors.NewPositionedError("compilation failed", compileErrors[0])
 				record.State = ModuleError
 				return record, nil
 			}
@@ -243,15 +514,14 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 			record.CompiledChunk = vmChunk
 
-			// Store export indices for dynamic import support
-			// Convert map[string]int to map[string]uint16
-			exportGlobalIndices := moduleCompiler.GetExportGlobalIndices()
-			exportIndices := make(map[string]uint16, len(exportGlobalIndices))
-			for name, idx := range exportGlobalIndices {
-				exportIndices[name] = uint16(idx)
+			vmChunk.Compact()
+
+			ml.applyCompilerExports(record, moduleCompiler)
+
+			record.ReleaseSyntax(moduleCompiler)
+			if moduleLoaderDebug {
+				debugPrintf("// [ModuleLoader] Stored %d export indices for module: %s\n", len(record.ExportIndices), record.ResolvedPath)
 			}
-			record.ExportIndices = exportIndices
-			debugPrintf("// [ModuleLoader] Stored %d export indices for module: %s\n", len(exportIndices), record.ResolvedPath)
 		}
 		record.State = ModuleCompiled
 	} else if ml.config.SkipTypeCheck && ml.compilerFactory != nil {
@@ -266,8 +536,10 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 		chunk, compileErrors := moduleCompiler.Compile(record.AST)
 		if len(compileErrors) > 0 {
-			debugPrintf("// [ModuleLoader] Compilation error: %s\n", compileErrors[0].Error())
-			record.Error = fmt.Errorf("compilation failed: %s", compileErrors[0].Error())
+			if moduleLoaderDebug {
+				debugPrintf("// [ModuleLoader] Compilation error: %s\n", compileErrors[0].Error())
+			}
+			record.Error = paseratiErrors.NewPositionedError("compilation failed", compileErrors[0])
 			record.State = ModuleError
 			return record, nil
 		}
@@ -288,14 +560,14 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 
 		record.CompiledChunk = vmChunk
 
-		// Store export indices for dynamic import support
-		exportGlobalIndices := moduleCompiler.GetExportGlobalIndices()
-		exportIndices := make(map[string]uint16, len(exportGlobalIndices))
-		for name, idx := range exportGlobalIndices {
-			exportIndices[name] = uint16(idx)
+		vmChunk.Compact()
+
+		ml.applyCompilerExports(record, moduleCompiler)
+
+		record.ReleaseSyntax(moduleCompiler)
+		if moduleLoaderDebug {
+			debugPrintf("// [ModuleLoader] Stored %d export indices for module: %s\n", len(record.ExportIndices), record.ResolvedPath)
 		}
-		record.ExportIndices = exportIndices
-		debugPrintf("// [ModuleLoader] Stored %d export indices for module: %s\n", len(exportIndices), record.ResolvedPath)
 		record.State = ModuleCompiled
 	} else {
 		// No checker factory, just mark as parsed
@@ -312,11 +584,16 @@ func (ml *moduleLoader) loadModuleSequential(specifier string, fromPath string) 
 func (ml *moduleLoader) loadJSONModule(specifier string, fromPath string) (*ModuleRecord, error) {
 	debugPrintf("// [ModuleLoader] loadJSONModule START: %s from %s\n", specifier, fromPath)
 
-	// Check cache first
-	cachedRecord := ml.registry.Get(specifier)
+	// Check cache first (keyed by importer + specifier, see ModuleCacheKey)
+	cacheKey := ModuleCacheKey(specifier, fromPath)
+	cachedRecord := ml.registry.Get(cacheKey)
 	if cachedRecord != nil {
 		debugPrintf("// [ModuleLoader] Returning cached JSON module: %s\n", specifier)
 		return cachedRecord, nil
+	}
+	if existing := ml.registry.GetByResolvedPath(specifier); existing != nil {
+		ml.registry.Set(cacheKey, existing)
+		return existing, nil
 	}
 
 	// Resolve the module
@@ -335,7 +612,7 @@ func (ml *moduleLoader) loadJSONModule(specifier string, fromPath string) (*Modu
 	}
 
 	// Store in registry
-	ml.registry.Set(specifier, record)
+	ml.registry.Set(cacheKey, record)
 
 	// Read JSON content
 	defer resolved.Source.Close()
@@ -380,6 +657,17 @@ func (ml *moduleLoader) parseModuleSequential(record *ModuleRecord, resolved *Re
 		return ml.handleNativeModuleSource(record, nativeModule)
 	}
 
+	if ml.ahead != nil {
+		if p := ml.ahead.take(resolved.ResolvedPath); p != nil {
+			_ = resolved.Source.Close()
+			if p.readErr != nil {
+				return p.readErr
+			}
+			record.Source = p.source
+			return ml.takeParse(record, p.program, p.errs)
+		}
+	}
+
 	// Read the source content
 	defer resolved.Source.Close()
 
@@ -405,20 +693,9 @@ func (ml *moduleLoader) parseModuleSequential(record *ModuleRecord, resolved *Re
 		Content: string(content),
 	}
 
-	// Parse using real lexer and parser
-	lexerInstance := lexer.NewLexerWithSource(sourceFile)
-	parserInstance := parser.NewParser(lexerInstance)
-
-	program, parseErrs := parserInstance.ParseProgram()
-	if len(parseErrs) > 0 {
-		return fmt.Errorf("parsing failed: %s", parseErrs[0].Error())
-	}
-
-	// Store the parsed AST and source
-	record.AST = program
+	program, parseErrs := ml.newParser(sourceFile).ParseProgram()
 	record.Source = sourceFile
-
-	return nil
+	return ml.takeParse(record, program, parseErrs)
 }
 
 // loadModuleParallelImpl implements parallel module loading
@@ -477,7 +754,9 @@ func (ml *moduleLoader) loadModuleParallelImpl(specifier string, fromPath string
 	// Main processing loop
 	debugPrintf("// [ModuleLoader] Entering main processing loop\n")
 	for !ml.parseQueue.IsEmpty() || ml.workerPool.HasActiveJobs() {
-		debugPrintf("// [ModuleLoader] Loop: queue empty=%v, active jobs=%v\n", ml.parseQueue.IsEmpty(), ml.workerPool.HasActiveJobs())
+		if moduleLoaderDebug {
+			debugPrintf("// [ModuleLoader] Loop: queue empty=%v, active jobs=%v\n", ml.parseQueue.IsEmpty(), ml.workerPool.HasActiveJobs())
+		}
 		select {
 		case result := <-ml.workerPool.Results():
 			debugPrintf("// [ModuleLoader] Received result for: %s\n", result.ModulePath)
@@ -517,7 +796,7 @@ func (ml *moduleLoader) resolveModule(specifier string, fromPath string) (*Resol
 	for _, resolver := range ml.resolvers {
 		if resolver.CanResolve(specifier) {
 			debugPrintf("// [ModuleLoader] Trying resolver: %T\n", resolver)
-			resolved, err := resolver.Resolve(specifier, fromPath)
+			resolved, err := ml.callResolver(resolver, specifier, fromPath)
 			if err == nil {
 				debugPrintf("// [ModuleLoader] Resolved to: %s\n", resolved.ResolvedPath)
 				return resolved, nil
@@ -528,6 +807,17 @@ func (ml *moduleLoader) resolveModule(specifier string, fromPath string) (*Resol
 	}
 
 	return nil, fmt.Errorf("no resolver could handle specifier: %s", specifier)
+}
+
+// callResolver calls resolver.Resolve, one call at a time unless the
+// resolver is a ConcurrentResolver (parse-ahead resolves from many
+// goroutines while the loader resolves too).
+func (ml *moduleLoader) callResolver(resolver ModuleResolver, specifier, fromPath string) (*ResolvedModule, error) {
+	if cr, ok := resolver.(ConcurrentResolver); !ok || !cr.ConcurrentSafe() {
+		ml.resolveMu.Lock()
+		defer ml.resolveMu.Unlock()
+	}
+	return resolver.Resolve(specifier, fromPath)
 }
 
 // createParseJob creates a parse job for a module
@@ -648,6 +938,14 @@ func (ml *moduleLoader) initializeParallelComponents() error {
 	return nil
 }
 
+// SetParserOptions sets a function that configures every parser the loader
+// creates; nil restores the defaults.
+func (ml *moduleLoader) SetParserOptions(configure func(*parser.Parser)) {
+	ml.mutex.Lock()
+	defer ml.mutex.Unlock()
+	ml.parserOptions = configure
+}
+
 // SetCheckerFactory sets the factory function for creating type checkers
 func (ml *moduleLoader) SetCheckerFactory(factory func() TypeChecker) {
 	ml.mutex.Lock()
@@ -670,6 +968,39 @@ func (ml *moduleLoader) SetVMInstance(vm *vm.VM) {
 	defer ml.mutex.Unlock()
 
 	ml.vmInstance = vm
+}
+
+// SetParseOptions sets LoaderConfig.ConfigureParser and
+// LoaderConfig.CheckAfterParseErrors.
+func (ml *moduleLoader) SetParseOptions(configure func(*parser.Parser), checkAfterParseErrors bool) {
+	ml.config.ConfigureParser = configure
+	ml.config.CheckAfterParseErrors = checkAfterParseErrors
+}
+
+// newParser creates a parser for a module's source, configured as the
+// loader's config says.
+func (ml *moduleLoader) newParser(src *source.SourceFile) *parser.Parser {
+	p := parser.NewParser(lexer.NewLexerWithSource(src))
+	if ml.config.ConfigureParser != nil {
+		ml.config.ConfigureParser(p)
+	}
+	return p
+}
+
+// takeParse stores a module's parse in its record. A parse with errors fails
+// the load, unless the module is to be checked despite them.
+func (ml *moduleLoader) takeParse(record *ModuleRecord, program *parser.Program, errs []paseratiErrors.PaseratiError) error {
+	if len(errs) > 0 {
+		if ml.config.CheckAfterParseErrors && program != nil {
+			record.AST = program
+			record.parseDiagnostics = errs
+			return nil
+		}
+		record.Diagnostics = errs
+		return paseratiErrors.NewPositionedError("parsing failed", errs[0])
+	}
+	record.AST = program
+	return nil
 }
 
 // SetIgnoreTypeErrors sets whether type errors should be ignored during module loading
@@ -701,9 +1032,17 @@ func (ml *moduleLoader) AddResolver(resolver ModuleResolver) {
 	})
 }
 
-// GetModule retrieves a cached module record
-func (ml *moduleLoader) GetModule(specifier string) *ModuleRecord {
-	return ml.registry.Get(specifier)
+// GetModule retrieves a cached module record for specifier as imported from
+// fromPath, without loading it. Falls back to treating specifier as a
+// resolved path, so callers holding a canonical path can look up by it.
+func (ml *moduleLoader) GetModule(specifier, fromPath string) *ModuleRecord {
+	if rec := ml.ambientRecord(specifier); rec != nil {
+		return rec
+	}
+	if record := ml.registry.Get(ModuleCacheKey(specifier, fromPath)); record != nil {
+		return record
+	}
+	return ml.registry.GetByResolvedPath(specifier)
 }
 
 // ClearCache clears the module cache
@@ -786,9 +1125,10 @@ func (ml *moduleLoader) performDependencyOrderedTypeChecking(entryPoint string) 
 
 			// Perform type checking on this module
 			errors := moduleChecker.Check(record.AST)
+			record.Diagnostics = errors
 			if len(errors) > 0 && !ml.config.IgnoreTypeErrors {
 				// Store the first error (can be enhanced to store all errors)
-				record.Error = fmt.Errorf("type checking failed: %s", errors[0].Error())
+				record.Error = paseratiErrors.NewPositionedError("type checking failed", errors[0])
 				record.State = ModuleError
 				continue
 			}
@@ -798,7 +1138,9 @@ func (ml *moduleLoader) performDependencyOrderedTypeChecking(entryPoint string) 
 				// Skip type extraction for native modules - they already have their exports set
 				if !record.isNative {
 					record.Exports = moduleChecker.GetModuleExports()
-					debugPrintf("// [ModuleLoader] Extracted %d exports from %s\n", len(record.Exports), modulePath)
+					if moduleLoaderDebug {
+						debugPrintf("// [ModuleLoader] Extracted %d exports from %s\n", len(record.Exports), modulePath)
+					}
 				}
 			}
 		} else {
@@ -823,7 +1165,7 @@ func (ml *moduleLoader) performDependencyOrderedTypeChecking(entryPoint string) 
 			// Compile the module to bytecode
 			chunk, compileErrors := moduleCompiler.Compile(record.AST)
 			if len(compileErrors) > 0 {
-				record.Error = fmt.Errorf("compilation failed: %s", compileErrors[0].Error())
+				record.Error = paseratiErrors.NewPositionedError("compilation failed", compileErrors[0])
 				record.State = ModuleError
 				continue
 			}
@@ -844,14 +1186,11 @@ func (ml *moduleLoader) performDependencyOrderedTypeChecking(entryPoint string) 
 
 			// Store the compiled chunk
 			record.CompiledChunk = vmChunk
+			vmChunk.Compact()
 
-			// Store export indices for dynamic import support
-			exportGlobalIndices := moduleCompiler.GetExportGlobalIndices()
-			exportIndices := make(map[string]uint16, len(exportGlobalIndices))
-			for name, idx := range exportGlobalIndices {
-				exportIndices[name] = uint16(idx)
-			}
-			record.ExportIndices = exportIndices
+			ml.applyCompilerExports(record, moduleCompiler)
+
+			record.ReleaseSyntax(moduleCompiler)
 
 			debugPrintf("// [ModuleLoader] Module '%s' compiled successfully\n", modulePath)
 		}
@@ -882,7 +1221,9 @@ type NativeModuleInterface interface {
 func (ml *moduleLoader) checkForNativeModule(source io.ReadCloser) NativeModuleInterface {
 	debugPrintf("// [ModuleLoader] checkForNativeModule: Checking source type: %T\n", source)
 	if nativeSource, ok := source.(NativeModuleSource); ok {
-		debugPrintf("// [ModuleLoader] checkForNativeModule: Source is NativeModuleSource, IsNativeModule=%v\n", nativeSource.IsNativeModule())
+		if moduleLoaderDebug {
+			debugPrintf("// [ModuleLoader] checkForNativeModule: Source is NativeModuleSource, IsNativeModule=%v\n", nativeSource.IsNativeModule())
+		}
 		if nativeSource.IsNativeModule() {
 			nativeModuleInterface := nativeSource.GetNativeModule()
 			debugPrintf("// [ModuleLoader] checkForNativeModule: Found native module: %T\n", nativeModuleInterface)
@@ -900,7 +1241,9 @@ func (ml *moduleLoader) checkForNativeModule(source io.ReadCloser) NativeModuleI
 
 // handleNativeModuleSource processes a native module and populates the module record
 func (ml *moduleLoader) handleNativeModuleSource(record *ModuleRecord, nativeModule NativeModuleInterface) error {
-	debugPrintf("// [ModuleLoader] Processing native module: %s\n", nativeModule.GetName())
+	if moduleLoaderDebug {
+		debugPrintf("// [ModuleLoader] Processing native module: %s\n", nativeModule.GetName())
+	}
 
 	// Use the VM instance if available, otherwise create a temporary one
 	vmInstance := ml.vmInstance
@@ -911,11 +1254,15 @@ func (ml *moduleLoader) handleNativeModuleSource(record *ModuleRecord, nativeMod
 
 	// Initialize the native module to get runtime values and type information
 	runtimeValues := nativeModule.InitializeExports(vmInstance)
-	debugPrintf("// [ModuleLoader] Native module exported %d runtime values\n", len(runtimeValues))
+	if moduleLoaderDebug {
+		debugPrintf("// [ModuleLoader] Native module exported %d runtime values\n", len(runtimeValues))
+	}
 
 	// Get type information from the native module
 	typeExports := nativeModule.GetTypeExports()
-	debugPrintf("// [ModuleLoader] Native module has %d type exports\n", len(typeExports))
+	if moduleLoaderDebug {
+		debugPrintf("// [ModuleLoader] Native module has %d type exports\n", len(typeExports))
+	}
 
 	// Directly populate both type and runtime exports
 	record.Exports = typeExports        // Type information for type checker
@@ -948,4 +1295,17 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// Modules returns every module record the loader has loaded, once each.
+func (ml *moduleLoader) Modules() []*ModuleRecord {
+	seen := map[*ModuleRecord]bool{}
+	var out []*ModuleRecord
+	for _, spec := range ml.registry.List() {
+		if rec := ml.registry.Get(spec); rec != nil && !seen[rec] {
+			seen[rec] = true
+			out = append(out, rec)
+		}
+	}
+	return out
 }

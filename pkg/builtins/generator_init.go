@@ -72,6 +72,14 @@ func (g *GeneratorInitializer) InitTypes(ctx *TypeContext) error {
 	generatorCtorType := types.NewObjectType().
 		WithProperty("prototype", generatorProtoType)
 
+	// The Generator<T, TReturn, TNext> type, the same one inferred for
+	// generator functions.
+	if types.GeneratorGeneric != nil {
+		if err := ctx.DefineTypeAlias("Generator", types.GeneratorGeneric); err != nil {
+			return err
+		}
+	}
+
 	// Define Generator constructor in global environment
 	return ctx.DefineGlobal("Generator", generatorCtorType)
 }
@@ -106,8 +114,8 @@ func (g *GeneratorInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// If generator is completed, return { value: undefined, done: true }
 		if thisGen.Done || thisGen.State == vm.GeneratorCompleted {
 			result := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-			result.SetOwnNonEnumerable("value", vm.Undefined)
-			result.SetOwnNonEnumerable("done", vm.BooleanValue(true))
+			result.SetOwn("value", vm.Undefined)
+			result.SetOwn("done", vm.BooleanValue(true))
 			return vm.NewValueFromPlainObject(result), nil
 		}
 
@@ -231,8 +239,8 @@ func (g *GeneratorInitializer) InitRuntime(ctx *RuntimeContext) error {
 			thisGen.Frame = nil
 
 			result := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-			result.SetOwnNonEnumerable("value", returnValue)
-			result.SetOwnNonEnumerable("done", vm.BooleanValue(true))
+			result.SetOwn("value", returnValue)
+			result.SetOwn("done", vm.BooleanValue(true))
 			return vm.NewValueFromPlainObject(result), nil
 		}
 
@@ -429,7 +437,7 @@ func (g *GeneratorInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Set the .prototype property to GeneratorPrototype
 	// Per ECMAScript: GeneratorFunction.prototype.prototype === Generator.prototype
-	w, e, c := false, false, false // writable=false, enumerable=false, configurable=false
+	w, e, c := false, false, true // writable=false, enumerable=false, configurable=true
 	generatorFunctionProto.DefineOwnProperty("prototype", vmInstance.GeneratorPrototype, &w, &e, &c)
 
 	// Add GeneratorFunction.prototype[@@toStringTag] = "GeneratorFunction"
@@ -443,6 +451,7 @@ func (g *GeneratorInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Store in VM (before setting constructor so we can reference it)
 	vmInstance.GeneratorFunctionPrototype = vm.NewValueFromPlainObject(generatorFunctionProto)
+	installDynamicFunctionConstructor(ctx, generatorFunctionProto, "function*", "GeneratorFunction")
 
 	// Set constructor property on GeneratorPrototype pointing to GeneratorFunction.prototype
 	// Per ECMAScript 25.3.1.1: GeneratorPrototype.constructor is %GeneratorFunction%.prototype

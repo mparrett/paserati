@@ -2,6 +2,7 @@ package lexer
 
 import (
 	"fmt"
+	"github.com/nooga/paserati/pkg/wtf8"
 	"strconv" // Added for ParseInt
 	"strings" // Added for strings.Builder
 	"unicode"
@@ -72,10 +73,29 @@ type Token struct {
 	Literal           string // The actual text of the token (lexeme)
 	RawLiteral        string // For template strings: the unprocessed escape sequences (TRV)
 	CookedIsUndefined bool   // For template strings: true if cooked value should be undefined (invalid escape)
+	HasEscape         bool   // For string literals and identifiers: true if the source contained an escape sequence or line continuation (Literal is cooked either way)
+	LegacyOctal       bool   // STRING: has a LegacyOctalEscapeSequence or NonOctalDecimalEscapeSequence; NUMBER: is a LegacyOctalIntegerLiteral or NonOctalDecimalIntegerLiteral. Both are strict mode errors.
 	Line              int    // 1-based line number where the token starts
 	Column            int    // 1-based column number (rune index) where the token starts
 	StartPos          int    // 0-based byte offset where the token starts
 	EndPos            int    // 0-based byte offset after the token ends
+
+	// Diags are scanner diagnostics (bad escapes, unterminated strings, ...)
+	// the parser reports when the token becomes current, like tsc's scanner
+	// errors. The token itself is still produced so scanning can continue.
+	Diags []TokenDiag
+	// TemplateDiags are the escape diagnostics of a template string. They apply
+	// only to untagged templates (a tagged template tolerates invalid escapes),
+	// so the parser reports them from the template parser, not on advance.
+	TemplateDiags []TokenDiag
+}
+
+// TokenDiag is a scanner diagnostic located inside (or at the end of) a token.
+type TokenDiag struct {
+	Line, Column int
+	StartPos     int    // byte offset of the error
+	Code         string // TypeScript diagnostic code, e.g. "TS1125"
+	Msg          string
 }
 
 // --- Token Types ---
@@ -353,6 +373,16 @@ type Lexer struct {
 	line         int                // current 1-based line number
 	column       int                // current 1-based column number (position of l.position on l.line)
 
+	// identInvalidEscape is set by readIdentifierWithUnicode when a \u escape
+	// inside an identifier does not denote an ID_Start/ID_Continue code point.
+	identInvalidEscape bool
+
+	// docByEnd holds every /** ... */ comment scanned so far, keyed by the
+	// byte offset just past its closing '*/'. See DocBefore.
+	docByEnd      map[int]string
+	docRanges     [][2]int
+	docStartByEnd map[int]int
+
 	// --- NEW: Template literal state tracking ---
 	inTemplate    bool // true when we're inside a template literal
 	braceDepth    int  // tracks nested braces inside ${...} interpolations
@@ -369,6 +399,10 @@ type Lexer struct {
 
 	// --- NEW: Parser-controlled regex context ---
 	forceRegexContext bool // when true, next '/' is always treated as regex start
+
+	stringLegacyOctal bool // set by readString: the literal had a legacy octal or \8/\9 escape
+
+	diags []TokenDiag // scanner diagnostics collected for the token being scanned
 }
 
 // CurrentPosition returns the lexer's current byte position in the input.
@@ -419,6 +453,9 @@ func (l *Lexer) RestoreState(state LexerState) {
 
 // SetRegexContext tells the lexer that the next '/' should be interpreted as a regex literal start.
 // This is called by the parser after parsing statement-ending braces (blocks, functions, classes).
+// Input returns the source text being lexed.
+func (l *Lexer) Input() string { return l.input }
+
 func (l *Lexer) SetRegexContext() {
 	l.forceRegexContext = true
 }
@@ -467,9 +504,9 @@ func NewLexerWithSource(sourceFile *source.SourceFile) *Lexer {
 		source:    sourceFile,
 		input:     sourceFile.Content,
 		line:      1,
-		column:    1,
+		column:    0,       // readChar below moves it to 1 for the first character
 		prevToken: ILLEGAL, // Initialize to ILLEGAL to allow regex at start of input
-	} // Start at line 1, column 1
+	}
 	l.readChar() // Initialize l.ch, l.position, l.readPosition, and potentially update line/column if input starts with newline
 	return l
 }
@@ -485,6 +522,14 @@ func (l *Lexer) newToken(tokenType TokenType, literal string) Token {
 		EndPos:   l.position + len(literal),
 	}
 }
+
+// HasPushedToken reports whether a token is already waiting in the pushback buffer.
+func (l *Lexer) HasPushedToken() bool { return l.pushedToken != nil }
+
+// PushBackToken makes the next NextToken call return tok (the parser uses this to
+// un-consume a token when it recovers from a missing expression). The pushback
+// buffer must be empty.
+func (l *Lexer) PushBackToken(tok Token) { l.pushedToken = &tok }
 
 // SplitRightShiftToken converts a >> token into > and pushes the second > back
 // This is used for nested generics like Array<Array<T>>
@@ -888,7 +933,7 @@ func PreprocessUnicodeEscapesContextAware(input string) string {
 		}
 	}
 
-	return result.String()
+	return wtf8.JoinSurrogatePairs(result.String())
 }
 
 // isWhitespaceUnicodeEscape checks if the current position contains a Unicode escape
@@ -1030,6 +1075,8 @@ func (l *Lexer) NextToken() Token {
 			l.readChar()                                // Consume '$'
 			l.readChar()                                // Consume '{'
 			l.braceDepth = 1                            // Start tracking braces
+			// A regex may start the substitution: `${x} ${/b/.source}` (#707).
+			l.prevToken = TEMPLATE_INTERPOLATION
 			return Token{
 				Type:     TEMPLATE_INTERPOLATION,
 				Literal:  literal,
@@ -1042,13 +1089,16 @@ func (l *Lexer) NextToken() Token {
 			// End of template literal - handle it directly here
 			debugPrintf("NextToken: TEMPLATE MODE - calling readTemplateLiteral for closing backtick, ch='%c', position=%d", l.ch, l.position)
 			result := l.readTemplateLiteral(startLine, startCol, startPos)
+			l.prevToken = result.Type
 			debugPrintf("NextToken: TEMPLATE MODE - got result from readTemplateLiteral, result=%s, ch='%c', position=%d", result.Type, l.ch, l.position)
 			debugPrintf("NextToken: TEMPLATE MODE - about to return result")
 			debugPrintf("NextToken: TEMPLATE MODE - RETURNING NOW")
 			return result
 		} else {
 			// Read template string content
-			return l.readTemplateString(startLine, startCol, startPos)
+			result := l.readTemplateString(startLine, startCol, startPos)
+			l.prevToken = result.Type
+			return result
 		}
 	}
 
@@ -1212,6 +1262,7 @@ func (l *Lexer) NextToken() Token {
 			l.skipComment()      // Skips to the end of the line or EOF
 			return l.NextToken() // Recursively call NextToken to get the token after the comment
 		} else if l.peekChar() == '*' {
+			commentStart := l.position
 			if !l.skipMultilineComment() { // Skips until '*/' or EOF
 				// Unterminated comment, return an ILLEGAL token
 				literal := "Unterminated multiline comment"
@@ -1219,6 +1270,7 @@ func (l *Lexer) NextToken() Token {
 				tok = Token{Type: ILLEGAL, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
 				return tok // Explicitly return, don't advance char
 			}
+			l.recordDocComment(commentStart, l.position)
 			return l.NextToken() // Get the token after the multiline comment
 		} else if l.forceRegexContext || canBeRegexStart(l.prevToken) {
 			// Check for regex context BEFORE /= - patterns like /=/ are valid regex
@@ -1443,23 +1495,15 @@ func (l *Lexer) NextToken() Token {
 		l.readChar()
 		tok = Token{Type: RBRACKET, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
 	case '"': // Double quoted string
-		literal, ok := l.readString('"')
+		l.diags = nil
+		literal, hasEscape, _ := l.readString('"')
 		endPos := l.position // readString advances past the closing quote if successful
-		if !ok {
-			// Determine if it was unterminated or invalid escape
-			// For now, use a generic message. l.position is where the error occurred.
-			tok = Token{Type: ILLEGAL, Literal: "Invalid string literal", Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos}
-		} else {
-			tok = Token{Type: STRING, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos}
-		}
+		tok = Token{Type: STRING, Literal: literal, HasEscape: hasEscape, LegacyOctal: l.stringLegacyOctal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos, Diags: l.takeDiags()}
 	case '\'': // Single quoted string
-		literal, ok := l.readString('\'')
+		l.diags = nil
+		literal, hasEscape, _ := l.readString('\'')
 		endPos := l.position // readString advances past the closing quote if successful
-		if !ok {
-			tok = Token{Type: ILLEGAL, Literal: "Invalid string literal", Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos}
-		} else {
-			tok = Token{Type: STRING, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos}
-		}
+		tok = Token{Type: STRING, Literal: literal, HasEscape: hasEscape, LegacyOctal: l.stringLegacyOctal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: endPos, Diags: l.takeDiags()}
 	case '?':
 		peek := l.peekChar()
 		if peek == '?' { // Nullish Coalescing ?? or Assignment ??=
@@ -1508,27 +1552,7 @@ func (l *Lexer) NextToken() Token {
 			}
 		} else if isDigit(l.peekChar()) {
 			// Decimal number starting with dot: .123 => 0.123
-			l.readChar() // Consume '.'
-			// Read remaining digits
-			for isDigit(l.ch) || l.ch == '_' {
-				l.readChar()
-			}
-			// Check for exponent (e.g., .5e10)
-			if l.ch == 'e' || l.ch == 'E' {
-				l.readChar() // Consume 'e' or 'E'
-				if l.ch == '+' || l.ch == '-' {
-					l.readChar() // Consume sign
-				}
-				for isDigit(l.ch) || l.ch == '_' {
-					l.readChar()
-				}
-			}
-			// Check for 'n' suffix (BigInt)
-			if l.ch == 'n' {
-				l.readChar() // Consume 'n'
-			}
-			literal := l.input[startPos:l.position]
-			tok = Token{Type: NUMBER, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
+			tok = l.numberToken(startLine, startCol, startPos)
 		} else {
 			// Just a single dot
 			literal := charString(l.ch)
@@ -1556,32 +1580,20 @@ func (l *Lexer) NextToken() Token {
 		tok = Token{Type: EOF, Literal: "", Line: startLine, Column: startCol, StartPos: startPos, EndPos: startPos}
 	default:
 		if l.canStartIdentifier() {
+			l.identInvalidEscape = false
 			literal, hasEscape := l.readIdentifierWithUnicode() // Consumes letters/digits/_/$/unicode escapes/unicode chars
 			// If identifier contains escape sequences, it should NOT be treated as a keyword
 			tokType := IDENT
-			if !hasEscape {
+			if l.identInvalidEscape {
+				tokType = ILLEGAL
+			} else if !hasEscape {
 				tokType = LookupIdent(literal)
 			}
-			// readIdentifierWithUnicode leaves l.position *after* the last char of the identifier
-			tok = Token{Type: tokType, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
-			//return tok // Return early, readIdentifierWithUnicode already called readChar()
+			// readIdentifierWithUnicode leaves l.position *after* the last char of the identifier.
+			// HasEscape lets the parser reject an escaped reserved word used as an identifier.
+			tok = Token{Type: tokType, Literal: literal, HasEscape: hasEscape, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
 		} else if isDigit(l.ch) {
-			literal := l.readNumber() // Consumes digits and potentially '.'
-			// readNumber leaves l.position *after* the last char of the number
-
-			// Check for BigInt suffix 'n'
-			if l.ch == 'n' {
-				l.readChar() // Consume the 'n' suffix
-				tok = Token{Type: BIGINT, Literal: literal + "n", Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
-				// Debug: Check if this looks like it might be mis-tokenized
-				if strings.Contains(literal, ".") {
-					// This should not happen for valid BigInt literals
-					fmt.Printf("DEBUG: Lexer produced BIGINT token with literal: %q\n", literal)
-				}
-			} else {
-				tok = Token{Type: NUMBER, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
-			}
-			//return tok // Return early, readNumber already called readChar()
+			tok = l.numberToken(startLine, startCol, startPos)
 		} else if l.ch == '#' {
 			if l.peekChar() == '!' && l.line == 1 && (l.position == 0 || (l.position == 1 && startPos == 0)) {
 				// Hashbang comment - only valid at very start of file
@@ -1597,9 +1609,12 @@ func (l *Lexer) NextToken() Token {
 				savedCh := l.ch
 
 				// Try to read an identifier (including Unicode escapes)
+				l.identInvalidEscape = false
 				identifierPart, _ := l.readIdentifierWithUnicode()
 
-				if identifierPart != "" {
+				if identifierPart != "" && l.identInvalidEscape {
+					tok = Token{Type: ILLEGAL, Literal: "#" + identifierPart, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
+				} else if identifierPart != "" {
 					// Successfully read an identifier part
 					literal := "#" + identifierPart
 					tok = Token{Type: PRIVATE_IDENT, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
@@ -1614,7 +1629,15 @@ func (l *Lexer) NextToken() Token {
 		} else {
 			// Illegal character
 			literal := charString(l.ch)
-			l.readChar() // Consume the illegal character
+			size := 1
+			if l.ch >= utf8.RuneSelf {
+				// A non-ASCII character is one token, whatever its byte length.
+				r, n := utf8.DecodeRuneInString(l.input[l.position:])
+				literal, size = string(r), n
+			}
+			for i := 0; i < size; i++ {
+				l.readChar() // Consume the illegal character
+			}
 			tok = Token{Type: ILLEGAL, Literal: literal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position}
 		}
 	}
@@ -1716,6 +1739,7 @@ func (l *Lexer) readIdentifierWithUnicode() (string, bool) {
 							continue
 						} else {
 							// Invalid start character - fall back to literal
+							l.identInvalidEscape = true
 							result.WriteString("\\u")
 							if unicodeHex != "" {
 								result.WriteString(unicodeHex)
@@ -1728,19 +1752,22 @@ func (l *Lexer) readIdentifierWithUnicode() (string, bool) {
 							result.WriteRune(r)
 							continue
 						} else {
-							// Invalid continue character - stop here
-							// Don't consume this character, backtrack
+							// Invalid continue character: the escape was already
+							// consumed, so the identifier is malformed.
+							l.identInvalidEscape = true
 							break
 						}
 					}
 				} else {
 					// Invalid hex - fall back to literal
+					l.identInvalidEscape = true
 					result.WriteString("\\u")
 					result.WriteString(unicodeHex)
 					break
 				}
 			} else {
 				// Invalid unicode escape - fall back to literal
+				l.identInvalidEscape = true
 				result.WriteString("\\u")
 				if unicodeHex != "" {
 					result.WriteString(unicodeHex)
@@ -1810,163 +1837,312 @@ func (l *Lexer) readIdentifierWithUnicode() (string, bool) {
 		}
 	}
 
-	return result.String(), hasEscape
+	return wtf8.JoinSurrogatePairs(result.String()), hasEscape
 }
 
-// readNumber reads a number literal (integer or float, various bases) and advances the lexer's position.
-// Handles decimal (optional exponent/fraction), hex (0x), binary (0b), octal (0o).
-// Handles numeric separators '_'.
-// Returns the raw literal string found.
-// It performs basic validation (e.g., separator placement) and stops if invalid sequence is found.
-func (l *Lexer) readNumber() string {
-	startPos := l.position
-	base := 10
-	consumedPrefix := false
+// numberToken scans a numeric literal into a NUMBER or BIGINT token, or an
+// ILLEGAL token whose Literal is the error message.
+func (l *Lexer) numberToken(startLine, startCol, startPos int) Token {
+	l.diags = nil
+	literal, isBigInt, legacyOctal, errMsg := l.readNumber()
+	typ := NUMBER
+	switch {
+	case errMsg != "":
+		typ, literal = ILLEGAL, errMsg
+	case isBigInt:
+		typ = BIGINT
+	}
+	return Token{Type: typ, Literal: literal, LegacyOctal: legacyOctal, Line: startLine, Column: startCol, StartPos: startPos, EndPos: l.position, Diags: l.takeDiags()}
+}
 
-	// 1. Check for base prefix (0x, 0b, 0o) or legacy octal (0 followed by octal digits)
-	isLegacyOctal := false
-	if l.ch == '0' {
-		peek := l.peekChar()
-		switch peek {
-		case 'x', 'X':
-			base = 16
-			l.readChar() // Consume '0'
-			l.readChar() // Consume 'x' or 'X'
-			consumedPrefix = true
-		case 'b', 'B':
-			base = 2
-			l.readChar() // Consume '0'
-			l.readChar() // Consume 'b' or 'B'
-			consumedPrefix = true
+// readNumber scans a NumericLiteral (ECMAScript 12.9.3) starting at a digit,
+// or at a '.' that is followed by a digit. It returns the raw literal text
+// (including any BigInt 'n' suffix), whether the literal is a BigInt, whether
+// it is a LegacyOctalIntegerLiteral / NonOctalDecimalIntegerLiteral (which
+// strict mode code must reject), and a non-empty error message when the
+// source is not a valid numeric literal - misplaced separators, a prefix
+// with no digits, a leading-zero or fractional BigInt, or a literal
+// immediately followed by an IdentifierStart or DecimalDigit.
+func (l *Lexer) readNumber() (literal string, isBigInt bool, legacyOctal bool, errMsg string) {
+	startPos := l.position
+
+	fail := func(msg string) (string, bool, bool, string) {
+		// Swallow the rest of the malformed literal so it yields one error.
+		for isDigit(l.ch) || isLetter(l.ch) || l.ch == '$' {
+			l.readChar()
+		}
+		return l.input[startPos:l.position], false, false, msg
+	}
+
+	// digits consumes a run of digits of the given base, with numeric
+	// separators allowed only between two digits. It reports how many
+	// digits were read and false on a misplaced separator.
+	digits := func(base int) (int, bool) {
+		n := 0
+		for {
+			if isDigitForBase(l.ch, base) {
+				n++
+				l.readChar()
+			} else if l.ch == '_' {
+				if n == 0 || !isDigitForBase(l.peekChar(), base) {
+					return n, false
+				}
+				l.readChar()
+			} else {
+				return n, true
+			}
+		}
+	}
+
+	const badSeparator = "Numeric separators are only allowed between digits"
+	intOnly := true
+	leadingZero := false
+
+	switch {
+	case l.ch == '.':
+		intOnly = false
+		l.readChar()
+		if _, ok := digits(10); !ok {
+			return fail(badSeparator)
+		}
+	case l.ch == '0' && strings.IndexByte("xXoObB", l.peekChar()) >= 0:
+		base := 16
+		switch l.peekChar() {
 		case 'o', 'O':
 			base = 8
-			l.readChar() // Consume '0'
-			l.readChar() // Consume 'o' or 'O'
-			consumedPrefix = true
-		case '0', '1', '2', '3', '4', '5', '6', '7':
-			// Legacy octal: 0 followed by octal digits (non-strict mode)
-			// We provisionally set base to 8, but if we see 8 or 9, it becomes decimal
-			base = 8
-			isLegacyOctal = true
-			// Don't consume prefix - the '0' is part of the number
+		case 'b', 'B':
+			base = 2
 		}
-	}
-
-	// 2. Read integer part (handling separators)
-	lastCharWasDigit := false
-	for {
-		if isDigitForBase(l.ch, base) {
+		l.readChar()
+		l.readChar()
+		n, ok := digits(base)
+		if !ok {
+			return fail(badSeparator)
+		}
+		if n == 0 {
+			// tsc reports the missing digit and still yields a numeric literal.
+			switch base {
+			case 16:
+				l.diagHere("TS1125", msgHexDigitExpected)
+			case 2:
+				l.diagHere("TS1177", "Binary digit expected.")
+			default:
+				l.diagHere("TS1178", "Octal digit expected.")
+			}
+			return "0", false, false, ""
+		}
+		if l.ch == 'n' {
 			l.readChar()
-			lastCharWasDigit = true
-		} else if isLegacyOctal && (l.ch == '8' || l.ch == '9') {
-			// Legacy octal with 8 or 9 becomes decimal (e.g., 079 = 79)
-			base = 10
-			isLegacyOctal = false
+			isBigInt = true
+		}
+		return l.finishNumber(startPos, isBigInt, false)
+	case l.ch == '0' && isDigit(l.peekChar()):
+		// LegacyOctalIntegerLiteral, or NonOctalDecimalIntegerLiteral once an
+		// 8 or 9 appears. Neither admits separators or a BigInt suffix.
+		leadingZero = true
+		octal := true
+		l.readChar()
+		for isDigit(l.ch) {
+			if l.ch >= '8' {
+				octal = false
+			}
 			l.readChar()
-			lastCharWasDigit = true
-		} else if l.ch == '_' {
-			if !lastCharWasDigit { // Separator must follow a digit
-				// Invalid format (e.g., 0x_1, 1__2, starts with _)
-				// Return what we have *before* the invalid separator.
-				return l.input[startPos:l.position]
-			}
-			l.readChar()                     // Consume '_'
-			if !isDigitForBase(l.ch, base) { // Separator must be followed by a digit
-				// Invalid format (e.g., 1_)
-				// Return what we have *before* the separator and the following non-digit.
-				return l.input[startPos : l.position-1]
-			}
-			lastCharWasDigit = false // Reset after consuming separator
-		} else {
-			break // Not a valid digit or separator for this base
+		}
+		if l.ch == '_' {
+			return fail("Numeric separators are not allowed in numbers with a leading zero")
+		}
+		if l.ch == 'n' {
+			return fail("BigInt literals cannot have a leading zero")
+		}
+		if octal {
+			return l.finishNumber(startPos, false, true)
+		}
+	case l.ch == '0':
+		l.readChar()
+		if l.ch == '_' {
+			return fail("Numeric separators are not allowed after a leading 0")
+		}
+	default:
+		if _, ok := digits(10); !ok {
+			return fail(badSeparator)
 		}
 	}
 
-	// Check if *any* digits were read after the prefix
-	if consumedPrefix && l.position == startPos+2 {
-		// Only prefix was read (e.g., "0x", "0b") - invalid
-		// Return just the prefix as the consumed part.
-		return l.input[startPos:l.position]
-	}
-
-	// 3. Read fractional part (only for base 10)
-	if base == 10 && l.ch == '.' {
-		// Check if the character *after* the dot is a digit, separator, or 'e'/'E' (for cases like "1.e10")
-		peek := l.peekChar()
-		// Per ECMAScript: "1." is valid (trailing dot), so we consume the dot even if not followed by digits
-		// But we need to ensure it's not a property access (e.g., obj.property)
-		// The difference: after a number, any non-identifier-start character means it's a trailing dot
-		if isDigit(peek) || peek == '_' || peek == 'e' || peek == 'E' || !isLetter(peek) && peek != '$' && peek != '_' {
-			l.readChar()             // Consume '.'
-			lastCharWasDigit = false // Reset for fraction part validation
-
-			// Only read fractional digits if the next char is a digit or separator
-			if isDigit(l.ch) || l.ch == '_' {
-				for {
-					if isDigit(l.ch) {
-						l.readChar()
-						lastCharWasDigit = true
-					} else if l.ch == '_' {
-						if !lastCharWasDigit { // Separator must follow a digit
-							return l.input[startPos:l.position]
-						}
-						l.readChar()        // Consume '_'
-						if !isDigit(l.ch) { // Separator must be followed by a digit
-							return l.input[startPos : l.position-1]
-						}
-						lastCharWasDigit = false // Reset
-					} else {
-						break // End of fractional part
-					}
-				}
-				// Must end fraction with a digit
-				if l.input[l.position-1] == '_' {
-					return l.input[startPos : l.position-1]
-				}
-			}
+	if intOnly && l.ch == '.' {
+		intOnly = false
+		l.readChar()
+		if l.ch == '_' {
+			return fail(badSeparator)
+		}
+		if _, ok := digits(10); !ok {
+			return fail(badSeparator)
 		}
 	}
 
-	// 4. Read exponent part (only for base 10)
-	if base == 10 && (l.ch == 'e' || l.ch == 'E') {
-		l.readChar() // Consume 'e' or 'E'
+	if l.ch == 'e' || l.ch == 'E' {
+		intOnly = false
+		l.readChar()
 		if l.ch == '+' || l.ch == '-' {
-			l.readChar() // Consume sign
+			l.readChar()
 		}
-
-		digitsReadExponent := false
-		lastCharWasDigit = false // Reset
-		for {
-			if isDigit(l.ch) {
-				l.readChar()
-				lastCharWasDigit = true
-				digitsReadExponent = true
-			} else if l.ch == '_' {
-				if !lastCharWasDigit { // Separator must follow a digit
-					return l.input[startPos:l.position]
-				}
-				l.readChar()        // Consume '_'
-				if !isDigit(l.ch) { // Separator must be followed by a digit
-					return l.input[startPos : l.position-1]
-				}
-				lastCharWasDigit = false // Reset
-			} else {
-				break // End of exponent part
-			}
+		n, ok := digits(10)
+		if !ok {
+			return fail(badSeparator)
 		}
-
-		// Exponent must have digits and not end with separator
-		if !digitsReadExponent {
-			// Invalid: 'e'/'E' not followed by digits (e.g., "1e", "1e+")
-			// Return up to the 'e'/'E' or the sign
-			return l.input[startPos:l.position]
-		}
-		if l.input[l.position-1] == '_' {
-			return l.input[startPos : l.position-1]
+		if n == 0 {
+			l.diagHere("TS1124", "Digit expected.")
+			return "0", false, false, ""
 		}
 	}
 
-	return l.input[startPos:l.position]
+	if l.ch == 'n' {
+		if !intOnly {
+			return fail("A BigInt literal must be an integer")
+		}
+		if leadingZero {
+			return fail("BigInt literals cannot have a leading zero")
+		}
+		l.readChar()
+		isBigInt = true
+	}
+	return l.finishNumber(startPos, isBigInt, leadingZero)
+}
+
+// finishNumber enforces that the SourceCharacter immediately following a
+// NumericLiteral is neither an IdentifierStart nor a DecimalDigit (so `3in`
+// and `0b12` are errors rather than two tokens).
+func (l *Lexer) finishNumber(startPos int, isBigInt, legacyOctal bool) (string, bool, bool, string) {
+	next := l.ch
+	bad := isDigit(next) || isLetter(next) || next == '$' || next == '\\'
+	if !bad && next >= 0x80 {
+		r, _ := utf8.DecodeRuneInString(l.input[l.position:])
+		bad = isUnicodeIDStart(r)
+	}
+	if bad {
+		for isDigit(l.ch) || isLetter(l.ch) || l.ch == '$' {
+			l.readChar()
+		}
+		return l.input[startPos:l.position], false, false, "An identifier or keyword cannot immediately follow a numeric literal"
+	}
+	return l.input[startPos:l.position], isBigInt, legacyOctal, ""
+}
+
+// diagAtOffset records a scanner diagnostic at byte offset off, which must lie
+// on the current line at or after the current character.
+func (l *Lexer) diagAtOffset(off int, code, msg string) {
+	col := l.column + (off - l.position)
+	if col < 1 {
+		col = 1
+	}
+	l.diags = append(l.diags, TokenDiag{Line: l.line, Column: col, StartPos: off, Code: code, Msg: msg})
+}
+
+// diagHere records a scanner diagnostic at the current character.
+func (l *Lexer) diagHere(code, msg string) { l.diagAtOffset(l.position, code, msg) }
+
+// diagNext records a scanner diagnostic at the character after the current one.
+func (l *Lexer) diagNext(code, msg string) { l.diagAtOffset(l.readPosition, code, msg) }
+
+// takeDiags returns and clears the collected scanner diagnostics.
+func (l *Lexer) takeDiags() []TokenDiag {
+	d := l.diags
+	l.diags = nil
+	return d
+}
+
+func hexVal(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	default:
+		return int(c-'A') + 10
+	}
+}
+
+const (
+	msgHexDigitExpected  = "Hexadecimal digit expected."
+	msgUnterminatedUni   = "Unterminated Unicode escape sequence."
+	msgUnicodeOutOfRange = "An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive."
+)
+
+// readUnicodeBraceEscape scans the digits and closing brace of `\u{...}` per
+// tsc's scanExtendedUnicodeEscape. The current character is the '{'. It returns
+// the code point and whether the escape was valid; diagnostics go to l.diags.
+func (l *Lexer) readUnicodeBraceEscape() (rune, bool) {
+	valid := true
+	digitsStart := l.readPosition
+	n, v := 0, 0
+	for isHexDigit(l.peekChar()) {
+		l.readChar()
+		n++
+		if v <= 0x10FFFF {
+			v = v*16 + hexVal(l.ch)
+		}
+	}
+	if n == 0 {
+		l.diagNext("TS1125", msgHexDigitExpected)
+		valid = false
+	} else if v > 0x10FFFF {
+		l.diagAtOffset(digitsStart, "TS1198", msgUnicodeOutOfRange)
+		valid = false
+	}
+	switch {
+	case l.readPosition >= len(l.input):
+		l.diagNext("TS1126", "Unexpected end of text.")
+		valid = false
+	case l.peekChar() == '}':
+		l.readChar()
+	default:
+		l.diagNext("TS1199", msgUnterminatedUni)
+		valid = false
+	}
+	return rune(v), valid
+}
+
+// readHexEscapeDigits consumes up to count hex digits (for \uXXXX and \xXX)
+// and reports TS1125 at the first non-hex character. ok is false on error.
+func (l *Lexer) readHexEscapeDigits(count int) (val int, ok bool) {
+	for i := 0; i < count; i++ {
+		if !isHexDigit(l.peekChar()) {
+			l.diagNext("TS1125", msgHexDigitExpected)
+			return 0, false
+		}
+		l.readChar()
+		val = val*16 + hexVal(l.ch)
+	}
+	return val, true
+}
+
+func appendCodePoint(b *strings.Builder, cp int) {
+	if cp >= 0xD800 && cp <= 0xDFFF {
+		// WTF-8 encoding for lone surrogates
+		b.WriteByte(byte(0xE0 | ((cp >> 12) & 0x0F)))
+		b.WriteByte(byte(0x80 | ((cp >> 6) & 0x3F)))
+		b.WriteByte(byte(0x80 | (cp & 0x3F)))
+		return
+	}
+	b.WriteRune(rune(cp))
+}
+
+// diagOctalEscape reports tsc's TS1487 for the legacy octal escape whose first
+// digit is the current character; the offset reported is the backslash.
+func (l *Lexer) diagOctalEscape() {
+	start := l.position - 1
+	end := l.position + 1
+	maxMore := 2
+	if l.ch >= '4' {
+		maxMore = 1
+	}
+	for i := 0; i < maxMore && end < len(l.input) && l.input[end] >= '0' && l.input[end] <= '7'; i++ {
+		end++
+	}
+	v := 0
+	for _, c := range []byte(l.input[l.position:end]) {
+		v = v*8 + int(c-'0')
+	}
+	l.diagAtOffset(start, "TS1487", fmt.Sprintf("Octal escape sequences are not allowed. Use the syntax '\\x%02x'.", v))
 }
 
 // readString reads a string literal enclosed in the given quote character.
@@ -1974,8 +2150,17 @@ func (l *Lexer) readNumber() string {
 // Returns the unescaped string content and a boolean indicating success.
 // Success is false if the string is unterminated or contains an invalid escape sequence.
 // Advances the lexer's position to *after* the closing quote if successful.
-func (l *Lexer) readString(quote byte) (string, bool) {
+// readString scans a single/double-quoted string literal and returns its
+// cooked value. The second return value is true iff the source contained any
+// escape sequence or line continuation - callers that need to distinguish a
+// literal exactly matching some raw text (e.g. Directive Prologue detection
+// of "use strict", which must NOT recognize "use strict" or a
+// backslash-newline line continuation per spec) need this alongside the
+// cooked value, since the cooked value alone loses that distinction.
+func (l *Lexer) readString(quote byte) (string, bool, bool) {
 	var builder strings.Builder
+	hasEscape := false
+	l.stringLegacyOctal = false
 	// Consume the opening quote
 	l.readChar()
 
@@ -1983,14 +2168,21 @@ func (l *Lexer) readString(quote byte) (string, bool) {
 		// Check for termination conditions *before* processing the character
 		if l.ch == quote {
 			l.readChar() // Consume the closing quote
-			return builder.String(), true
+			if hasEscape {
+				// Escapes are decoded per \uXXXX unit, so a lead+trail pair written
+				// as two escapes must be joined into the one character it denotes.
+				return wtf8.JoinSurrogatePairs(builder.String()), true, true
+			}
+			return builder.String(), hasEscape, true
 		}
 		if l.isEOF() { // EOF - use isEOF() to distinguish from literal null bytes
-			// Unterminated string
-			return "", false
+			// Unterminated string: tsc still produces the string token
+			l.diagHere("TS1002", "Unterminated string literal.")
+			return builder.String(), hasEscape, true
 		}
 
 		if l.ch == '\\' { // Handle escape sequence
+			hasEscape = true
 			l.readChar() // Consume the backslash
 
 			// Check for Unicode line terminators (U+2028, U+2029) for line continuation
@@ -2021,8 +2213,11 @@ func (l *Lexer) readString(quote byte) (string, bool) {
 			case 'b':
 				builder.WriteByte('\b') // Backspace (U+0008)
 			case '0', '1', '2', '3', '4', '5', '6', '7':
-				// Legacy octal escape sequence \0 through \377
-				// In non-strict mode, \0-\7 start octal sequences
+				// LegacyOctalEscapeSequence \0 through \377. A lone \0 not
+				// followed by a decimal digit is the (strict-safe) NUL escape.
+				if l.ch != '0' || isDigit(l.peekChar()) {
+					l.stringLegacyOctal = true
+				}
 				octalValue := int(l.ch - '0')
 				// Check for more octal digits (up to 3 digits total)
 				for i := 0; i < 2; i++ {
@@ -2038,7 +2233,11 @@ func (l *Lexer) readString(quote byte) (string, bool) {
 						break
 					}
 				}
-				builder.WriteByte(byte(octalValue))
+				builder.WriteRune(rune(octalValue))
+			case '8', '9':
+				// NonOctalDecimalEscapeSequence: the digit itself, but a strict mode error.
+				l.stringLegacyOctal = true
+				builder.WriteByte(l.ch)
 			case '\n':
 				// Escaped newline: Already consumed by readChar before the switch.
 				// Line count was updated. Do nothing else.
@@ -2058,85 +2257,26 @@ func (l *Lexer) readString(quote byte) (string, bool) {
 			case 'u':
 				// Unicode escape sequence \uXXXX or \u{XXXX}
 				if l.peekChar() == '{' {
-					// \u{XXXX} format
 					l.readChar() // consume '{'
-					hexStr := ""
-					for l.peekChar() != '}' && l.peekChar() != 0 && len(hexStr) < 6 {
-						l.readChar()
-						if isHexDigit(l.ch) {
-							hexStr += charString(l.ch)
-						} else {
-							return "", false // Invalid hex digit
-						}
+					if cp, ok := l.readUnicodeBraceEscape(); ok {
+						appendCodePoint(&builder, int(cp))
 					}
-					if l.peekChar() == '}' {
-						l.readChar() // consume '}'
-						if codePoint, err := strconv.ParseInt(hexStr, 16, 32); err == nil && codePoint <= 0x10FFFF {
-							// Check if this is a lone surrogate (D800-DFFF)
-							if codePoint >= 0xD800 && codePoint <= 0xDFFF {
-								// WTF-8 encoding for surrogates (3 bytes: ED XX XX)
-								b1 := byte(0xE0 | ((codePoint >> 12) & 0x0F))
-								b2 := byte(0x80 | ((codePoint >> 6) & 0x3F))
-								b3 := byte(0x80 | (codePoint & 0x3F))
-								builder.WriteByte(b1)
-								builder.WriteByte(b2)
-								builder.WriteByte(b3)
-							} else {
-								builder.WriteRune(rune(codePoint))
-							}
-						} else {
-							return "", false // Invalid code point
-						}
-					} else {
-						return "", false // Unterminated \u{...}
-					}
-				} else {
-					// \uXXXX format
-					hexStr := ""
-					for i := 0; i < 4; i++ {
-						if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-							l.readChar()
-							hexStr += charString(l.ch)
-						} else {
-							return "", false // Invalid or incomplete \uXXXX
-						}
-					}
-					if codePoint, err := strconv.ParseInt(hexStr, 16, 32); err == nil {
-						// Check if this is a lone surrogate (D800-DFFF)
-						if codePoint >= 0xD800 && codePoint <= 0xDFFF {
-							// WTF-8 encoding for surrogates (3 bytes: ED XX XX)
-							b1 := byte(0xE0 | ((codePoint >> 12) & 0x0F))
-							b2 := byte(0x80 | ((codePoint >> 6) & 0x3F))
-							b3 := byte(0x80 | (codePoint & 0x3F))
-							builder.WriteByte(b1)
-							builder.WriteByte(b2)
-							builder.WriteByte(b3)
-						} else {
-							builder.WriteRune(rune(codePoint))
-						}
-					} else {
-						return "", false // Invalid code point
-					}
+				} else if cp, ok := l.readHexEscapeDigits(4); ok {
+					appendCodePoint(&builder, cp)
 				}
 			case 'x':
-				// Hexadecimal escape sequence \xXX
-				hexStr := ""
-				for i := 0; i < 2; i++ {
-					if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-						l.readChar()
-						hexStr += charString(l.ch)
-					} else {
-						return "", false // Invalid or incomplete \xXX
-					}
-				}
-				// Use ParseUint with 32 bits to handle full byte range (0x00-0xFF)
-				if codePoint, err := strconv.ParseUint(hexStr, 16, 32); err == nil && codePoint <= 255 {
-					builder.WriteByte(byte(codePoint))
-				} else {
-					return "", false // Invalid code point
+				// Hexadecimal escape sequence \xXX. \xXX names a *code point*
+				// (U+0000-U+00FF), which for 0x80-0xFF needs a 2-byte UTF-8
+				// encoding (see paserati#425).
+				if cp, ok := l.readHexEscapeDigits(2); ok {
+					builder.WriteRune(rune(cp))
 				}
 			case 0: // EOF after backslash
-				return "", false // Invalid escape sequence due to EOF
+				if l.isEOF() {
+					l.diagHere("TS1126", "Unexpected end of text.")
+				} else {
+					builder.WriteByte(0)
+				}
 			default:
 				// Identity escape sequence: In JavaScript (non-strict mode), unknown escape
 				// sequences like \A, \z, etc. are treated as the character itself.
@@ -2147,8 +2287,10 @@ func (l *Lexer) readString(quote byte) (string, bool) {
 			// Regular character
 			// Check for unescaped newline within the string, which is often illegal
 			if l.ch == '\n' || l.ch == '\r' {
-				// Treat unescaped newline as termination error
-				return "", false
+				// An unescaped newline ends the (unterminated) string; tsc still
+				// produces the token and scanning resumes at the line break.
+				l.diagHere("TS1002", "Unterminated string literal.")
+				return builder.String(), hasEscape, true
 			}
 			builder.WriteByte(l.ch)
 		}
@@ -2198,13 +2340,27 @@ func (l *Lexer) readRegexLiteral() (pattern string, flags string, success bool, 
 				l.readChar()
 			}
 
+			// RegularExpressionFlags is IdentifierPart*, so the flags run on
+			// through digits, '$', non-ASCII identifier characters and
+			// \u escapes - none of which is ever a valid flag (an escape is an
+			// early error even when it spells one).
+			if next, _ := utf8.DecodeRuneInString(l.input[l.position:]); l.ch == '\\' || l.ch == '$' ||
+				isDigit(l.ch) || (next >= utf8.RuneSelf && isUnicodeIDContinue(next)) {
+				l.position = savedPosition
+				l.readPosition = savedReadPosition
+				l.ch = savedCh
+				l.line = savedLine
+				l.column = savedColumn
+				return "", "", false, true
+			}
+
 			// Validate flags - check for duplicates and invalid flags
 			flagsStr := flagsBuilder.String()
 			seenFlags := make(map[byte]bool)
 			for i := 0; i < len(flagsStr); i++ {
 				flag := flagsStr[i]
-				// Valid JavaScript regex flags: g, i, m, s, u, y
-				if flag != 'g' && flag != 'i' && flag != 'm' && flag != 's' && flag != 'u' && flag != 'y' {
+				// Valid JavaScript regex flags: d, g, i, m, s, u, v, y (#195)
+				if !strings.ContainsRune("dgimsuvy", rune(flag)) {
 					debugPrintf("readRegexLiteral: invalid flag '%c' found, backtracking", flag)
 					// Backtrack on invalid flag
 					l.position = savedPosition
@@ -2225,11 +2381,21 @@ func (l *Lexer) readRegexLiteral() (pattern string, flags string, success bool, 
 				}
 				seenFlags[flag] = true
 			}
+			// `u` and `v` are mutually exclusive: a pattern is in Unicode mode
+			// or UnicodeSets mode, never both.
+			if seenFlags['u'] && seenFlags['v'] {
+				l.position = savedPosition
+				l.readPosition = savedReadPosition
+				l.ch = savedCh
+				l.line = savedLine
+				l.column = savedColumn
+				return "", "", false, true // Conflicting flags but complete regex
+			}
 
 			return patternBuilder.String(), flagsStr, true, true
 		}
 
-		if l.ch == 0 { // EOF
+		if l.ch == 0 && l.position >= len(l.input) { // EOF (a NUL is an ordinary pattern character)
 			// Backtrack on EOF
 			l.position = savedPosition
 			l.readPosition = savedReadPosition
@@ -2264,26 +2430,14 @@ func (l *Lexer) readRegexLiteral() (pattern string, flags string, success bool, 
 			}
 		}
 
-		// Check for lone surrogates (U+D800-U+DFFF)
-		// In UTF-8, surrogates are encoded as: ED [A0-BF] [80-BF]
-		// ECMAScript forbids lone surrogates in regex patterns
-		if l.ch == 0xED && l.readPosition+1 < len(l.input) {
-			if l.input[l.readPosition] >= 0xA0 && l.input[l.readPosition] <= 0xBF {
-				// This is a lone surrogate - return error (foundComplete=true means it's a syntax error)
-				l.position = savedPosition
-				l.readPosition = savedReadPosition
-				l.ch = savedCh
-				l.line = savedLine
-				l.column = savedColumn
-				return "", "", false, true // Lone surrogate in regex (syntax error)
-			}
-		}
+		// A lone surrogate (reaching here as its 3-byte WTF-8 form, from
+		// eval of a string) is an ordinary RegularExpressionChar.
 
 		if l.ch == '\\' { // Handle escape sequences
 			patternBuilder.WriteByte('\\')
 			l.readChar() // Consume the backslash
 
-			if l.ch == 0 { // EOF after backslash
+			if l.ch == 0 && l.position >= len(l.input) { // EOF after backslash
 				// Backtrack on EOF after backslash
 				l.position = savedPosition
 				l.readPosition = savedReadPosition
@@ -2336,8 +2490,9 @@ func (l *Lexer) readRegexLiteral() (pattern string, flags string, success bool, 
 
 // skipComment reads until the end of the line.
 func (l *Lexer) skipComment() {
-	// Skip until end of line (ECMAScript line terminators: LF, CR, LS, PS)
-	for l.ch != 0 {
+	// Skip until end of line (ECMAScript line terminators: LF, CR, LS, PS).
+	// A literal NUL is an ordinary comment character, so test for real EOF.
+	for !l.isEOF() {
 		// Check for standard line terminators
 		if l.ch == '\n' || l.ch == '\r' {
 			break
@@ -2362,8 +2517,9 @@ func (l *Lexer) skipHashbangComment() {
 	l.readChar() // Consume '#'
 	l.readChar() // Consume '!'
 
-	// Skip until end of line (ECMAScript line terminators: LF, CR, LS, PS)
-	for l.ch != 0 {
+	// Skip until end of line (ECMAScript line terminators: LF, CR, LS, PS).
+	// A literal NUL is an ordinary comment character, so test for real EOF.
+	for !l.isEOF() {
 		// Check for standard line terminators
 		if l.ch == '\n' || l.ch == '\r' {
 			break
@@ -2385,16 +2541,12 @@ func (l *Lexer) skipHashbangComment() {
 // It consumes the opening '/*' and the closing '*/'.
 // Returns true if the comment is terminated successfully, false otherwise (EOF reached).
 func (l *Lexer) skipMultilineComment() bool {
-	startLine := l.line // For potential error message
-
 	// Consume the opening '/*'
 	l.readChar() // Consume '/'
 	l.readChar() // Consume '*'
 
 	for {
-		if l.ch == 0 { // Reached EOF before finding closing */
-			// Error or warning could be logged here about the unterminated comment starting at startLine
-			fmt.Printf("Lexer Warning: Unterminated multiline comment starting on line %d\n", startLine)
+		if l.isEOF() { // Reached EOF before finding closing */ - NextToken reports it
 			return false
 		}
 
@@ -2403,6 +2555,18 @@ func (l *Lexer) skipMultilineComment() bool {
 			l.readChar() // Consume '*'
 			l.readChar() // Consume '/'
 			return true
+		}
+
+		// U+2028/U+2029 (E2 80 A8/A9) are line terminators too; readChar()
+		// only counts LF/CR, and a comment containing one acts as a line
+		// terminator for ASI.
+		if l.ch == 0xE2 && l.peekChar() == 0x80 && (l.peekCharN(2) == 0xA8 || l.peekCharN(2) == 0xA9) {
+			l.readChar()
+			l.readChar()
+			l.readChar()
+			l.line++
+			l.column = 1
+			continue
 		}
 
 		// Consume the current character. readChar() handles line counting.
@@ -2421,6 +2585,13 @@ func isUnicodeIDStart(r rune) bool {
 	// ASCII fast path
 	if r < 128 {
 		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '$'
+	}
+
+	// ID_Start and ID_Continue exclude Pattern_Syntax and Pattern_White_Space
+	// code points even when their general category would qualify (e.g. U+2E2F
+	// VERTICAL TILDE is Lm).
+	if unicode.Is(unicode.Pattern_Syntax, r) || unicode.Is(unicode.Pattern_White_Space, r) {
+		return false
 	}
 
 	// Standard Unicode Letter categories
@@ -2755,6 +2926,9 @@ func canBeRegexStart(prevTokenType TokenType) bool {
 	// After delimiters
 	case LPAREN, LBRACKET, LBRACE, COMMA, SEMICOLON, COLON:
 		return true
+	// At the start of a template substitution: `${x} ${/b/.source}` (#707)
+	case TEMPLATE_INTERPOLATION:
+		return true
 	// After keywords
 	case RETURN, THROW, NEW, DELETE, TYPEOF, VOID, IF, ELSE, WHILE, DO, FOR, WITH, YIELD, AWAIT:
 		return true
@@ -2883,6 +3057,7 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 	var cooked strings.Builder // TV (Template Value) - processed escape sequences
 	var raw strings.Builder    // TRV (Template Raw Value) - literal source text
 	hasInvalidEscape := false  // Track if we've seen an invalid escape sequence
+	l.diags = nil
 
 	for {
 		// Stop conditions - use isEOF() to distinguish from literal null bytes in source
@@ -2891,6 +3066,8 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 			l.inTemplate = false
 			l.braceDepth = 0
 			l.templateStack = nil
+			l.diags = nil
+			l.diagHere("TS1160", "Unterminated template literal.")
 			return Token{
 				Type:     ILLEGAL,
 				Literal:  "Unterminated template literal",
@@ -2898,6 +3075,7 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 				Column:   startCol,
 				StartPos: startPos,
 				EndPos:   l.position,
+				Diags:    l.takeDiags(),
 			}
 		}
 
@@ -2929,17 +3107,19 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 				cooked.WriteByte('`') // Escaped backtick
 			case '$':
 				cooked.WriteByte('$') // Escaped dollar sign
-			case '0':
-				// \0 is valid only if NOT followed by a digit (legacy octal)
-				if l.peekChar() >= '0' && l.peekChar() <= '9' {
-					// \0 followed by digit is invalid in template literals
-					hasInvalidEscape = true
-				} else {
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				// \0 is valid only if NOT followed by a digit; any other octal
+				// escape is invalid in a template (tsc: TS1487).
+				if l.ch == '0' && !(l.peekChar() >= '0' && l.peekChar() <= '9') {
 					cooked.WriteByte('\000') // Null character (U+0000)
+				} else {
+					hasInvalidEscape = true
+					l.diagOctalEscape()
 				}
-			case '1', '2', '3', '4', '5', '6', '7', '8', '9':
-				// Legacy octal escapes are invalid in template literals
+			case '8', '9':
+				// NonOctalDecimalEscapeSequence is invalid in a template (tsc: TS1488)
 				hasInvalidEscape = true
+				l.diagAtOffset(l.position-1, "TS1488", "Escape sequence '\\"+string(l.ch)+"' is not allowed.")
 			case 'f':
 				cooked.WriteByte('\f') // Form feed (U+000C)
 			case 'v':
@@ -2952,99 +3132,29 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 				cooked.WriteByte('"') // Double quote
 			case 'u':
 				// Unicode escape sequence \uXXXX or \u{XXXX}
+				escStart := l.readPosition
 				if l.peekChar() == '{' {
-					// \u{XXXX} format
 					l.readChar() // consume '{'
-					raw.WriteByte('{')
-					hexStr := ""
-					// Peek-before-consume to avoid eating template terminators
-					for l.peekChar() != '}' && l.peekChar() != 0 && l.peekChar() != '`' && l.peekChar() != '$' && len(hexStr) < 8 && isHexDigit(l.peekChar()) {
-						l.readChar()
-						hexStr += charString(l.ch)
-						raw.WriteByte(l.ch)
-					}
-					if l.peekChar() == '}' && len(hexStr) > 0 {
-						l.readChar() // consume '}'
-						raw.WriteByte('}')
-						if codePoint, err := strconv.ParseInt(hexStr, 16, 32); err == nil && codePoint <= 0x10FFFF {
-							if codePoint >= 0xD800 && codePoint <= 0xDFFF {
-								// WTF-8 encoding for surrogates
-								b1 := byte(0xE0 | ((codePoint >> 12) & 0x0F))
-								b2 := byte(0x80 | ((codePoint >> 6) & 0x3F))
-								b3 := byte(0x80 | (codePoint & 0x3F))
-								cooked.WriteByte(b1)
-								cooked.WriteByte(b2)
-								cooked.WriteByte(b3)
-							} else {
-								cooked.WriteRune(rune(codePoint))
-							}
-						} else {
-							// Invalid code point (out of range) - cooked is undefined
-							hasInvalidEscape = true
-						}
+					if cp, ok := l.readUnicodeBraceEscape(); ok {
+						appendCodePoint(&cooked, int(cp))
 					} else {
-						// Invalid escape (no closing brace or empty) - cooked is undefined
 						hasInvalidEscape = true
 					}
-				} else if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-					// \uXXXX format
-					hexStr := ""
-					for i := 0; i < 4; i++ {
-						if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-							l.readChar()
-							hexStr += charString(l.ch)
-							raw.WriteByte(l.ch)
-						} else {
-							break
-						}
-					}
-					if len(hexStr) == 4 {
-						if codePoint, err := strconv.ParseInt(hexStr, 16, 32); err == nil {
-							if codePoint >= 0xD800 && codePoint <= 0xDFFF {
-								// WTF-8 encoding for surrogates
-								b1 := byte(0xE0 | ((codePoint >> 12) & 0x0F))
-								b2 := byte(0x80 | ((codePoint >> 6) & 0x3F))
-								b3 := byte(0x80 | (codePoint & 0x3F))
-								cooked.WriteByte(b1)
-								cooked.WriteByte(b2)
-								cooked.WriteByte(b3)
-							} else {
-								cooked.WriteRune(rune(codePoint))
-							}
-						}
-					} else {
-						// Incomplete escape - cooked is undefined
-						hasInvalidEscape = true
-					}
+				} else if cp, ok := l.readHexEscapeDigits(4); ok {
+					appendCodePoint(&cooked, cp)
 				} else {
-					// Not followed by hex digit or brace - cooked is undefined
 					hasInvalidEscape = true
 				}
+				raw.WriteString(l.input[escStart : l.position+1])
 			case 'x':
-				// Hex escape sequence \xXX
-				if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-					hexStr := ""
-					for i := 0; i < 2; i++ {
-						if l.peekChar() != 0 && isHexDigit(l.peekChar()) {
-							l.readChar()
-							hexStr += charString(l.ch)
-							raw.WriteByte(l.ch)
-						} else {
-							break
-						}
-					}
-					if len(hexStr) == 2 {
-						if val, err := strconv.ParseUint(hexStr, 16, 32); err == nil && val <= 255 {
-							cooked.WriteByte(byte(val))
-						}
-					} else {
-						// Incomplete escape - cooked is undefined
-						hasInvalidEscape = true
-					}
+				// Hex escape sequence \xXX (a code point, U+0000-U+00FF; see paserati#425)
+				escStart := l.readPosition
+				if cp, ok := l.readHexEscapeDigits(2); ok {
+					cooked.WriteRune(rune(cp))
 				} else {
-					// Not followed by hex digit - cooked is undefined
 					hasInvalidEscape = true
 				}
+				raw.WriteString(l.input[escStart : l.position+1])
 			case '\n':
 				// Line continuation: backslash + LF
 				// Cooked: empty (continuation)
@@ -3132,9 +3242,10 @@ func (l *Lexer) readTemplateString(startLine, startCol, startPos int) Token {
 	// If there was an invalid escape, the cooked value should be undefined (for tagged templates)
 	return Token{
 		Type:              TEMPLATE_STRING,
-		Literal:           cooked.String(),
+		Literal:           wtf8.JoinSurrogatePairs(cooked.String()),
 		RawLiteral:        raw.String(),
 		CookedIsUndefined: hasInvalidEscape,
+		TemplateDiags:     l.takeDiags(),
 		Line:              startLine,
 		Column:            startCol,
 		StartPos:          startPos,

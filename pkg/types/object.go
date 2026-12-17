@@ -2,14 +2,59 @@ package types
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode"
 )
 
 // stringifyVisited tracks types being stringified to prevent infinite recursion
 // in self-referencing types (e.g., interface Foo { next(): Foo; })
 var stringifyVisited sync.Map
 var objectEqualsVisited sync.Map
+
+// objectPair keys objectEqualsVisited (a comparable struct, not a formatted
+// string: Equals is hot in union de-duplication).
+type objectPair struct{ a, b *ObjectType }
+
+// equalsState is one outermost comparison's memo: the object pairs proved
+// equal so far, in proof order. Without it, comparing two large mutually
+// recursive graphs (playwright's BrowserContext against a `this`-rebound copy
+// of it) re-proves every pair once per path that reaches it: exponential.
+// A pair proved while an enclosing pair was still assumed equal holds only
+// if that one does, so a failing pair drops what was proved under it (like
+// TypeScript's maybe-keys); the memo is dropped when the outermost call
+// returns, since object types are still filled in between comparisons. It is
+// passed down rather than kept in a package variable, since independent
+// checkers may run on separate goroutines.
+type equalsState struct {
+	proved map[objectPair]bool
+	log    []objectPair
+	// depth counts the object comparisons in progress. An infinitely
+	// expanding instantiation (interface L<T> { next: L<L<T>> }) makes
+	// fresh objects at every level, which the visited pairs cannot catch;
+	// past maxEqualsDepth they are assumed equal, like tsc's deeply nested
+	// types relate as Maybe.
+	depth int
+}
+
+const maxEqualsDepth = 50
+
+// stateEqualer is a type whose Equals passes an equalsState on to the types
+// it contains. A type without it starts a fresh memo below itself, which
+// costs only memoization: cycles are still caught by objectEqualsVisited.
+type stateEqualer interface {
+	equalsIn(other Type, s *equalsState) bool
+}
+
+// equalsIn compares a and b within the comparison s (nil: a new one).
+func equalsIn(a, b Type, s *equalsState) bool {
+	if se, ok := a.(stateEqualer); ok {
+		return se.equalsIn(b, s)
+	}
+	return a.Equals(b)
+}
 
 // --- Function/Object Signatures ---
 
@@ -22,56 +67,132 @@ type Signature struct {
 	OptionalParams    []bool // Tracks which parameters are optional
 	IsVariadic        bool   // Indicates if the function accepts variable arguments
 	RestParameterType Type   // Type of the rest parameter (...args), if present
+	// ThisType is the declared type of an explicit `this` parameter. It
+	// constrains the receiver, not the arguments, so it is not a parameter.
+	ThisType Type
+	// StrictVariance marks a signature whose declaration is not a method, so
+	// that with strictFunctionTypes its parameters are compared
+	// contravariantly (TypeScript keys this off the target's declaration kind).
+	StrictVariance bool
+	// OuterSubstitution is the substitution that instantiated this member
+	// signature of a generic type when its own type parameters' constraints
+	// mention the type's parameters: a call substitutes them by it.
+	OuterSubstitution map[string]Type
+	// IsAbstract marks the construct signature of an abstract class or an
+	// `abstract new (...) => T` type: it cannot be called with `new`, nor
+	// stand in for a construct signature that is not abstract.
+	IsAbstract bool
+
+	// WrittenParams marks the signature of a function expression whose
+	// parameters are all annotated: tsc prints those annotations as written,
+	// so an optional parameter shows no added `| undefined`.
+	WrittenParams bool
+
+	// erased caches eraseSignatureTypeParams(erasedOf); it is valid only
+	// while erasedOf is this signature.
+	erased, erasedOf *Signature
 }
 
 func (sig *Signature) String() string {
-	var params strings.Builder
-	params.WriteString("(")
+	return sig.format(true)
+}
+
+// MemberString prints sig as a member of an object type literal does:
+// `<T>(x: T): R`.
+func (sig *Signature) MemberString() string {
+	return sig.format(false)
+}
+
+// paramName is the name parameter i prints with; ParameterNames carries the
+// rest parameter's name after the others'.
+func (sig *Signature) paramName(i int, rest bool) string {
+	if i < len(sig.ParameterNames) && sig.ParameterNames[i] != "" {
+		return sig.ParameterNames[i]
+	}
+	if rest {
+		return "args"
+	}
+	return fmt.Sprintf("arg%d", i)
+}
+
+// format prints sig as tsc's typeToString does: as a function type
+// `<T>(x: T, y?: U, ...rest: V[]) => R` (arrow) or as a call signature
+// member `<T>(x: T): R`.
+func (sig *Signature) format(arrow bool) string {
+	var b strings.Builder
+	if len(sig.TypeParameters) > 0 {
+		b.WriteString("<")
+		for i, tp := range sig.TypeParameters {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(tp.String())
+		}
+		b.WriteString(">")
+	}
+	b.WriteString("(")
+	first := true
+	sep := func() {
+		if !first {
+			b.WriteString(", ")
+		}
+		first = false
+	}
+	typeStr := func(t Type) string {
+		if t == nil {
+			return "any"
+		}
+		return t.String()
+	}
+	if sig.ThisType != nil {
+		sep()
+		b.WriteString("this: ")
+		b.WriteString(typeStr(sig.ThisType))
+	}
 	numParams := len(sig.ParameterTypes)
 	for i, p := range sig.ParameterTypes {
-		if sig.IsVariadic && i == numParams-1 {
-			params.WriteString("...")
-			if p != nil {
-				params.WriteString(p.String())
-			} else {
-				params.WriteString("<nil>")
-			}
+		sep()
+		if sig.IsVariadic && sig.RestParameterType == nil && i == numParams-1 {
+			b.WriteString("...")
+			b.WriteString(sig.paramName(i, true))
 		} else {
-			if p != nil {
-				params.WriteString(p.String())
-			} else {
-				params.WriteString("<nil>")
-			}
-			// Add optional marker if this parameter is optional
+			b.WriteString(sig.paramName(i, false))
 			if i < len(sig.OptionalParams) && sig.OptionalParams[i] {
-				params.WriteString("?")
+				b.WriteString("?")
+				if !sig.WrittenParams {
+					p = OptionalDisplayType(p)
+				}
 			}
 		}
-		if i < numParams-1 {
-			params.WriteString(", ")
-		}
+		b.WriteString(": ")
+		b.WriteString(typeStr(p))
 	}
-
-	// Add rest parameter if present
 	if sig.RestParameterType != nil {
-		if numParams > 0 {
-			params.WriteString(", ")
-		}
-		params.WriteString("...")
-		params.WriteString(sig.RestParameterType.String())
+		sep()
+		b.WriteString("...")
+		b.WriteString(sig.paramName(numParams, true))
+		b.WriteString(": ")
+		b.WriteString(sig.RestParameterType.String())
 	}
-
-	params.WriteString(")")
-
-	retTypeStr := "void"
+	b.WriteString(")")
+	if arrow {
+		b.WriteString(" => ")
+	} else {
+		b.WriteString(": ")
+	}
 	if sig.ReturnType != nil {
-		retTypeStr = sig.ReturnType.String()
+		b.WriteString(sig.ReturnType.String())
+	} else {
+		b.WriteString("void")
 	}
-
-	return fmt.Sprintf("%s => %s", params.String(), retTypeStr)
+	return b.String()
 }
 
 func (sig *Signature) Equals(other *Signature) bool {
+	return sig.equalsIn(other, nil)
+}
+
+func (sig *Signature) equalsIn(other *Signature, s *equalsState) bool {
 	if sig == nil || other == nil {
 		return sig == other
 	}
@@ -95,7 +216,7 @@ func (sig *Signature) Equals(other *Signature) bool {
 		if (p1 == nil) != (p2 == nil) {
 			return false
 		}
-		if p1 != nil && !p1.Equals(p2) {
+		if p1 != nil && !equalsIn(p1, p2, s) {
 			return false
 		}
 	}
@@ -111,7 +232,7 @@ func (sig *Signature) Equals(other *Signature) bool {
 	if (sig.RestParameterType == nil) != (other.RestParameterType == nil) {
 		return false
 	}
-	if sig.RestParameterType != nil && !sig.RestParameterType.Equals(other.RestParameterType) {
+	if sig.RestParameterType != nil && !equalsIn(sig.RestParameterType, other.RestParameterType, s) {
 		return false
 	}
 
@@ -119,7 +240,7 @@ func (sig *Signature) Equals(other *Signature) bool {
 	if (sig.ReturnType == nil) != (other.ReturnType == nil) {
 		return false
 	}
-	if sig.ReturnType != nil && !sig.ReturnType.Equals(other.ReturnType) {
+	if sig.ReturnType != nil && !equalsIn(sig.ReturnType, other.ReturnType, s) {
 		return false
 	}
 	return true
@@ -132,11 +253,24 @@ func (sig *Signature) Equals(other *Signature) bool {
 type IndexSignature struct {
 	KeyType   Type // The type of the key (e.g., string, number, symbol)
 	ValueType Type // The type of the value
+	Readonly  bool // `readonly [k: K]: V` only permits reading
+	// ParamName is the declared key parameter's name (`key` in
+	// `[key: string]: V`), for printing; "" prints as tsc's default `x`.
+	ParamName string
 
 	// For mapped types: [P in K]: V
 	IsMapped       bool   // Whether this is a mapped type pattern
 	TypeParameter  string // The type parameter name (e.g., "P" in [P in K])
 	ConstraintType Type   // The constraint type (e.g., K in [P in K])
+
+	// Synthetic marks a signature the checker invents for a dynamic computed
+	// property name; it is not a declared index signature.
+	Synthetic bool
+
+	// Permissive marks a signature Paserati's lib adds where tsc's lib
+	// declares none (Error's `[key: string]: any`, so `err.code` checks).
+	// Diagnostics tsc would key off a declared index signature skip it.
+	Permissive bool
 }
 
 func (is *IndexSignature) String() string {
@@ -153,7 +287,7 @@ func (is *IndexSignature) String() string {
 		return fmt.Sprintf("[%s in %s]: %s", is.TypeParameter, constraintStr, valueStr)
 	}
 
-	// Regular index signature: [key: string]: Type
+	// Regular index signature, as tsc prints it: `readonly [x: string]: T`.
 	keyStr := "unknown"
 	if is.KeyType != nil {
 		keyStr = is.KeyType.String()
@@ -162,10 +296,22 @@ func (is *IndexSignature) String() string {
 	if is.ValueType != nil {
 		valueStr = is.ValueType.String()
 	}
-	return fmt.Sprintf("[key: %s]: %s", keyStr, valueStr)
+	name := is.ParamName
+	if name == "" {
+		name = "x"
+	}
+	prefix := ""
+	if is.Readonly {
+		prefix = "readonly "
+	}
+	return fmt.Sprintf("%s[%s: %s]: %s", prefix, name, keyStr, valueStr)
 }
 
 func (is *IndexSignature) Equals(other *IndexSignature) bool {
+	return is.equalsIn(other, nil)
+}
+
+func (is *IndexSignature) equalsIn(other *IndexSignature, s *equalsState) bool {
 	if is == nil || other == nil {
 		return is == other
 	}
@@ -180,12 +326,12 @@ func (is *IndexSignature) Equals(other *IndexSignature) bool {
 		if is.TypeParameter != other.TypeParameter {
 			return false
 		}
-		if !is.ConstraintType.Equals(other.ConstraintType) {
+		if !equalsIn(is.ConstraintType, other.ConstraintType, s) {
 			return false
 		}
 	} else {
 		// For regular index signatures, compare key type
-		if !is.KeyType.Equals(other.KeyType) {
+		if !equalsIn(is.KeyType, other.KeyType, s) {
 			return false
 		}
 	}
@@ -195,10 +341,71 @@ func (is *IndexSignature) Equals(other *IndexSignature) bool {
 
 // ObjectType represents the type of an object literal or interface.
 type ObjectType struct {
+	// Pending marks a class type registered before its declaration is
+	// checked; the declaration fills this object in place. Substitution keeps
+	// the reference instead of copying it (a copy would stay empty).
+	Pending bool
+
+	// Instantiates is the generic this object instantiates with GenericArgs,
+	// when the checker made it by instantiation. Substituting into the
+	// object re-instantiates the generic with substituted arguments instead
+	// of copying every member.
+	Instantiates *GenericType
+
+	// ClosedInstance marks an instantiation of a generic whose body names no
+	// type parameter but its own: its members are the body's with those
+	// replaced by GenericArgs, so only GenericArgs can mention an outer type
+	// parameter. Walks looking for type parameters stop at its arguments,
+	// like tsc's at a type reference's: a generic naming itself with growing
+	// arguments (`next(): Grow<Wrap<T>>`) has no last instantiation.
+	ClosedInstance bool
+
+	// JSLiteral marks the type of an object literal in a JavaScript file
+	// (tsc's ObjectFlags.JSLiteral): without noImplicitAny, reading a
+	// property it does not have is any, not an error.
+	JSLiteral bool
+
 	// Using a map for simplicity now. Consider ordered map or slice for stability.
 	Properties         map[string]Type
 	OptionalProperties map[string]bool // Tracks which properties are optional
 	ReadOnlyProperties map[string]bool // Tracks which properties are readonly
+
+	// PropertyOrder records the order own properties were first added in.
+	// Write through SetProperty to keep it in step with Properties; code
+	// that fills the map directly still works, those names are listed last.
+	PropertyOrder []string
+
+	// PropertyDocs holds the JSDoc comment of each documented own property
+	// (delimiters stripped, tags left in the text). Read it with PropertyDoc.
+	PropertyDocs map[string]string
+
+	// DisplayName, when set, is how the type prints: `X` for a declared
+	// class's instance type, `typeof X` for its constructor value. Clones made
+	// by substitution do not carry it, so instantiations print structurally.
+	DisplayName string
+
+	// LibName is the name of the lib interface a builtin type stands for
+	// (`Date`, `SymbolConstructor`), which it prints as when it has no
+	// DisplayName. Unlike DisplayName it means nothing but its printing.
+	LibName string
+
+	// Alias is the type alias whose instantiation this object is (a mapped
+	// type expanded for concrete keys: `Required<Foo>`), printed as such.
+	Alias *AliasRef
+
+	// IsFunctionInterface marks the global Function interface, to which
+	// every function type is assignable.
+	IsFunctionInterface bool
+
+	// GenericName and GenericArgs name an instance of a declared generic
+	// class: `Box<string>`. The declared type carries the class's own type
+	// parameters as arguments; substitution maps them to the instantiation's.
+	GenericName string
+	GenericArgs []Type
+
+	// Doc is the JSDoc comment of the declaration that introduced this type
+	// (an interface or class), delimiters stripped.
+	Doc string
 
 	// NEW: Unified callable/constructor support
 	CallSignatures      []*Signature // Object call signatures: obj(args)
@@ -210,6 +417,17 @@ type ObjectType struct {
 
 	// Index signatures for dynamic property access
 	IndexSignatures []*IndexSignature // Index signatures like [key: string]: Type
+
+	// IsInterface marks the type of an interface declaration. Interfaces do
+	// not get an implicit index signature (unlike type literals and object
+	// literal types), which matters when relating them to index signatures.
+	IsInterface bool
+
+	// lazy, when set, fills in the members on first access (see Materialize):
+	// lazySource's, substituted with lazySubstitution.
+	lazy             func(*ObjectType)
+	lazySource       *ObjectType
+	lazySubstitution map[string]Type
 
 	// IsReflectIntrinsic marks this as a compile-time type reflection intrinsic
 	// When the checker sees a call to a function with this flag, it resolves the type argument
@@ -225,55 +443,133 @@ func (ot *ObjectType) String() string {
 	}
 	defer stringifyVisited.Delete(ptr)
 
-	// If this is a pure function (callable with no properties), show it as a function signature
-	if ot.IsPureFunction() && len(ot.CallSignatures) == 1 {
-		return ot.CallSignatures[0].String()
+	// Declared classes print by name, as tsc does.
+	if ot.DisplayName != "" {
+		return ot.DisplayName
+	}
+	if ot.GenericName != "" && len(ot.GenericArgs) > 0 {
+		args := make([]string, len(ot.GenericArgs))
+		for i, a := range ot.GenericArgs {
+			args[i] = a.String()
+		}
+		return ot.GenericName + "<" + strings.Join(args, ", ") + ">"
+	}
+	if ot.LibName != "" {
+		return ot.LibName
+	}
+	if ot.Alias != nil {
+		return ot.Alias.String()
 	}
 
-	// If this is a pure constructor, show it as a constructor signature
-	if len(ot.Properties) == 0 && len(ot.CallSignatures) == 0 && len(ot.ConstructSignatures) == 1 {
-		return fmt.Sprintf("new %s", ot.ConstructSignatures[0].String())
+	// A lone call or construct signature prints as a function or
+	// constructor type, as tsc does.
+	if len(ot.Props()) == 0 && len(ot.IndexSigs()) == 0 {
+		if len(ot.CallSigs()) == 1 && len(ot.ConstructSigs()) == 0 {
+			return ot.CallSigs()[0].String()
+		}
+		if len(ot.CallSigs()) == 0 && len(ot.ConstructSigs()) == 1 {
+			sig := ot.ConstructSigs()[0]
+			if sig.IsAbstract {
+				return "abstract new " + sig.String()
+			}
+			return "new " + sig.String()
+		}
 	}
 
-	// Build object type representation
-	var parts []string
-
-	// Add call signatures
-	for _, sig := range ot.CallSignatures {
-		parts = append(parts, sig.String())
+	// An object type literal, as tsc prints it: call signatures, construct
+	// signatures, index signatures, then properties, each ended by `;`.
+	var b strings.Builder
+	b.WriteString("{")
+	member := func(text string) {
+		b.WriteString(" ")
+		b.WriteString(text)
+		b.WriteString(";")
 	}
-
-	// Add constructor signatures
-	for _, sig := range ot.ConstructSignatures {
-		parts = append(parts, fmt.Sprintf("new %s", sig.String()))
+	for _, sig := range ot.CallSigs() {
+		member(sig.MemberString())
 	}
-
-	// Add properties
-	for name, typ := range ot.Properties {
+	for _, sig := range ot.ConstructSigs() {
+		member("new " + sig.MemberString())
+	}
+	for _, indexSig := range ot.IndexSigs() {
+		member(indexSig.String())
+	}
+	for _, name := range ot.PropertyNames() {
+		typ := ot.Props()[name]
 		typStr := "<nil>"
 		if typ != nil {
 			typStr = typ.String()
 		}
-		optional := ""
-		if ot.OptionalProperties != nil && ot.OptionalProperties[name] {
-			optional = "?"
+		var m strings.Builder
+		if ot.ReadOnlyProps() != nil && ot.ReadOnlyProps()[name] {
+			m.WriteString("readonly ")
 		}
-		parts = append(parts, fmt.Sprintf("%s%s: %s", name, optional, typStr))
+		m.WriteString(PropertyNameText(name))
+		if ot.OptionalProps() != nil && ot.OptionalProps()[name] {
+			m.WriteString("?")
+			if typ != nil {
+				typStr = OptionalDisplayType(typ).String()
+			}
+		}
+		m.WriteString(": ")
+		m.WriteString(typStr)
+		member(m.String())
 	}
-
-	// Add index signatures
-	for _, indexSig := range ot.IndexSignatures {
-		parts = append(parts, indexSig.String())
+	if b.Len() == 1 {
+		return "{}"
 	}
+	b.WriteString(" }")
+	return b.String()
+}
 
-	if len(parts) == 0 {
-		return "{ }"
+// PropertyNameText is how a property key prints in a type: an identifier or
+// numeric name as written, a well-known symbol as `[Symbol.iterator]`, any
+// other name quoted.
+func PropertyNameText(name string) string {
+	switch {
+	case name == "__COMPUTED_PROPERTY__":
+		return "[Symbol.iterator]"
+	case strings.HasPrefix(name, "@@symbol:"):
+		return "[Symbol." + strings.TrimPrefix(name, "@@symbol:") + "]"
+	case isIdentifierName(name) || isCanonicalNumberName(name):
+		return name
+	case strings.HasPrefix(name, "#") && isIdentifierName(name[1:]):
+		return name
 	}
+	return strconv.Quote(name)
+}
 
-	return fmt.Sprintf("{ %s }", strings.Join(parts, "; "))
+func isIdentifierName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if r == '_' || r == '$' || unicode.IsLetter(r) || (i > 0 && unicode.IsDigit(r)) || (i > 0 && (r == '\u200c' || r == '\u200d')) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isCanonicalNumberName reports a name that is the canonical text of a non-negative
+// number (`0`, `1.5`), which tsc prints unquoted.
+func isCanonicalNumberName(s string) bool {
+	if s == "" {
+		return false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || f < 0 || s[0] == '+' || s[0] == '.' {
+		return false
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64) == s
 }
 func (ot *ObjectType) typeNode() {}
 func (ot *ObjectType) Equals(other Type) bool {
+	return ot.equalsIn(other, nil)
+}
+
+func (ot *ObjectType) equalsIn(other Type, s *equalsState) bool {
 	otherOt, ok := other.(*ObjectType)
 	if !ok {
 		return false // Not an ObjectType
@@ -287,68 +583,112 @@ func (ot *ObjectType) Equals(other Type) bool {
 		return true
 	}
 
-	pairKey := fmt.Sprintf("%p:%p", ot, otherOt)
+	if ot.ClosedInstance && otherOt.ClosedInstance && ot.Instantiates == otherOt.Instantiates &&
+		len(ot.GenericArgs) == len(otherOt.GenericArgs) {
+		// Their members are one generic's with these arguments: comparing
+		// them member by member follows `next(): Grow<Wrap<T>>` forever.
+		for i, a := range ot.GenericArgs {
+			if a != otherOt.GenericArgs[i] && !equalsIn(a, otherOt.GenericArgs[i], s) {
+				return false
+			}
+		}
+		return true
+	}
+
+	pairKey := objectPair{ot, otherOt}
+	if s != nil && s.proved[pairKey] {
+		return true
+	}
 	if _, visited := objectEqualsVisited.LoadOrStore(pairKey, true); visited {
 		return true
 	}
 	defer objectEqualsVisited.Delete(pairKey)
 
+	if s == nil {
+		// The outermost comparison: its memo dies with it.
+		return ot.structurallyEquals(otherOt, &equalsState{})
+	}
+	if s.depth >= maxEqualsDepth {
+		return true
+	}
+	s.depth++
+	logLen := len(s.log)
+	equal := ot.structurallyEquals(otherOt, s)
+	s.depth--
+	if equal {
+		if s.proved == nil {
+			s.proved = make(map[objectPair]bool)
+		}
+		s.proved[pairKey] = true
+		s.log = append(s.log, pairKey)
+	} else {
+		for _, proved := range s.log[logLen:] {
+			delete(s.proved, proved)
+		}
+		s.log = s.log[:logLen]
+	}
+	return equal
+}
+
+// structurallyEquals compares members, signatures, bases, class metadata and
+// index signatures; Equals handles identity, cycles and memoization.
+func (ot *ObjectType) structurallyEquals(otherOt *ObjectType, s *equalsState) bool {
 	// Check properties
-	if len(ot.Properties) != len(otherOt.Properties) {
+	if len(ot.Props()) != len(otherOt.Props()) {
 		return false // Different number of properties
 	}
-	for key, t1 := range ot.Properties {
-		t2, exists := otherOt.Properties[key]
+	for key, t1 := range ot.Props() {
+		t2, exists := otherOt.Props()[key]
 		if !exists {
 			return false // Key missing in other object
 		}
 		if (t1 == nil) != (t2 == nil) {
 			return false
 		} // One type is nil, the other isn't
-		if t1 != nil && !t1.Equals(t2) {
+		if t1 != nil && !equalsIn(t1, t2, s) {
 			return false // Property types are not equal
 		}
 
 		// Check optional property flags
-		optional1 := ot.OptionalProperties != nil && ot.OptionalProperties[key]
-		optional2 := otherOt.OptionalProperties != nil && otherOt.OptionalProperties[key]
+		optional1 := ot.OptionalProps() != nil && ot.OptionalProps()[key]
+		optional2 := otherOt.OptionalProps() != nil && otherOt.OptionalProps()[key]
 		if optional1 != optional2 {
 			return false // Optionality mismatch
 		}
 	}
 
 	// Check call signatures
-	if len(ot.CallSignatures) != len(otherOt.CallSignatures) {
+	if len(ot.CallSigs()) != len(otherOt.CallSigs()) {
 		return false
 	}
-	for i, sig1 := range ot.CallSignatures {
-		sig2 := otherOt.CallSignatures[i]
-		if !sig1.Equals(sig2) {
+	for i, sig1 := range ot.CallSigs() {
+		sig2 := otherOt.CallSigs()[i]
+		if !sig1.equalsIn(sig2, s) {
 			return false
 		}
 	}
 
 	// Check constructor signatures
-	if len(ot.ConstructSignatures) != len(otherOt.ConstructSignatures) {
+	if len(ot.ConstructSigs()) != len(otherOt.ConstructSigs()) {
 		return false
 	}
-	for i, sig1 := range ot.ConstructSignatures {
-		sig2 := otherOt.ConstructSignatures[i]
-		if !sig1.Equals(sig2) {
+	for i, sig1 := range ot.ConstructSigs() {
+		sig2 := otherOt.ConstructSigs()[i]
+		if !sig1.equalsIn(sig2, s) {
 			return false
 		}
 	}
 
 	// Check base types
-	if len(ot.BaseTypes) != len(otherOt.BaseTypes) {
+	if len(ot.Bases()) != len(otherOt.Bases()) {
 		return false
 	}
-	for i, base1 := range ot.BaseTypes {
-		base2 := otherOt.BaseTypes[i]
+	for i, base1 := range ot.Bases() {
+		base2 := otherOt.Bases()[i]
 		if (base1 == nil) != (base2 == nil) {
 			return false
 		}
-		if base1 != nil && !base1.Equals(base2) {
+		if base1 != nil && !equalsIn(base1, base2, s) {
 			return false
 		}
 	}
@@ -369,12 +709,12 @@ func (ot *ObjectType) Equals(other Type) bool {
 	}
 
 	// Check index signatures
-	if len(ot.IndexSignatures) != len(otherOt.IndexSignatures) {
+	if len(ot.IndexSigs()) != len(otherOt.IndexSigs()) {
 		return false
 	}
-	for i, sig1 := range ot.IndexSignatures {
-		sig2 := otherOt.IndexSignatures[i]
-		if !sig1.Equals(sig2) {
+	for i, sig1 := range ot.IndexSigs() {
+		sig2 := otherOt.IndexSigs()[i]
+		if !sig1.equalsIn(sig2, s) {
 			return false
 		}
 	}
@@ -386,7 +726,7 @@ func (ot *ObjectType) Equals(other Type) bool {
 
 // IsCallable returns true if this ObjectType has call signatures
 func (ot *ObjectType) IsCallable() bool {
-	return ot != nil && ot.CallSignatures != nil && len(ot.CallSignatures) > 0
+	return ot != nil && ot.CallSigs() != nil && len(ot.CallSigs()) > 0
 }
 
 // IsClassInstance returns true if this ObjectType represents a class instance
@@ -416,7 +756,7 @@ func (ot *ObjectType) GetMemberAccessInfo(memberName string) *MemberAccessInfo {
 		}
 
 		// Then check parent classes
-		for _, baseType := range ot.BaseTypes {
+		for _, baseType := range ot.Bases() {
 			if baseObj, ok := baseType.(*ObjectType); ok {
 				if info := baseObj.GetMemberAccessInfo(memberName); info != nil {
 					return info
@@ -436,7 +776,7 @@ func (ot *ObjectType) IsAccessibleFrom(memberName string, accessContext *AccessC
 		}
 
 		// Then check parent classes
-		for _, baseType := range ot.BaseTypes {
+		for _, baseType := range ot.Bases() {
 			if baseObj, ok := baseType.(*ObjectType); ok {
 				if baseObj.IsAccessibleFrom(memberName, accessContext) {
 					return true
@@ -452,32 +792,32 @@ func (ot *ObjectType) IsAccessibleFrom(memberName string, accessContext *AccessC
 
 // IsConstructable returns true if this ObjectType has constructor signatures
 func (ot *ObjectType) IsConstructable() bool {
-	return len(ot.ConstructSignatures) > 0
+	return len(ot.ConstructSigs()) > 0
 }
 
 // IsPureFunction returns true if this ObjectType is callable but has no properties
 // (i.e., it's a pure function)
 func (ot *ObjectType) IsPureFunction() bool {
-	return ot.IsCallable() && len(ot.Properties) == 0
+	return ot.IsCallable() && len(ot.Props()) == 0
 }
 
 // GetCallSignatures returns the call signatures of this ObjectType
 func (ot *ObjectType) GetCallSignatures() []*Signature {
-	return ot.CallSignatures
+	return ot.CallSigs()
 }
 
 // GetConstructSignatures returns the constructor signatures of this ObjectType
 func (ot *ObjectType) GetConstructSignatures() []*Signature {
-	return ot.ConstructSignatures
+	return ot.ConstructSigs()
 }
 
 // GetEffectiveProperties returns all properties including inherited ones from base types
 func (ot *ObjectType) GetEffectiveProperties() map[string]Type {
-	result := make(map[string]Type)
+	result := make(map[string]Type, len(ot.Props()))
 
 	// First, add properties from base types (in reverse order for proper precedence)
-	for i := len(ot.BaseTypes) - 1; i >= 0; i-- {
-		baseType := ot.BaseTypes[i]
+	for i := len(ot.Bases()) - 1; i >= 0; i-- {
+		baseType := resolveBaseType(ot.Bases()[i])
 		if baseObj, ok := baseType.(*ObjectType); ok {
 			baseProps := baseObj.GetEffectiveProperties()
 			for name, typ := range baseProps {
@@ -487,23 +827,44 @@ func (ot *ObjectType) GetEffectiveProperties() map[string]Type {
 	}
 
 	// Then add our own properties (these override base type properties)
-	for name, typ := range ot.Properties {
+	for name, typ := range ot.Props() {
 		result[name] = typ
 	}
 
 	return result
 }
 
+// EffectiveProperty looks up one property, own or inherited, with the same
+// precedence as GetEffectiveProperties but without building the whole map.
+func (ot *ObjectType) EffectiveProperty(name string) (Type, bool) {
+	if t, ok := ot.Props()[name]; ok {
+		return t, true
+	}
+	for _, base := range ot.Bases() {
+		if baseObj, ok := resolveBaseType(base).(*ObjectType); ok {
+			if t, ok := baseObj.EffectiveProperty(name); ok {
+				return t, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // IsPropertyOptional checks whether a property is optional, including inherited properties
 func (ot *ObjectType) IsPropertyOptional(name string) bool {
-	if ot.OptionalProperties != nil {
-		if opt, exists := ot.OptionalProperties[name]; exists {
+	if ot.OptionalProps() != nil {
+		if opt, exists := ot.OptionalProps()[name]; exists {
 			return opt
 		}
 	}
+	// A member the type declares itself replaces the inherited declaration,
+	// optionality included.
+	if _, declared := ot.Props()[name]; declared {
+		return false
+	}
 	// Check base types
-	for _, baseType := range ot.BaseTypes {
-		if baseObj, ok := baseType.(*ObjectType); ok {
+	for _, baseType := range ot.Bases() {
+		if baseObj, ok := resolveBaseType(baseType).(*ObjectType); ok {
 			if baseObj.IsPropertyOptional(name) {
 				return true
 			}
@@ -514,17 +875,20 @@ func (ot *ObjectType) IsPropertyOptional(name string) bool {
 
 // AddCallSignature adds a call signature to this ObjectType
 func (ot *ObjectType) AddCallSignature(sig *Signature) {
-	ot.CallSignatures = append(ot.CallSignatures, sig)
+	ot.Materialize()
+	ot.CallSignatures = append(ot.CallSigs(), sig)
 }
 
 // AddConstructSignature adds a constructor signature to this ObjectType
 func (ot *ObjectType) AddConstructSignature(sig *Signature) {
-	ot.ConstructSignatures = append(ot.ConstructSignatures, sig)
+	ot.Materialize()
+	ot.ConstructSignatures = append(ot.ConstructSigs(), sig)
 }
 
 // AddBaseType adds a base type for inheritance
 func (ot *ObjectType) AddBaseType(baseType Type) {
-	ot.BaseTypes = append(ot.BaseTypes, baseType)
+	ot.Materialize()
+	ot.BaseTypes = append(ot.Bases(), baseType)
 }
 
 // --- Smart Constructors/Builder Pattern ---
@@ -543,30 +907,31 @@ func NewObjectType() *ObjectType {
 
 // WithProperty adds a required property to the ObjectType and returns the same instance for chaining
 func (ot *ObjectType) WithProperty(name string, propType Type) *ObjectType {
-	ot.Properties[name] = propType
+	ot.SetProperty(name, propType)
 	return ot
 }
 
 // WithOptionalProperty adds an optional property to the ObjectType and returns the same instance for chaining
 func (ot *ObjectType) WithOptionalProperty(name string, propType Type) *ObjectType {
-	ot.Properties[name] = propType
-	ot.OptionalProperties[name] = true
+	ot.SetProperty(name, propType)
+	ot.OptionalProps()[name] = true
 	return ot
 }
 
 // WithReadOnlyProperty adds a readonly property to the ObjectType and returns the same instance for chaining
 func (ot *ObjectType) WithReadOnlyProperty(name string, propType Type) *ObjectType {
-	ot.Properties[name] = propType
-	if ot.ReadOnlyProperties == nil {
+	ot.SetProperty(name, propType)
+	if ot.ReadOnlyProps() == nil {
+		ot.Materialize()
 		ot.ReadOnlyProperties = make(map[string]bool)
 	}
-	ot.ReadOnlyProperties[name] = true
+	ot.ReadOnlyProps()[name] = true
 	return ot
 }
 
 // IsReadOnly returns whether a property is readonly
 func (ot *ObjectType) IsReadOnly(name string) bool {
-	return ot.ReadOnlyProperties != nil && ot.ReadOnlyProperties[name]
+	return ot.ReadOnlyProps() != nil && ot.ReadOnlyProps()[name]
 }
 
 // WithVariadicProperty adds a variadic method property to the ObjectType and returns the same instance for chaining
@@ -577,12 +942,17 @@ func (ot *ObjectType) WithVariadicProperty(name string, paramTypes []Type, retur
 
 // WithCallSignature adds a call signature to the ObjectType and returns the same instance for chaining
 func (ot *ObjectType) WithCallSignature(sig *Signature) *ObjectType {
-	ot.CallSignatures = append(ot.CallSignatures, sig)
+	ot.Materialize()
+	ot.CallSignatures = append(ot.CallSigs(), sig)
 	return ot
 }
 
 // WithSimpleCallSignature adds a simple call signature (params->return) and returns the same instance for chaining
 func (ot *ObjectType) WithSimpleCallSignature(paramTypes []Type, returnType Type) *ObjectType {
+	if prev := extendableSimpleSignature(ot.CallSigs(), paramTypes, returnType); prev != nil {
+		extendWithOptionalParams(prev, paramTypes)
+		return ot
+	}
 	sig := &Signature{
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
@@ -591,6 +961,39 @@ func (ot *ObjectType) WithSimpleCallSignature(paramTypes []Type, returnType Type
 		RestParameterType: nil,
 	}
 	return ot.WithCallSignature(sig)
+}
+
+// extendableSimpleSignature returns the last of sigs when paramTypes extends
+// its parameters with the same return type: builtins write `f()`, `f(a)`,
+// `f(a, b)` for what tsc's lib declares as one signature with optional
+// trailing parameters, which (unlike the overloads) also accepts undefined.
+func extendableSimpleSignature(sigs []*Signature, paramTypes []Type, returnType Type) *Signature {
+	if len(sigs) == 0 {
+		return nil
+	}
+	prev := sigs[len(sigs)-1]
+	if prev.IsVariadic || len(prev.TypeParameters) > 0 || prev.ThisType != nil || len(paramTypes) <= len(prev.ParameterTypes) {
+		return nil
+	}
+	if prev.ReturnType != returnType && (prev.ReturnType == nil || returnType == nil || !prev.ReturnType.Equals(returnType)) {
+		return nil
+	}
+	for i, p := range prev.ParameterTypes {
+		if p != paramTypes[i] && (p == nil || paramTypes[i] == nil || !p.Equals(paramTypes[i])) {
+			return nil
+		}
+	}
+	return prev
+}
+
+func extendWithOptionalParams(sig *Signature, paramTypes []Type) {
+	optional := make([]bool, len(paramTypes))
+	copy(optional, sig.OptionalParams)
+	for i := len(sig.ParameterTypes); i < len(paramTypes); i++ {
+		optional[i] = true
+	}
+	sig.ParameterTypes = append(append([]Type(nil), sig.ParameterTypes...), paramTypes[len(sig.ParameterTypes):]...)
+	sig.OptionalParams = optional
 }
 
 // WithVariadicCallSignature adds a variadic call signature and returns the same instance for chaining
@@ -607,12 +1010,17 @@ func (ot *ObjectType) WithVariadicCallSignature(paramTypes []Type, returnType Ty
 
 // WithConstructSignature adds a constructor signature to the ObjectType and returns the same instance for chaining
 func (ot *ObjectType) WithConstructSignature(sig *Signature) *ObjectType {
-	ot.ConstructSignatures = append(ot.ConstructSignatures, sig)
+	ot.Materialize()
+	ot.ConstructSignatures = append(ot.ConstructSigs(), sig)
 	return ot
 }
 
 // WithSimpleConstructSignature adds a simple constructor signature and returns the same instance for chaining
 func (ot *ObjectType) WithSimpleConstructSignature(paramTypes []Type, returnType Type) *ObjectType {
+	if prev := extendableSimpleSignature(ot.ConstructSigs(), paramTypes, returnType); prev != nil {
+		extendWithOptionalParams(prev, paramTypes)
+		return ot
+	}
 	sig := &Signature{
 		ParameterTypes:    paramTypes,
 		ReturnType:        returnType,
@@ -625,7 +1033,8 @@ func (ot *ObjectType) WithSimpleConstructSignature(paramTypes []Type, returnType
 
 // Inherits adds a base type for inheritance and returns the same instance for chaining
 func (ot *ObjectType) Inherits(baseType Type) *ObjectType {
-	ot.BaseTypes = append(ot.BaseTypes, baseType)
+	ot.Materialize()
+	ot.BaseTypes = append(ot.Bases(), baseType)
 	return ot
 }
 
@@ -644,13 +1053,32 @@ func (ot *ObjectType) AsClassConstructor(className string) *ObjectType {
 // WithClassMember adds a class member with access control information
 func (ot *ObjectType) WithClassMember(memberName string, memberType Type, accessLevel AccessModifier, isStatic, isReadonly bool) *ObjectType {
 	// Add the property to the type
-	ot.Properties[memberName] = memberType
+	ot.SetProperty(memberName, memberType)
+	if isReadonly {
+		if ot.ReadOnlyProps() == nil {
+			ot.Materialize()
+			ot.ReadOnlyProperties = make(map[string]bool)
+		}
+		ot.ReadOnlyProps()[memberName] = true
+	}
 
 	// Add access control metadata
 	if ot.ClassMeta != nil {
 		ot.ClassMeta.AddMember(memberName, accessLevel, isStatic, isReadonly)
 	}
 
+	return ot
+}
+
+// WithClassMethod adds a class method: a member declared as a method, which
+// (unlike a property) may be read through super before ES2015.
+func (ot *ObjectType) WithClassMethod(memberName string, memberType Type, accessLevel AccessModifier, isStatic, isReadonly bool) *ObjectType {
+	ot.WithClassMember(memberName, memberType, accessLevel, isStatic, isReadonly)
+	if ot.ClassMeta != nil {
+		if info := ot.ClassMeta.GetMemberAccess(memberName); info != nil {
+			info.IsMethod = true
+		}
+	}
 	return ot
 }
 
@@ -803,4 +1231,42 @@ func NewClassInstanceType(className string) *ObjectType {
 // NewClassConstructorType creates an ObjectType representing a class constructor
 func NewClassConstructorType(className string, sig *Signature) *ObjectType {
 	return NewObjectType().AsClassConstructor(className).WithConstructSignature(sig)
+}
+
+// resolveBaseType turns an instantiated generic base (class C<T>) into its
+// concrete object type so that inherited members can be read.
+func resolveBaseType(t Type) Type {
+	if inst, ok := t.(*InstantiatedType); ok {
+		if sub := inst.Substitute(); sub != nil {
+			return sub
+		}
+	}
+	return t
+}
+
+// printOptionalUndefined is whether an optional member prints with
+// `| undefined` added (tsc does under strictNullChecks, where the member's
+// type includes it). The checker sets it from its options.
+var printOptionalUndefined atomic.Bool
+
+func init() { printOptionalUndefined.Store(true) }
+
+// SetPrintOptionalUndefined sets whether optional properties and parameters
+// print with `| undefined`, as under strictNullChecks.
+func SetPrintOptionalUndefined(on bool) { printOptionalUndefined.Store(on) }
+
+// OptionalDisplayType is the type an optional member of type t shows: with
+// undefined added under strictNullChecks.
+func OptionalDisplayType(t Type) Type {
+	if t == nil || !printOptionalUndefined.Load() || t == Any || t == Unknown || t == Undefined {
+		return t
+	}
+	if u, ok := t.(*UnionType); ok {
+		for _, m := range u.Types {
+			if m == Undefined {
+				return t
+			}
+		}
+	}
+	return NewUnionType(t, Undefined)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/nooga/paserati/pkg/lexer"
 	"github.com/nooga/paserati/pkg/modules"
 	"github.com/nooga/paserati/pkg/parser"
+	"github.com/nooga/paserati/pkg/source"
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
 )
@@ -60,78 +61,29 @@ func getExportSpecName(expr parser.Expression) string {
 	return ""
 }
 
+// The pattern-name enumeration below lives in pkg/parser
+// (parser.CollectPatternNames and friends) - it is a pure AST query, and the
+// checker needs the same answer for module export registration. These are thin
+// aliases kept so the existing call sites read unchanged.
+
 // collectDestructuringNames extracts variable names from object destructuring properties
 func collectDestructuringNames(props []*parser.DestructuringProperty, rest *parser.DestructuringElement, seen map[string]bool, names *[]string) {
-	for _, prop := range props {
-		if prop == nil || prop.Target == nil {
-			continue
-		}
-		collectPatternNames(prop.Target, seen, names)
-	}
-	if rest != nil && rest.Target != nil {
-		collectPatternNames(rest.Target, seen, names)
-	}
+	parser.CollectObjectPatternNames(props, rest, seen, names)
 }
 
 // collectArrayDestructuringNames extracts variable names from array destructuring elements
 func collectArrayDestructuringNames(elements []*parser.DestructuringElement, seen map[string]bool, names *[]string) {
-	for _, elem := range elements {
-		if elem == nil || elem.Target == nil {
-			continue
-		}
-		collectPatternNames(elem.Target, seen, names)
-	}
-}
-
-// collectPatternNames recursively extracts variable names from a destructuring pattern target
-func collectPatternNames(target parser.Expression, seen map[string]bool, names *[]string) {
-	if target == nil {
-		return
-	}
-	switch t := target.(type) {
-	case *parser.Identifier:
-		if !seen[t.Value] {
-			*names = append(*names, t.Value)
-			seen[t.Value] = true
-		}
-	case *parser.ObjectLiteral:
-		// Nested object pattern: { a: { b, c } }
-		for _, prop := range t.Properties {
-			if prop == nil {
-				continue
-			}
-			if prop.Value != nil {
-				// Key: Value pattern - the target is in Value
-				collectPatternNames(prop.Value, seen, names)
-			} else if prop.Key != nil {
-				// Shorthand pattern { a } - Key is both the source and target
-				collectPatternNames(prop.Key, seen, names)
-			}
-		}
-	case *parser.ArrayLiteral:
-		// Nested array pattern: [a, [b, c]]
-		for _, elem := range t.Elements {
-			collectPatternNames(elem, seen, names)
-		}
-	}
+	parser.CollectArrayPatternNames(elements, seen, names)
 }
 
 // extractDestructuringVarNames extracts all variable names from an ObjectDestructuringDeclaration
-// This is a wrapper that creates a new seen map for use in block predefine pass
 func extractDestructuringVarNames(decl *parser.ObjectDestructuringDeclaration) []string {
-	var names []string
-	seen := make(map[string]bool)
-	collectDestructuringNames(decl.Properties, decl.RestProperty, seen, &names)
-	return names
+	return parser.DeclaredNames(decl)
 }
 
 // extractArrayDestructuringVarNames extracts all variable names from an ArrayDestructuringDeclaration
-// This is a wrapper that creates a new seen map for use in block predefine pass
 func extractArrayDestructuringVarNames(decl *parser.ArrayDestructuringDeclaration) []string {
-	var names []string
-	seen := make(map[string]bool)
-	collectArrayDestructuringNames(decl.Elements, seen, &names)
-	return names
+	return parser.DeclaredNames(decl)
 }
 
 // collectVarDeclarations recursively collects all var declaration names from statements.
@@ -167,6 +119,10 @@ func collectVarDeclarations(stmts []parser.Statement) []string {
 			if s.Token.Literal == "var" {
 				collectArrayDestructuringNames(s.Elements, seen, &names)
 			}
+		case *parser.DeclarationGroup:
+			for _, inner := range s.Declarations {
+				collect(inner)
+			}
 		case *parser.BlockStatement:
 			if s != nil && s.Statements != nil {
 				for _, inner := range s.Statements {
@@ -196,21 +152,22 @@ func collectVarDeclarations(stmts []parser.Statement) []string {
 				collect(s.Body)
 			}
 		case *parser.ForInStatement:
-			// For-in initializer can be a var declaration
+			// For-in head can be a var declaration - including a destructuring
+			// pattern (`for (var {w} in o)`), which the VarStatement-only check
+			// this replaces missed entirely, leaving w unhoisted and its later
+			// read a ReferenceError. collect ignores head shapes that declare
+			// nothing (an assignment to an existing binding).
 			if s.Variable != nil {
-				if varStmt, ok := s.Variable.(*parser.VarStatement); ok {
-					collect(varStmt)
-				}
+				collect(s.Variable)
 			}
 			if s.Body != nil {
 				collect(s.Body)
 			}
 		case *parser.ForOfStatement:
-			// For-of initializer can be a var declaration
+			// For-of head can be a var declaration, pattern included - see the
+			// ForInStatement case above.
 			if s.Variable != nil {
-				if varStmt, ok := s.Variable.(*parser.VarStatement); ok {
-					collect(varStmt)
-				}
+				collect(s.Variable)
 			}
 			if s.Body != nil {
 				collect(s.Body)
@@ -243,6 +200,17 @@ func collectVarDeclarations(stmts []parser.Statement) []string {
 			if s.Statement != nil {
 				collect(s.Statement)
 			}
+		case *parser.ExportNamedDeclaration:
+			// `export var X` wraps the actual declaration in Declaration; unwrap
+			// it so exported vars get the same hoisting as unexported ones - see
+			// collectLetConstDeclarations's identical case and paserati#117/#451.
+			// Without this, a top-level function forward-referencing an
+			// `export var` declared later in the same file throws "X is not
+			// defined" when the file is loaded as an imported module (module
+			// top-level statements compile in source order, so the var's
+			// DefineGlobal hasn't run yet; hoisting it here, alongside the
+			// function's own hoisting, fixes that).
+			collect(s.Declaration)
 		}
 	}
 
@@ -261,20 +229,24 @@ func collectLetConstDeclarations(stmts []parser.Statement) []string {
 	var names []string
 	seen := make(map[string]bool)
 
-	for _, stmt := range stmts {
+	var visit func(stmt parser.Statement)
+	visit = func(stmt parser.Statement) {
 		if stmt == nil {
-			continue
+			return
 		}
 		switch s := stmt.(type) {
 		case *parser.LetStatement:
-			if !s.Declare && s.Name != nil && !seen[s.Name.Value] {
-				names = append(names, s.Name.Value)
-				seen[s.Name.Value] = true
+			// EVERY declarator, not just the first. s.Name is the legacy
+			// first-declaration alias, so `let a = 1, b = 2` used to pre-register
+			// only a - leaving b with no TDZ marker, which made a
+			// before-declaration read of b report "b is not defined" instead of
+			// "Cannot access 'b' before initialization".
+			if !s.Declare {
+				parser.CollectDeclaredNames(s, seen, &names)
 			}
 		case *parser.ConstStatement:
-			if !s.Declare && s.Name != nil && !seen[s.Name.Value] {
-				names = append(names, s.Name.Value)
-				seen[s.Name.Value] = true
+			if !s.Declare {
+				parser.CollectDeclaredNames(s, seen, &names)
 			}
 		case *parser.ObjectDestructuringDeclaration:
 			// let/const destructuring
@@ -286,7 +258,59 @@ func collectLetConstDeclarations(stmts []parser.Statement) []string {
 			if s.Token.Literal == "let" || s.Token.Literal == "const" {
 				collectArrayDestructuringNames(s.Elements, seen, &names)
 			}
+		case *parser.DeclarationGroup:
+			for _, inner := range s.Declarations {
+				visit(inner)
+			}
+		case *parser.ExportNamedDeclaration:
+			// `export const X = ...` / `export let X = ...` wrap the actual
+			// declaration in Declaration; unwrap it so exported let/const get
+			// the same pre-registration (and, at the call site above, the
+			// same symbol-table DefineGlobal) as unexported ones. Without
+			// this, a hoisted function's body compiled before this export
+			// statement is reached can't forward-reference it at all -- see
+			// paserati#117.
+			visit(s.Declaration)
 		}
+	}
+	for _, stmt := range stmts {
+		visit(stmt)
+	}
+	return names
+}
+
+// collectClassDeclarations collects the names of this module's own top-level
+// class declarations (including `export class X {}`), the same way
+// collectLetConstDeclarations does for let/const - see its comment and
+// paserati#117. (`export default class X {}` is a separate AST shape not
+// handled here.) A class declaration only registers its own
+// name in the symbol table when compileClassDeclaration itself runs, at the
+// class statement's sequential position; a hoisted function compiled ahead
+// of that position that references the class by name needs to know it
+// belongs to this module (for the namespaced moduleGlobalKey fallback in
+// compileIdentifier) rather than being a genuinely external/undeclared
+// global.
+func collectClassDeclarations(stmts []parser.Statement) []string {
+	var names []string
+	seen := make(map[string]bool)
+
+	var visit func(stmt parser.Statement)
+	visit = func(stmt parser.Statement) {
+		if stmt == nil {
+			return
+		}
+		switch s := stmt.(type) {
+		case *parser.ClassDeclaration:
+			if !s.Declare && s.Name != nil && s.Name.Value != "" && !seen[s.Name.Value] {
+				names = append(names, s.Name.Value)
+				seen[s.Name.Value] = true
+			}
+		case *parser.ExportNamedDeclaration:
+			visit(s.Declaration)
+		}
+	}
+	for _, stmt := range stmts {
+		visit(stmt)
 	}
 	return names
 }
@@ -309,6 +333,25 @@ type LoopContext struct {
 	IteratorCleanup *IteratorCleanupInfo
 	// Completion value register for this loop (for break/continue to set to undefined per UpdateEmpty)
 	CompletionReg Register
+	// #132: registers/spill slots backing a let/const/class declared directly
+	// in this loop's body (at any nesting depth, but not crossing into a
+	// nested function or a nested loop's own body - those register/track
+	// against their own, innermost LoopContext instead). ECMAScript's
+	// CreatePerIterationEnvironment gives each iteration of the body a fresh
+	// copy of these bindings; closing any open upvalue pointing at them right
+	// before the next iteration starts achieves the same effect: a closure
+	// created in one iteration keeps that iteration's value instead of
+	// sharing the register/slot's final value with every other iteration's
+	// closures. Populated while the body compiles (see declareLoopBodyLocal*
+	// helpers) and closed alongside the loop header's own per-iteration
+	// registers.
+	BodyPerIterationRegs   []Register
+	BodyPerIterationSpills []uint16
+	// WithDepth and WithCount snapshot currentFuncWithDepth/currentFuncWithCount
+	// when the context is pushed, so break/continue leaving `with` bodies can
+	// drop their with objects (see emitWithTruncate).
+	WithDepth int
+	WithCount int
 }
 
 // IteratorCleanupInfo tracks iterator objects that need cleanup on early exit
@@ -317,6 +360,9 @@ type IteratorCleanupInfo struct {
 	IteratorReg Register
 	// Whether this loop uses the iterator protocol (vs fast array path)
 	UsesIteratorProtocol bool
+	// IsAsync marks a for-await loop, whose close (AsyncIteratorClose)
+	// awaits the result of return()
+	IsAsync bool
 }
 
 // FinallyContext tracks try-finally blocks for proper control flow handling
@@ -329,6 +375,8 @@ type FinallyContext struct {
 	// Loop stack depth when this finally context was created
 	// Used to determine if a break/continue targets a loop outside the try-finally
 	LoopStackDepthAtCreation int
+	// WithDepth is currentFuncWithDepth at the try statement.
+	WithDepth int
 }
 
 const debugCompiler = false // Set to true to trace compiler output
@@ -351,6 +399,9 @@ type CompilerStats struct {
 
 // Compiler transforms an AST into bytecode.
 type Compiler struct {
+	// Enum objects under construction, for merged declarations (compile_enum.go).
+	enumRegistry map[enumRegistryKey]*compiledEnum
+
 	chunk              *vm.Chunk
 	regAlloc           *RegisterAllocator
 	currentSymbolTable *SymbolTable
@@ -369,6 +420,16 @@ type Compiler struct {
 	globalCount int
 	// Unified heap allocator for coordinating global indices across modules
 	heapAlloc *HeapAlloc
+	// loadedViaModuleLoader is true when this compiler instance was created by
+	// the module loader's compiler factory to compile a specific file resolved
+	// by import (or the entry file under RunFile/RunModule). It is false for
+	// the persistent session compiler used by RunString/REPL/eval, where a
+	// synthetic module name is reused across separate Compile() calls and
+	// top-level bindings must stay plain-name-keyed for that sharing to work.
+	// See #103: only compilers with this flag set namespace a top-level
+	// module-scope class's heap slot by module path, so same-named classes in
+	// unrelated modules don't alias the same global.
+	loadedViaModuleLoader bool
 	// line tracking
 	line int
 	// Anonymous class counter for generating unique names
@@ -395,6 +456,7 @@ type Compiler struct {
 	finallyContextStack     []*FinallyContext // Stack of active finally contexts
 	withBlockDepth          int               // Total with blocks (inherited, for unresolved var lookup)
 	currentFuncWithDepth    int               // With blocks in current function only (NOT inherited, for local var lookup)
+	currentFuncWithCount    int               // With statements compiled so far in current function (NOT inherited)
 
 	// --- Strict Mode Inheritance ---
 	inheritedStrictMode bool // Inherited strict mode from eval context
@@ -411,28 +473,50 @@ type Compiler struct {
 
 	// --- Type Error Handling ---
 	ignoreTypeErrors bool // When true, compilation continues despite type errors
+	// notAlwaysStrict turns off TypeScript mode's implicit strictness
+	// (--alwaysStrict false): a script is then strict only by directive.
+	notAlwaysStrict bool
 	skipTypeCheck    bool // When true, type checker is not run at all (for pure JS mode)
 
 	// --- NEW: Class Context for super() support ---
 	compilingSuperClassName string // Name of parent class when compiling derived class constructor
 
+	// pendingFieldInitStatements holds a derived class's `this.field = ...`
+	// initializer statements (plus private-method/accessor setup) while
+	// compiling its constructor. Rather than trying to splice these into the
+	// constructor's AST next to wherever super() textually appears - which
+	// only works when super() is its own top-level statement or comma chain
+	// (see #180) and silently misses it inside e.g. an `if` condition's
+	// comma expression (#504, a real shape produced by minifiers folding
+	// `super(); this.x = t;` into one `if (super(), this.x = t, cond)`) -
+	// compileSuperConstructorCall/compileSpreadSuperCall compile these
+	// statements inline immediately after binding `this`, at every syntactic
+	// super() call site, matching how the spec actually ties instance field
+	// initialization to evaluating the SuperCall itself rather than to its
+	// enclosing statement.
+	pendingFieldInitStatements []parser.Statement
+
 	// --- Tail Call Optimization ---
 	inTailPosition bool // True when compiling tail-positioned expression
 
 	// --- Function Context Tracking ---
-	isAsync              bool // True when compiling async function
-	isGenerator          bool // True when compiling generator function
-	isArrowFunction      bool // True when compiling arrow function (no own arguments binding)
-	isFunctionBody       bool // True when compiling a function body (has implicit 'arguments' binding, not module-level)
-	isMethodCompilation      bool // True when compiling a method that will have [[HomeObject]] (class/object method)
-	isClassFieldInitializer  bool // True when compiling a class field initializer (eval shouldn't access 'arguments')
+	isAsync                 bool // True when compiling async function
+	isGenerator             bool // True when compiling generator function
+	isArrowFunction         bool // True when compiling arrow function (no own arguments binding)
+	isFunctionBody          bool // True when compiling a function body (has implicit 'arguments' binding, not module-level)
+	isMethodCompilation     bool // True when compiling a method that will have [[HomeObject]] (class/object method)
+	isClassFieldInitializer bool // True when compiling a class field initializer (eval shouldn't access 'arguments')
 
 	// --- Direct Eval Tracking ---
-	hasDirectEval            bool // True when function contains direct eval call (needs scope descriptor)
-	inDefaultParamScope      bool // True when compiling a default parameter expression
-	hasEvalInDefaultParam    bool // True when direct eval was found in a default parameter expression
-	hasEvalInFieldInitializer bool // True when direct eval was found in a class field initializer
-	allLocalNames            map[Register]string // Tracks all local variable allocations for ScopeDescriptor
+	hasDirectEval             bool                // True when function contains direct eval call (needs scope descriptor)
+	inDefaultParamScope       bool                // True when compiling a default parameter expression
+	hasEvalInDefaultParam     bool                // True when direct eval was found in a default parameter expression
+	hasLexicalArguments       bool                // True when this function declares a let/const named 'arguments'
+	hasEvalInFieldInitializer bool                // True when direct eval was found in a class field initializer
+	allLocalNames             map[Register]string // Tracks all local variable allocations for ScopeDescriptor
+	lexicalScopes             [][]string          // let/const/class names of the enclosing scopes in this function, outermost first
+	evalEnvSyms               []string            // eval env bindings this level contributes, innermost first (compile_eval_env.go)
+	evalEnvBypass             parser.Node         // node compileViaEvalEnv is compiling statically (skip its env check)
 
 	// --- Parameter TDZ Tracking ---
 	currentDefaultParamIndex int      // Index of parameter whose default we're compiling (-1 if not in default scope)
@@ -442,8 +526,8 @@ type Compiler struct {
 	callerScopeDesc *vm.ScopeDescriptor // Scope descriptor from caller (for direct eval compilation)
 
 	// --- Indirect Eval Mode ---
-	isIndirectEval      bool // True when compiling indirect eval code (let/const should be local, not global)
-	newTargetAvailable  bool // True if new.target is available in current context (false for indirect eval at global scope)
+	isIndirectEval     bool // True when compiling indirect eval code (let/const should be local, not global)
+	newTargetAvailable bool // True if new.target is available in current context (false for indirect eval at global scope)
 
 	// --- Script Mode for Function Constructor ---
 	forceScriptMode bool // True when compiling code from Function() constructor (import.meta not allowed)
@@ -463,10 +547,10 @@ type Compiler struct {
 	// --- Private Field Brand Tracking ---
 	// Each class gets a unique brand ID to distinguish private fields with the same name
 	// across different classes (e.g., Parent.#field vs Child.#field)
-	privateBrandCounter      int                // Global counter for brand IDs (at top-level compiler)
-	currentPrivateBrand      int                // Current class brand ID (0 if not in a class)
-	currentPrivateBrandInfo  PrivateBrandInfo   // Current class brand info including declared fields
-	privateBrandStack        []PrivateBrandInfo // Stack for nested classes (with declared field tracking)
+	privateBrandCounter     int                // Global counter for brand IDs (at top-level compiler)
+	currentPrivateBrand     int                // Current class brand ID (0 if not in a class)
+	currentPrivateBrandInfo PrivateBrandInfo   // Current class brand info including declared fields
+	privateBrandStack       []PrivateBrandInfo // Stack for nested classes (with declared field tracking)
 
 	// --- Computed Field Key Pre-evaluation ---
 	// Maps property index to synthetic variable name for pre-computed field keys
@@ -476,6 +560,18 @@ type Compiler struct {
 	// --- Decorator Support ---
 	// Pre-evaluated decorators for the current class being compiled
 	currentClassDecorators []*decoratorInfo
+	// lastCallEnd is the offset just past the most recently emitted call
+	// instruction, for naming call sites (see recordCallSiteName).
+	lastCallEnd int
+	// currentInstanceInitializers names the hidden binding holding the
+	// initializers non-static method decorators add (see
+	// RunInitializersStatement); empty when the class being compiled has none.
+	currentInstanceInitializers string
+	// currentStaticInitializerThis holds the class constructor while its
+	// static members are set up (inStaticMemberSetup), the receiver of static
+	// method decorators' initializers.
+	currentStaticInitializerThis Register
+	inStaticMemberSetup          bool
 }
 
 // NewCompiler creates a new *top-level* Compiler.
@@ -508,6 +604,11 @@ func (c *Compiler) SetChecker(checker *checker.Checker) {
 }
 
 // SetIgnoreTypeErrors sets whether to continue compilation despite type errors
+// SetAlwaysStrict mirrors --alwaysStrict for type-checked code (default on).
+func (c *Compiler) SetAlwaysStrict(strict bool) {
+	c.notAlwaysStrict = !strict
+}
+
 func (c *Compiler) SetIgnoreTypeErrors(ignore bool) {
 	c.ignoreTypeErrors = ignore
 }
@@ -521,6 +622,21 @@ func (c *Compiler) SetSkipTypeCheck(skip bool) {
 // SetHeapAlloc sets the heap allocator for coordinating global indices
 func (c *Compiler) SetHeapAlloc(heapAlloc *HeapAlloc) {
 	c.heapAlloc = heapAlloc
+}
+
+// SetLoadedViaModuleLoader marks this compiler as compiling a specific file
+// resolved by the module loader (an import target, or the entry file under
+// RunFile/RunModule), as opposed to the persistent session compiler reused
+// across separate RunString/REPL/eval calls under a synthetic module name.
+// See the loadedViaModuleLoader field comment and #103.
+func (c *Compiler) SetLoadedViaModuleLoader(v bool) {
+	c.loadedViaModuleLoader = v
+}
+
+// IsLoadedViaModuleLoader reports whether this compiler was created by the
+// module loader's compiler factory (see SetLoadedViaModuleLoader).
+func (c *Compiler) IsLoadedViaModuleLoader() bool {
+	return c.loadedViaModuleLoader
 }
 
 // AllocSpillSlot allocates a new spill slot for storing a variable when registers are exhausted.
@@ -537,6 +653,82 @@ func (c *Compiler) AllocSpillSlot() uint16 {
 // GetHeapAlloc returns the compiler's heap allocator
 func (c *Compiler) GetHeapAlloc() *HeapAlloc {
 	return c.heapAlloc
+}
+
+// moduleGlobalKey returns the heap-allocator key to use for a top-level
+// module-scope declaration named name - a class, function, var, let, const,
+// enum, or namespace declared directly at a module's top level. When this
+// compiler is compiling a file resolved by the module loader (see
+// SetLoadedViaModuleLoader), the key is namespaced by the module's resolved
+// path so that same-named declarations in unrelated modules don't alias the
+// same global heap slot merely because an importer references the bare,
+// un-imported name (#103, generalized beyond classes in #106). The symbol
+// table still binds the plain name for intra-module resolution; only the
+// underlying heap slot's key is namespaced.
+//
+// The persistent session compiler (RunString/REPL/eval, reused under a
+// synthetic module name across separate Compile() calls) keeps the plain
+// name so top-level bindings stay visible to later lines the way script-mode
+// globals always have - it never has loadedViaModuleLoader set (see that
+// field's own comment), which also means eval reusing that same compiler
+// (SetIndirectEval) can never reach the namespaced branch here either.
+func (c *Compiler) moduleGlobalKey(name string) string {
+	// loadedViaModuleLoader is set on the top-level compiler only (by the
+	// module loader, right after construction) and is NOT among the fields
+	// newFunctionCompiler copies to nested function compilers - unlike
+	// heapAlloc, which every global-index lookup already resolves via the
+	// same walk-up-to-root (see GetOrAssignGlobalIndex). Without walking up
+	// here too, a nested function compiler's own zero-valued
+	// loadedViaModuleLoader silently falls through to the "not module mode"
+	// branch below, so an identifier reference *inside* a function body
+	// computes a different (bare) key than the identical call from the
+	// module's own top-level code, which correctly sees the flag - two
+	// different heap slots for what should be one binding. See #117.
+	topCompiler := c
+	for topCompiler.enclosing != nil {
+		topCompiler = topCompiler.enclosing
+	}
+	if c.IsModuleMode() && topCompiler.loadedViaModuleLoader && c.moduleBindings != nil && c.moduleBindings.ModulePath != "" {
+		return c.moduleBindings.ModulePath + "\x00" + name
+	}
+	return name
+}
+
+// unresolvedGlobalKey is the heap key for a name the symbol table could not
+// resolve at this point in compilation. Usually that is a genuinely external
+// global and the bare name is right. The exception is one of this module's own
+// top-level var/let/const/class declarations that simply hasn't compiled yet
+// (a hoisted function body compiles before the module's sequential statements
+// are reached): its declaration will write to a moduleGlobalKey-namespaced
+// slot, so the reference must use that same key or it lands on a different,
+// never-written slot ("X is not defined", or a silently stale value - #117,
+// #192). Every not-found fallback that allocates a global index for a user
+// identifier must go through here so all of them agree.
+func (c *Compiler) unresolvedGlobalKey(name string) string {
+	if c.moduleBindings != nil && c.moduleBindings.TopLevelDeclNames[name] {
+		return c.moduleGlobalKey(name)
+	}
+	return name
+}
+
+// GetAllGlobalNames returns a snapshot of every name registered in this
+// compiler's heap allocator, mapped to its heap index - not just this
+// compiler's own exports (see GetExportGlobalIndices for that).
+//
+// Every module compiler shares one process-wide *HeapAlloc instance (see
+// driver.go's compiler-factory setup), so this snapshot reflects every
+// top-level name any module has registered so far, regardless of which
+// compiler instance GetAllGlobalNames is called on. The module loader calls
+// this after each module it compiles and re-syncs it into the VM's heap
+// (VM.SyncGlobalNames), so lookups keyed on the VM's own copy - e.g.
+// OpTypeofIdentifier's "does this bare name exist at all" check - see a name
+// a lazily-compiled dependency module just registered, rather than only
+// whatever existed at the moment the entry module finished compiling (#107).
+func (c *Compiler) GetAllGlobalNames() map[string]int {
+	if c.heapAlloc == nil {
+		return nil
+	}
+	return c.heapAlloc.GetNameToIndexMap()
 }
 
 // isDefinedInEnclosingCompiler checks if a symbol table belongs to ANY enclosing compiler's scope chain.
@@ -599,6 +791,11 @@ func (c *Compiler) IsModuleMode() bool {
 	return c.moduleBindings != nil
 }
 
+// DisableModuleMode compiles subsequent programs as scripts (no ESM import/export bindings).
+func (c *Compiler) DisableModuleMode() {
+	c.moduleBindings = nil
+}
+
 // SetStrictMode sets the initial strict mode for the compiler
 // This is used by eval() to compile code in strict mode when called from strict context
 func (c *Compiler) SetStrictMode(strict bool) {
@@ -648,14 +845,12 @@ func (c *Compiler) syncImportsFromTypeChecker() {
 			importType = ImportNamedRef // Default fallback
 		}
 
-		// Get or assign global index for this import
-		globalIndex := c.GetOrAssignGlobalIndex(localName)
+		// Imported names must not share unified-heap slots by export name
+		// (every module's `parse` / `default` / `SettingsManager` would collide).
+		c.moduleBindings.DefineImport(localName, binding.SourceModule, binding.SourceName, importType, -1)
 
-		// Add to module bindings
-		c.moduleBindings.DefineImport(localName, binding.SourceModule, binding.SourceName, importType, int(globalIndex))
-
-		debugPrintf("// [Compiler] Synced import: %s from %s (global index: %d)\n",
-			localName, binding.SourceModule, globalIndex)
+		debugPrintf("// [Compiler] Synced import: %s from %s via OpGetModuleExport\n",
+			localName, binding.SourceModule)
 	}
 }
 
@@ -671,46 +866,112 @@ func (c *Compiler) GetModuleExports() map[string]vm.Value {
 func newFunctionCompiler(enclosingCompiler *Compiler) *Compiler {
 	// Pass the checker and module bindings down to nested compilers
 	chunk := vm.NewChunk()
-	// Inherit strict mode from enclosing compiler
+	// Inherit strict mode and the source file from enclosing compiler
 	chunk.IsStrict = enclosingCompiler.chunk.IsStrict
+	chunk.Source = enclosingCompiler.chunk.Source
+	chunk.ModulePath = enclosingCompiler.chunk.ModulePath
 	return &Compiler{
-		chunk:                    chunk,
-		regAlloc:                 NewRegisterAllocator(),
-		currentSymbolTable:       NewEnclosedSymbolTable(enclosingCompiler.currentSymbolTable),
-		enclosing:                enclosingCompiler,
-		freeSymbols:              []*Symbol{},
-		errors:                   []errors.PaseratiError{},
-		loopContextStack:         make([]*LoopContext, 0),
-		compilingFuncName:        "",
-		typeChecker:              enclosingCompiler.typeChecker, // Inherit checker from enclosing
-		stats:                    enclosingCompiler.stats,
-		constantCache:            make(map[uint16]Register),                 // Each function has its own constant cache
-		moduleBindings:           enclosingCompiler.moduleBindings,          // Inherit module bindings
-		moduleLoader:             enclosingCompiler.moduleLoader,            // Inherit module loader
-		compilingSuperClassName:  enclosingCompiler.compilingSuperClassName, // Inherit super class context
-		finallyContextStack:      make([]*FinallyContext, 0),                // Each function has its own finally context stack
-		withBlockDepth:           enclosingCompiler.withBlockDepth,          // Inherit for unresolved var lookups in closure's scope chain
-		currentFuncWithDepth:     0,                                         // NOT inherited - function's own locals shadow with-object
-		parameterNames:           make(map[string]bool),                     // Track parameter names for var hoisting
-		currentDefaultParamIndex: -1,                                        // Not in default param scope initially
-		parameterList:            nil,                                       // Will be set when compiling function parameters
-		scopeBoundary:            enclosingCompiler.currentSymbolTable,      // Mark where parent's scope starts
-		allLocalNames:            make(map[Register]string),                 // Track all local names for ScopeDescriptor
-		isClassFieldInitializer: enclosingCompiler.isClassFieldInitializer, // Inherit field initializer context for nested functions
+		chunk:                      chunk,
+		regAlloc:                   NewRegisterAllocator(),
+		currentSymbolTable:         NewEnclosedSymbolTable(enclosingCompiler.currentSymbolTable),
+		enclosing:                  enclosingCompiler,
+		freeSymbols:                []*Symbol{},
+		errors:                     []errors.PaseratiError{},
+		loopContextStack:           make([]*LoopContext, 0),
+		compilingFuncName:          "",
+		typeChecker:                enclosingCompiler.typeChecker, // Inherit checker from enclosing
+		stats:                      enclosingCompiler.stats,
+		constantCache:              make(map[uint16]Register),                    // Each function has its own constant cache
+		moduleBindings:             enclosingCompiler.moduleBindings,             // Inherit module bindings
+		moduleLoader:               enclosingCompiler.moduleLoader,               // Inherit module loader
+		compilingSuperClassName:    enclosingCompiler.compilingSuperClassName,    // Inherit super class context
+		pendingFieldInitStatements: enclosingCompiler.pendingFieldInitStatements, // Inherit pending field inits (e.g. for super() inside a nested arrow function)
+		finallyContextStack:        make([]*FinallyContext, 0),                   // Each function has its own finally context stack
+		withBlockDepth:             enclosingCompiler.withBlockDepth,             // Inherit for unresolved var lookups in closure's scope chain
+		currentFuncWithDepth:       0,                                            // NOT inherited - function's own locals shadow with-object
+		parameterNames:             make(map[string]bool),                        // Track parameter names for var hoisting
+		currentDefaultParamIndex:   -1,                                           // Not in default param scope initially
+		parameterList:              nil,                                          // Will be set when compiling function parameters
+		scopeBoundary:              enclosingCompiler.currentSymbolTable,         // Mark where parent's scope starts
+		allLocalNames:              make(map[Register]string),                    // Track all local names for ScopeDescriptor
+		isClassFieldInitializer:    enclosingCompiler.isClassFieldInitializer,    // Inherit field initializer context for nested functions
+		newTargetAvailable:         true,                                         // Function code; arrow compilers override with the enclosing value
 		// Inherit private field brand context - methods need to use the class's brand ID
 		// and also need the brand stack to look up fields from enclosing classes
 		currentPrivateBrand:     enclosingCompiler.currentPrivateBrand,
 		currentPrivateBrandInfo: enclosingCompiler.currentPrivateBrandInfo,
 		privateBrandStack:       enclosingCompiler.privateBrandStack, // Inherited so nested can access outer class fields
 		// Inherit script mode from Function() constructor - import.meta not allowed in nested functions
-		forceScriptMode:         enclosingCompiler.forceScriptMode,
+		forceScriptMode: enclosingCompiler.forceScriptMode,
 	}
 }
 
 // Compile traverses the AST, performs type checking using its assigned checker,
 // and generates bytecode.
 // Returns the generated chunk and any errors encountered (including type errors).
-func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError) {
+func (c *Compiler) Compile(node parser.Node) (resultChunk *vm.Chunk, resultErrs []errors.PaseratiError) {
+	// Which modules this chunk has already emitted OpEvalModule for is a
+	// property of the chunk, not of the compiler: a session compiles many
+	// entry programs on one compiler, and each must evaluate its own imports
+	// (the VM makes OpEvalModule idempotent per realm). Remembering them across
+	// compiles left a later program, run in a realm that had not loaded the
+	// module yet, without the instruction that does it.
+	if c.enclosing == nil && c.processedModules != nil {
+		c.processedModules = make(map[string]bool)
+	}
+	// Register exhaustion (RegisterAllocator.Alloc/AllocContiguous panicking
+	// once a function's 255-register budget is used up) and constant-pool
+	// exhaustion (Chunk.AddConstant panicking once a chunk's 65,536-entry
+	// pool is full, A5) are both raised from hundreds of unchecked call sites
+	// throughout the compiler, so it isn't practical to thread a normal error
+	// return through all of them. Instead each condition panics with its own
+	// typed value, and this top-level recover is the single place that turns
+	// either into an ordinary, catchable compile error instead of letting it
+	// unwind as a raw Go panic and take the whole process down (issue #239) -
+	// nested function literals are compiled synchronously within this same
+	// call (see newFunctionCompiler), so this one recover catches either at
+	// any nesting depth. Anything else re-panics unchanged: a real compiler
+	// bug (nil deref, index out of range, ...) should still fail loudly
+	// rather than be laundered into a generic "compile error".
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		var msg string
+		switch p := r.(type) {
+		case registerExhaustionPanic:
+			if p.contiguousCount > 0 {
+				// A contiguous-block request (a function's parameter list, or a
+				// call/new expression's argument list) exhausted the register
+				// file - this is a flat count of parameters/arguments, not
+				// nesting depth, so say so directly (paserati#455: the old,
+				// unconditional "expression too deeply nested" wording sent
+				// that investigation looking for deep nesting/recursion for a
+				// while before the real trigger - a plain 239-parameter
+				// function - was found).
+				msg = fmt.Sprintf("register exhaustion: too many parameters or arguments for one call frame (needs %d contiguous registers, only %d available)",
+					p.contiguousCount, registerLimit)
+			} else {
+				msg = "register exhaustion: expression too deeply nested"
+			}
+			if p.functionName != "" {
+				msg = fmt.Sprintf("%s (in function %q)", msg, p.functionName)
+			}
+		case vm.ConstantPoolExhaustionPanic:
+			msg = fmt.Sprintf("compile error: %s", p.Error())
+		default:
+			panic(r)
+		}
+		var src *source.SourceFile
+		if c.chunk != nil {
+			src = c.chunk.Source
+		}
+		resultErrs = []errors.PaseratiError{&errors.CompileError{
+			Position: errors.Position{Line: c.line, Source: src},
+			Msg:      msg,
+		}}
+	}()
 
 	// --- Type Checking Step ---
 	program, ok := node.(*parser.Program)
@@ -719,7 +980,7 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 		// If not, it cannot type check. Return an immediate internal compiler error.
 		// We create a placeholder token for the position.
 		// TODO: Find a better way to get position info if input isn't a Program.
-		placeholderToken := lexer.Token{Type: lexer.ILLEGAL, Literal: "", Line: 1, Column: 1, StartPos: 0, EndPos: 0}
+		placeholderToken := lexer.Token{Line: 1, Column: 1, StartPos: 0, EndPos: 0}
 		compileErr := &errors.CompileError{
 			Position: errors.Position{
 				Line:     placeholderToken.Line,
@@ -732,6 +993,15 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 		// Append to errors list as well
 		c.errors = append(c.errors, compileErr)
 		return nil, c.errors
+	}
+
+	// Script code (a Script, eval code, Function() bodies) cannot contain
+	// import or export declarations; reject them before anything tries to
+	// bind their names (#620).
+	if c.enclosing == nil && (c.forceScriptMode || c.isIndirectEval || c.callerScopeDesc != nil) {
+		if errs := c.checkScriptGoalEarlyErrors(program); len(errs) > 0 {
+			return nil, errs
+		}
 	}
 
 	// Use the assigned checker. If none was assigned (e.g., non-REPL), create one.
@@ -768,18 +1038,60 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 	// No need to re-assign c.typeChecker here, it was already set or created.
 	// --- End Type Checking Step ---
 
+	// A program with syntax errors may be an error-recovered partial tree: it
+	// can be type-checked (as above, like tsc) but never compiled.
+	if program.HasParseErrors {
+		return nil, []errors.PaseratiError{&errors.CompileError{
+			Position: errors.Position{Line: 1, Column: 1},
+			Msg:      "compiler error: program has syntax errors",
+		}}
+	}
+
+	// Module code has early errors of its own, which must be reported before
+	// any import is loaded (a parse-phase SyntaxError, not a link failure).
+	moduleGoal := c.isModuleGoal()
+	if moduleGoal {
+		c.errors = nil
+		c.checkModuleEarlyErrors(program)
+		if len(c.errors) == 0 {
+			c.checkModuleLinking(program)
+		}
+		if len(c.errors) > 0 {
+			return nil, c.errors
+		}
+	}
+
+	// Rewrite `using` declarations into try/finally dispose blocks. Runs after
+	// type checking so the checker sees the original declarations.
+	lowerUsingDeclarations(program)
+
 	// --- Bytecode Compilation Step ---
 	c.chunk = vm.NewChunk()
+	// Remember which file this bytecode came from, so a runtime error raised
+	// while executing it can quote that file rather than the entry script
+	// (#148). Nested function compilers inherit it in newFunctionCompiler.
+	c.chunk.Source = program.Source
+	// And which module, so code in this chunk that runs later (a function
+	// called from another module) still resolves import() and import.meta
+	// against its own module. Nested function compilers inherit it too.
+	if c.moduleBindings != nil {
+		c.chunk.ModulePath = c.moduleBindings.ModulePath
+	}
 	c.regAlloc = NewRegisterAllocator()
 	c.currentSymbolTable = NewSymbolTable()
 	c.allLocalNames = make(map[Register]string) // Reset local name tracking
+	c.evalEnvSyms = nil
+	if c.callerScopeDesc != nil {
+		c.evalEnvSyms = c.callerScopeDesc.EvalEnvNames
+	}
 
 	// Re-populate symbol table with caller locals for direct eval
 	// This must be done after resetting the symbol table but before compilation
 	// We also need to track which registers need to be populated from caller scope
 	var callerLocalRegs []struct {
-		reg        Register
-		callerIdx  int
+		reg       Register
+		callerIdx int
+		isUpvalue bool
 	}
 	if c.callerScopeDesc != nil {
 		for i, name := range c.callerScopeDesc.LocalNames {
@@ -789,14 +1101,44 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 				// Update the symbol to have a register as well (for upvalue capture)
 				if sym, found := c.currentSymbolTable.store[name]; found {
 					sym.Register = reg
+					if strictImmutable, ok := c.callerScopeDesc.ImmutableNames[name]; ok {
+						sym.IsImmutable, sym.IsStrictImmutable = true, strictImmutable
+					}
 					c.currentSymbolTable.store[name] = sym
+					c.allLocalNames[reg] = name
 					debugPrintf("// [Compile] Re-populated caller local '%s' at index %d with register R%d\n", name, i, reg)
 					callerLocalRegs = append(callerLocalRegs, struct {
-						reg        Register
-						callerIdx  int
-					}{reg, i})
+						reg       Register
+						callerIdx int
+						isUpvalue bool
+					}{reg, i, false})
 				}
 			}
+		}
+		// The caller's upvalues (outer-function bindings, see
+		// compile_eval_scope.go) the same way, unless a caller local of the
+		// same name shadows them. Past a register budget they are left to
+		// the unresolved-name path, which reaches them only from the eval's
+		// top level, not from closures it creates.
+		for i, name := range c.callerScopeDesc.UpvalueNames {
+			if name == "" || c.regAlloc.nextReg > 200 {
+				continue
+			}
+			if _, exists := c.currentSymbolTable.store[name]; exists {
+				continue
+			}
+			reg := c.regAlloc.Alloc()
+			upSym := Symbol{Name: name, IsCallerLocal: true, IsCallerUpvalue: true, CallerLocalIndex: i, Register: reg}
+			if strictImmutable, ok := c.callerScopeDesc.ImmutableNames[name]; ok {
+				upSym.IsImmutable, upSym.IsStrictImmutable = true, strictImmutable
+			}
+			c.currentSymbolTable.store[name] = upSym
+			c.allLocalNames[reg] = name
+			callerLocalRegs = append(callerLocalRegs, struct {
+				reg       Register
+				callerIdx int
+				isUpvalue bool
+			}{reg, i, true})
 		}
 	}
 
@@ -825,13 +1167,15 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 	// --- Determine strict mode ---
 	// TypeScript mode (type checking enabled): default to strict mode
 	// JavaScript mode (type checking disabled or skipped): respect "use strict" directive or inherited strict mode
-	if !c.ignoreTypeErrors && !c.skipTypeCheck {
+	c.chunk.IsModule = moduleGoal
+	if !c.ignoreTypeErrors && !c.skipTypeCheck && !c.notAlwaysStrict {
 		// TypeScript mode - always strict
 		c.chunk.IsStrict = true
 		debugPrintf("[Compile] TypeScript mode - enabling strict mode by default\n")
 	} else {
 		// JavaScript mode - check for inherited strict mode (from eval context) first
-		if c.inheritedStrictMode {
+		if c.inheritedStrictMode || moduleGoal {
+			// Module code is always strict code.
 			c.chunk.IsStrict = true
 		} else {
 			// Check for "use strict" directive in the directive prologue
@@ -847,8 +1191,10 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 					// ExpressionStatement but not a string literal - directive prologue ends
 					break
 				}
-				// This is a directive - check if it's "use strict"
-				if strLit.Value == "use strict" {
+				// This is a directive - check if it's "use strict". Directive
+				// Prologue matching is on raw source text, so a literal with an
+				// escape sequence or line continuation must not count.
+				if strLit.Value == "use strict" && !strLit.HasEscape {
 					c.chunk.IsStrict = true
 					debugPrintf("[Compile] Detected 'use strict' directive - enabling strict mode\n")
 					break
@@ -865,9 +1211,7 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 	// This must happen at the start of eval code execution so nested functions
 	// can capture the values as upvalues correctly
 	for _, callerLocal := range callerLocalRegs {
-		c.emitOpCode(vm.OpGetCallerLocal, 0)
-		c.emitByte(byte(callerLocal.reg))
-		c.emitByte(byte(callerLocal.callerIdx))
+		c.emitGetCallerBinding(callerLocal.reg, callerLocal.callerIdx, callerLocal.isUpvalue, 0)
 		debugPrintf("// [Compile] Emitted OpGetCallerLocal R%d from caller index %d\n", callerLocal.reg, callerLocal.callerIdx)
 	}
 
@@ -896,6 +1240,19 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 		debugPrintf("[Compile] Finished pre-processing runtime imports\n")
 	}
 
+	// Lexical names a direct eval in this code must not redeclare with var:
+	// the code's own top-level let/const/class and, for sloppy direct eval
+	// code, the ones its caller had between the call and its var environment.
+	// (Module code is strict, so its evals' vars never leave the eval.)
+	c.lexicalScopes = nil
+	if c.callerScopeDesc != nil && !c.chunk.IsStrict {
+		c.pushLexicalScope(c.callerScopeDesc.LexicalBindings)
+	}
+	if !moduleGoal {
+		c.pushLexicalScope(lexicalDeclNames(program.Statements))
+	}
+	c.checkEvalVarLexicalConflicts(program)
+
 	// --- Pre-register global declaration names BEFORE compiling hoisted functions ---
 	// This ensures that when hoisted functions try to assign to global vars,
 	// c.GlobalExists() returns true and strict mode doesn't throw ReferenceError.
@@ -903,20 +1260,138 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 	// We need to pre-register var, let, and const declarations because they're all
 	// globals at module/script scope.
 	if c.enclosing == nil {
+		if c.moduleBindings != nil {
+			lm := newLinkModule("", "", program)
+			c.moduleBindings.ExplicitExports = make(map[string]bool, len(lm.local)+len(lm.indirect))
+			for name := range lm.local {
+				c.moduleBindings.ExplicitExports[name] = true
+			}
+			for name := range lm.indirect {
+				c.moduleBindings.ExplicitExports[name] = true
+			}
+		}
 		// Pre-register var declarations
 		varNames := collectVarDeclarations(program.Statements)
 		for _, name := range varNames {
-			c.GetOrAssignGlobalIndex(name)
+			c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+		}
+		// Record this module's own top-level var names the same way the
+		// let/const branch below records its own (see the comment there) -
+		// var's namespaced heap key was just computed above, but nothing
+		// told compileIdentifier's fallback to use it, so a hoisted
+		// function referencing its own module's top-level var before the
+		// var statement itself had compiled got a ReferenceError instead of
+		// resolving to the not-yet-initialized (undefined) binding.
+		if c.moduleBindings != nil && len(varNames) > 0 {
+			if c.moduleBindings.TopLevelDeclNames == nil {
+				c.moduleBindings.TopLevelDeclNames = make(map[string]bool, len(varNames))
+			}
+			for _, name := range varNames {
+				c.moduleBindings.TopLevelDeclNames[name] = true
+			}
 		}
 		// Pre-register let/const declarations (except for eval which has different scoping)
 		if !c.isIndirectEval && c.callerScopeDesc == nil {
 			letConstNames := collectLetConstDeclarations(program.Statements)
 			for _, name := range letConstNames {
-				c.GetOrAssignGlobalIndex(name)
+				c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+			}
+			// Record this module's own top-level let/const names (module mode
+			// only - moduleGlobalKey is a no-op outside it, so there's nothing
+			// to disambiguate) so compileIdentifier's "not found anywhere,
+			// treat as an external global" fallback can tell "this module's own
+			// not-yet-compiled top-level binding" apart from "a genuinely
+			// external/undeclared global" and use the matching namespaced key
+			// for the former. Deliberately NOT DefineGlobal on the symbol
+			// table here (that broadens "gen" to resolve as global even
+			// inside a hoisted function that declares its own local "gen",
+			// breaking local-shadows-global - see paserati#117's regression
+			// note on generator_nested.ts). This only widens one narrow,
+			// already-existing fallback path, not general name resolution.
+			if c.moduleBindings != nil {
+				if c.moduleBindings.TopLevelDeclNames == nil {
+					c.moduleBindings.TopLevelDeclNames = make(map[string]bool, len(letConstNames))
+				}
+				for _, name := range letConstNames {
+					c.moduleBindings.TopLevelDeclNames[name] = true
+				}
 			}
 			debugPrintf("[Compile] Pre-registered %d var and %d let/const names for strict mode checks\n", len(varNames), len(letConstNames))
 		} else {
 			debugPrintf("[Compile] Pre-registered %d var names for strict mode checks\n", len(varNames))
+		}
+
+		// Record this module's own top-level class names into the same
+		// fallback set, for the same reason as let/const above. Unlike
+		// let/const/var, a class's own global index is reserved lazily by
+		// compileClassDeclaration itself (via the same moduleGlobalKey), not
+		// pre-assigned here - classes have no runtime value to default-
+		// initialize ahead of their declaration, so there is nothing to
+		// GetOrAssignGlobalIndex for in advance. Only the *name* needs to be
+		// known ahead of time, so an earlier-compiled hoisted function that
+		// references this module's own not-yet-declared class (see
+		// paserati#119, #117's class-specific counterpart) computes the same
+		// namespaced key compileClassDeclaration will later use, instead of
+		// a bare key that falls through to a bogus "ReferenceError:
+		// AgentSessionRuntime is not defined" (nothing ever writes the bare
+		// key). Deliberately NOT DefineGlobal here either, for the same
+		// local-shadows-global reason as let/const.
+		if !c.isIndirectEval && c.callerScopeDesc == nil && c.moduleBindings != nil {
+			classNames := collectClassDeclarations(program.Statements)
+			if len(classNames) > 0 {
+				if c.moduleBindings.TopLevelDeclNames == nil {
+					c.moduleBindings.TopLevelDeclNames = make(map[string]bool, len(classNames))
+				}
+				for _, name := range classNames {
+					c.moduleBindings.TopLevelDeclNames[name] = true
+					// Reserve the index too, so a strict-mode assignment to
+					// the class binding from a hoisted function compiled
+					// ahead of the class (module code is strict) finds it.
+					c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+				}
+			}
+		}
+
+		// Pre-register hoisted function names as full global symbol-table
+		// bindings (not just heap indices, unlike var/let/const above) so a
+		// hoisted function's body can forward-reference a sibling hoisted
+		// function compiled later in the (alphabetically) sorted order below.
+		//
+		// Before #106 namespaced these, this "just worked" by accident: an
+		// unresolved reference from an earlier-processed function fell
+		// through to the general "maybe it's a global" fallback (see the
+		// Identifier compile case), which allocated the SAME bare heap key
+		// the sibling's own later hoisting step would also use. Once the
+		// sibling's own key is namespaced (moduleGlobalKey) but that fallback
+		// intentionally stays bare - it also serves genuinely external/
+		// undeclared references, which must NOT be namespaced - the two
+		// diverge into two different heap slots. Pre-registering the real,
+		// namespaced index here (before any hoisted function body compiles)
+		// means the forward reference finds it via the symbol table's own
+		// IsGlobal/GlobalIndex instead of ever reaching that fallback.
+		if program.HoistedDeclarations != nil {
+			hoistedNames := make([]string, 0, len(program.HoistedDeclarations))
+			for name := range program.HoistedDeclarations {
+				hoistedNames = append(hoistedNames, name)
+			}
+			sort.Strings(hoistedNames)
+			for _, name := range hoistedNames {
+				if c.evalHoistsToEnv() {
+					c.dropCallerUpvalueSymbol(name)
+					continue
+				}
+				if c.isStrictEvalCode() {
+					// Strict eval code has its own variable environment
+					// (ECMA-262 19.2.1.1 PerformEval step 17): its function
+					// declarations bind eval-local registers, never freed.
+					reg := c.regAlloc.Alloc()
+					c.emitLoadUndefined(reg, 0)
+					c.currentSymbolTable.Define(name, reg)
+					continue
+				}
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+				c.currentSymbolTable.DefineGlobal(name, globalIdx)
+			}
 		}
 	}
 
@@ -931,6 +1406,27 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 			hoistedGlobalNames = append(hoistedGlobalNames, name)
 		}
 		sort.Strings(hoistedGlobalNames)
+		// Eval code declares nothing unless every global function and var
+		// is definable (EvalDeclarationInstantiation steps 8 and 10, before
+		// any binding is created).
+		if (c.isIndirectEval || c.callerScopeDesc != nil) && !c.isStrictEvalCode() && c.enclosing == nil && !c.evalHoistsToEnv() {
+			for _, name := range hoistedGlobalNames {
+				if _, ok := program.HoistedDeclarations[name].(*parser.FunctionLiteral); ok {
+					globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+					c.emitDeclareGlobal(globalIdx, name, vm.DeclareGlobalFunction|vm.DeclareGlobalCheck, 0, 0)
+				}
+			}
+			for _, name := range collectVarDeclarations(program.Statements) {
+				if _, isFunc := program.HoistedDeclarations[name]; isFunc {
+					continue
+				}
+				if _, _, found := c.currentSymbolTable.Resolve(name); found {
+					continue
+				}
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+				c.emitDeclareGlobal(globalIdx, name, vm.DeclareGlobalCheck, 0, 0)
+			}
+		}
 		for _, name := range hoistedGlobalNames {
 			hoistedNode := program.HoistedDeclarations[name]
 			funcLit, ok := hoistedNode.(*parser.FunctionLiteral)
@@ -939,9 +1435,20 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 				debugPrintf("[Compile Hoisting] ERROR: Hoisted node for '%s' is not FunctionLiteral (%T)\n", name, hoistedNode)
 				continue
 			}
+			if c.evalHoistsToEnv() {
+				c.hoistEvalFunctionToEnv(name, funcLit)
+				continue
+			}
 
 			// 1. Define the function name temporarily to allow self-recursion
-			c.currentSymbolTable.Define(name, nilRegister)
+			// (strict eval code already bound it to its eval-local register)
+			// The body's references to its own name resolve to the global
+			// binding (not a captured copy of the closure register), so an
+			// assignment like `function f() { f = 2 }` updates the binding
+			// every other reader - including a module's export - sees.
+			if !c.isStrictEvalCode() {
+				c.currentSymbolTable.DefineGlobal(name, c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name)))
+			}
 
 			// 2. Compile the function literal (creates chunk & function object)
 			// This will now properly detect self-recursion and include it in freeSymbols
@@ -955,14 +1462,28 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 			// 3. Create the Closure with the actual freeSymbols (not nil)
 			closureReg := c.emitClosure(c.regAlloc.Alloc(), funcConstIndex, funcLit, freeSymbols) // Use actual freeSymbols
 
+			if c.isStrictEvalCode() {
+				if sym, _, found := c.currentSymbolTable.Resolve(name); found && sym.Register != nilRegister {
+					c.emitMove(sym.Register, closureReg, funcLit.Token.Line)
+				}
+				c.regAlloc.Free(closureReg)
+				continue
+			}
+
 			// 4. Get global index and define as global symbol
-			globalIdx := c.GetOrAssignGlobalIndex(name)
+			globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 
 			// Update the symbol table entry to mark it as global
 			c.currentSymbolTable.DefineGlobal(name, globalIdx)
 
-			// 5. Emit OpSetGlobal to store the function in the VM's globals array
-			c.emitSetGlobal(globalIdx, closureReg, funcLit.Token.Line)
+			// 5. Store the function in the VM's globals array. Eval code
+			// creates the binding with CreateGlobalFunctionBinding, which
+			// also redefines an existing configurable global property.
+			if c.isIndirectEval || c.callerScopeDesc != nil {
+				c.emitDeclareGlobal(globalIdx, name, vm.DeclareGlobalFunction|vm.DeclareGlobalDeletable, closureReg, funcLit.Token.Line)
+			} else {
+				c.emitSetGlobal(globalIdx, closureReg, funcLit.Token.Line)
+			}
 
 			// 6. Mark as non-configurable (DontDelete) only for true top-level function declarations,
 			// not for eval-created bindings which should be configurable
@@ -986,18 +1507,43 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 		varNames := collectVarDeclarations(program.Statements)
 		debugPrintf("[Compile] Hoisting %d top-level var declarations\n", len(varNames))
 		for _, name := range varNames {
+			if c.evalHoistsToEnv() {
+				c.hoistEvalVarToEnv(name)
+				continue
+			}
 			// Skip if already defined (e.g., by a hoisted function with the same name)
 			if _, _, found := c.currentSymbolTable.Resolve(name); found {
 				debugPrintf("[Compile VarHoist] Skipping '%s' - already defined\n", name)
 				continue
 			}
+			// Strict eval code has its own variable environment (ECMA-262
+			// 19.2.1.1 PerformEval step 17): its vars stay eval-local.
+			if c.isStrictEvalCode() {
+				reg := c.regAlloc.Alloc()
+				c.emitLoadUndefined(reg, 0)
+				c.currentSymbolTable.Define(name, reg)
+				continue
+			}
 			// Define as global with undefined value
-			globalIdx := c.GetOrAssignGlobalIndex(name)
+			globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 			c.currentSymbolTable.DefineGlobal(name, globalIdx)
-			// Emit code to initialize to undefined
+			// Emit code to initialize to undefined. Use the *Init opcode, not
+			// plain OpSetGlobal: this is establishing a brand new `var`
+			// binding, which - like `let`/`const` - must not be blocked by a
+			// pre-existing non-writable global of the same name (e.g. `var
+			// undefined = 42`, see #440 follow-up; OpSetGlobalInit resets
+			// writability for exactly this reason).
+			//
+			// Eval code instead leaves an existing binding of the name
+			// alone (CreateGlobalVarBinding): `var x;` in eval must not reset
+			// the caller's x to undefined.
 			tempReg := c.regAlloc.Alloc()
-			c.emitLoadUndefined(tempReg, 0)
-			c.emitSetGlobal(globalIdx, tempReg, 0)
+			if c.isIndirectEval || c.callerScopeDesc != nil {
+				c.emitDeclareGlobal(globalIdx, name, vm.DeclareGlobalDeletable, tempReg, 0)
+			} else {
+				c.emitLoadUndefined(tempReg, 0)
+				c.emitSetGlobalInit(globalIdx, tempReg, 0)
+			}
 			c.regAlloc.Free(tempReg)
 			// Mark as non-configurable (DontDelete) only for true top-level var declarations,
 			// not for eval-created bindings which should be configurable
@@ -1012,25 +1558,64 @@ func (c *Compiler) Compile(node parser.Node) (*vm.Chunk, []errors.PaseratiError)
 	// --- Hoist let/const declarations with TDZ (Temporal Dead Zone) marker ---
 	// Let/const declarations are initialized with the Uninitialized marker at script start.
 	// This ensures that accessing them before their declaration line throws a ReferenceError.
-	// Skip TDZ hoisting for eval code - eval has different scoping rules.
-	if c.enclosing == nil && !c.isIndirectEval && c.callerScopeDesc == nil {
-		letConstNames := collectLetConstDeclarations(program.Statements)
-		debugPrintf("[Compile] TDZ hoisting %d top-level let/const declarations\n", len(letConstNames))
-		for _, name := range letConstNames {
-			// Skip if already defined (e.g., by a hoisted function with the same name - error in strict mode but allowed in sloppy)
-			if _, _, found := c.currentSymbolTable.Resolve(name); found {
-				debugPrintf("[Compile TDZHoist] Skipping '%s' - already defined\n", name)
-				continue
+	if c.enclosing == nil {
+		isEvalTopLevel := c.isIndirectEval || c.callerScopeDesc != nil
+		if !isEvalTopLevel {
+			letConstNames := collectLetConstDeclarations(program.Statements)
+			debugPrintf("[Compile] TDZ hoisting %d top-level let/const declarations\n", len(letConstNames))
+			for _, name := range letConstNames {
+				// Skip if already defined (e.g., by a hoisted function with the same name - error in strict mode but allowed in sloppy)
+				if _, _, found := c.currentSymbolTable.Resolve(name); found {
+					debugPrintf("[Compile TDZHoist] Skipping '%s' - already defined\n", name)
+					continue
+				}
+				// Define as global with Uninitialized value (TDZ)
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
+				c.currentSymbolTable.DefineGlobal(name, globalIdx)
+				// Emit code to initialize to Uninitialized (TDZ marker). Use
+				// the *Init opcode: this establishes a brand new let/const
+				// binding (in TDZ state), so - same reasoning as the var
+				// hoisting above - it must not be silently dropped by a
+				// pre-existing non-writable global of the same name (e.g.
+				// `let undefined = 42`, #440 follow-up). The TDZ guard itself
+				// keys off the Uninitialized sentinel value, not the
+				// writable flag, so resetting writability here is harmless.
+				tempReg := c.regAlloc.Alloc()
+				c.emitLoadUninitialized(tempReg, 0)
+				c.emitSetGlobalInit(globalIdx, tempReg, 0)
+				c.regAlloc.Free(tempReg)
+				debugPrintf("[Compile TDZHoist] TDZ hoisted let/const '%s' at global index %d\n", name, globalIdx)
 			}
-			// Define as global with Uninitialized value (TDZ)
-			globalIdx := c.GetOrAssignGlobalIndex(name)
-			c.currentSymbolTable.DefineGlobal(name, globalIdx)
-			// Emit code to initialize to Uninitialized (TDZ marker)
-			tempReg := c.regAlloc.Alloc()
-			c.emitLoadUninitialized(tempReg, 0)
-			c.emitSetGlobal(globalIdx, tempReg, 0)
-			c.regAlloc.Free(tempReg)
-			debugPrintf("[Compile TDZHoist] TDZ hoisted let/const '%s' at global index %d\n", name, globalIdx)
+		} else {
+			// Eval code creates its own fresh lexical Environment Record for let/const
+			// (ECMAScript EvalDeclarationInstantiation) - distinct from, and discarded
+			// after, the calling context's environment. It must never leak into the
+			// caller's or global scope, but still needs local TDZ: referencing one of
+			// these names before its declaration line - even from within the eval
+			// string itself - must throw a ReferenceError rather than silently falling
+			// through to an outer/global binding of the same name.
+			for _, stmt := range program.Statements {
+				switch s := stmt.(type) {
+				case *parser.LetStatement:
+					// A caller-local of the same name must be *shadowed*, not
+					// deferred to: the eval's own let/const always introduces a
+					// fresh binding in its own lexical environment. Only skip
+					// when this scope already has a real (non-caller-local)
+					// definition for the name (e.g. already hoisted above).
+					//
+					// Every declarator, not just s.Name (the legacy
+					// first-declaration alias): `eval("let a = 1, b = 2")` gave
+					// b no TDZ marker.
+					for _, name := range parser.DeclaredNames(s) {
+						c.predefineEvalLexicalName(name, false, s.Token.Line)
+					}
+				case *parser.ConstStatement:
+					// See the LetStatement case above.
+					for _, name := range parser.DeclaredNames(s) {
+						c.predefineEvalLexicalName(name, true, s.Token.Line)
+					}
+				}
+			}
 		}
 	}
 	// --- END let/const TDZ hoisting ---
@@ -1120,6 +1705,11 @@ func (c *Compiler) freeScopeRegisters(st *SymbolTable) {
 	if st == nil {
 		return
 	}
+	// Iterate in a fixed order. st.store is a map, so ranging it directly frees
+	// registers in Go's randomized map order; Free pushes onto a LIFO free list,
+	// so the next allocation pops whichever register happened to land last. That
+	// made one binary compile one input two different ways (nooga#50).
+	freeable := make([]Register, 0, len(st.store))
 	for _, sym := range st.store {
 		if sym.IsGlobal || sym.IsSpilled || sym.IsCallerLocal || sym.IsNamespaceProperty {
 			continue
@@ -1127,14 +1717,18 @@ func (c *Compiler) freeScopeRegisters(st *SymbolTable) {
 		if sym.Register == nilRegister {
 			continue
 		}
+		freeable = append(freeable, sym.Register)
+	}
+	sort.Slice(freeable, func(i, j int) bool { return freeable[i] < freeable[j] })
+	for _, reg := range freeable {
 		// Captured-by-reference registers must outlive the scope: an upvalue
 		// references the slot for the rest of the enclosing function.
-		if c.regAlloc.IsCaptured(sym.Register) {
+		if c.regAlloc.IsCaptured(reg) {
 			continue
 		}
 		// Drop the blanket pin applied at declaration, then reclaim the register.
-		c.regAlloc.Unpin(sym.Register)
-		c.regAlloc.Free(sym.Register)
+		c.regAlloc.Unpin(reg)
+		c.regAlloc.Free(reg)
 	}
 }
 
@@ -1145,9 +1739,17 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		panic("Compiler internal error: typeChecker is nil during compileNode")
 	}
 
-	if c.line != parser.GetTokenFromNode(node).Line {
-		c.line = parser.GetTokenFromNode(node).Line
+	if tok := parser.GetTokenFromNode(node); c.line != tok.Line {
+		c.line = tok.Line
+		c.markPosition(tok.Column)
 		debugPrintf("// DEBUG compiling line %d (%s)\n", c.line, c.compilingFuncName)
+	}
+
+	// References an eval-created binding may shadow (compile_eval_env.go).
+	if c.evalEnvBypass != nil || c.hasEvalEnvInScope() {
+		if res, handled, err := c.compileViaEvalEnv(node, hint); handled {
+			return res, err
+		}
 	}
 
 	// <<< ADDED: Enhanced node compilation logging >>>
@@ -1244,8 +1846,8 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		if hint == NoHint || hint == BadRegister {
 			hint = c.regAlloc.Alloc()
 		}
-		// Emit OpClosure using the generic emitter
-		c.emitClosureGeneric(hint, funcConstIndex, node.Token.Line, node.Name, freeSymbols)
+		// Emit OpClosure using the generic emitter (shorthand methods are not arrow functions)
+		c.emitClosureGeneric(hint, funcConstIndex, node.Token.Line, node.Name, freeSymbols, false)
 
 		return hint, nil
 
@@ -1265,6 +1867,9 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		if c.isCompilingFunctionBody {
 			c.isCompilingFunctionBody = false
 		}
+		// A function body's let/const sit between its direct evals and its
+		// variable environment too, so push for every block.
+		defer c.pushLexicalScope(lexicalDeclNames(node.Statements))()
 
 		// Create enclosed scope for inner blocks
 		var prevSymbolTable *SymbolTable
@@ -1275,82 +1880,80 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		}
 
 		// 0) Predefine block-scoped let/const and function-scoped var so inner closures can capture stable locations
-		// Reserve temp registers for spilling operations and general temp use
-		// We reserve a pool to ensure temps are available throughout the hoisting phase
-		const tempPoolSize = 16
+		// Reserve a single scratch register (spillTempReg) used by the predefine
+		// loop below to stage a spilled variable's initial value before storing
+		// it to its spill slot (see emitLoadUndefined/emitLoadUninitialized +
+		// emitStoreSpill call sites in this loop).
+		//
+		// This used to eagerly reserve a 16-register "pool" here (tempPoolSize),
+		// on the theory that the hoisting phase might need several temporaries
+		// at once - but only index 0 was ever read anywhere in this function;
+		// the other 15 were allocated, held untouched for the whole predefine
+		// loop, then freed without ever being used. Held-but-idle registers
+		// still count against a function's 255-register budget for as long as
+		// they're held, so this alone made every function with >238 parameters
+		// (or a comparably register-hungry body) fail to compile at all, with
+		// a misleading "expression too deeply nested" error - see paserati#455.
 		var tempPool []Register
 		var spillTempReg Register
 		spillTempUsed := false
 
 		if len(node.Statements) > 0 || len(node.HoistedDeclarations) > 0 {
-			tempPool = make([]Register, tempPoolSize)
-			for i := 0; i < tempPoolSize; i++ {
-				tempPool[i] = c.regAlloc.Alloc()
-			}
-			spillTempReg = tempPool[0] // Use first temp for spill operations
+			tempPool = []Register{c.regAlloc.Alloc()}
+			spillTempReg = tempPool[0] // Use first (only) temp for spill operations
 		}
 
 		if len(node.Statements) > 0 {
 			for _, stmt := range node.Statements {
 				switch s := stmt.(type) {
 				case *parser.LetStatement:
-					if s.Name != nil {
-						// Check if variable exists in CURRENT scope only (not outer scopes)
-						// to allow shadowing in enclosed block scopes
-						if _, alreadyInCurrentScope := c.currentSymbolTable.store[s.Name.Value]; !alreadyInCurrentScope {
-							reg, ok := c.regAlloc.TryAllocForVariable()
-							if ok {
-								c.currentSymbolTable.DefineTDZ(s.Name.Value, reg)
-								c.regAlloc.Pin(reg)
-								// Emit TDZ marker (Uninitialized value) into the register
-								c.emitLoadUninitialized(reg, s.Token.Line)
-								debugPrintf("// [BlockPredefine] Pre-defined let '%s' in register R%d (symbolTable=%p)\n", s.Name.Value, reg, c.currentSymbolTable)
-							} else {
-								// Variable register threshold reached, use spilling
-								spillIdx := c.AllocSpillSlot()
-								c.currentSymbolTable.DefineTDZSpilled(s.Name.Value, spillIdx)
-								// Emit TDZ marker to temp register, then store to spill slot
-								tempReg := c.regAlloc.Alloc()
-								c.emitLoadUninitialized(tempReg, s.Token.Line)
-								c.emitStoreSpill(spillIdx, tempReg, s.Token.Line)
-								c.regAlloc.Free(tempReg)
-								debugPrintf("// [BlockPredefine] Pre-defined let '%s' in SPILL SLOT %d (symbolTable=%p)\n", s.Name.Value, spillIdx, c.currentSymbolTable)
-							}
-						}
+					// Every declarator, not just s.Name (the legacy
+					// first-declaration alias) - see predefineLexicalName.
+					for _, name := range parser.DeclaredNames(s) {
+						c.predefineLexicalName(name, false, s.Token.Line)
 					}
 				case *parser.ConstStatement:
-					if s.Name != nil {
-						// Check if variable exists in CURRENT scope only (not outer scopes)
-						// to allow shadowing in enclosed block scopes
-						if _, alreadyInCurrentScope := c.currentSymbolTable.store[s.Name.Value]; !alreadyInCurrentScope {
-							reg, ok := c.regAlloc.TryAllocForVariable()
-							if ok {
-								c.currentSymbolTable.DefineConstTDZ(s.Name.Value, reg)
-								c.regAlloc.Pin(reg)
-								// Emit TDZ marker (Uninitialized value) into the register
-								c.emitLoadUninitialized(reg, s.Token.Line)
-								debugPrintf("// [BlockPredefine] Pre-defined const '%s' in register R%d (symbolTable=%p)\n", s.Name.Value, reg, c.currentSymbolTable)
-							} else {
-								// Variable register threshold reached, use spilling
-								spillIdx := c.AllocSpillSlot()
-								c.currentSymbolTable.DefineConstTDZSpilled(s.Name.Value, spillIdx)
-								// Emit TDZ marker to temp register, then store to spill slot
-								tempReg := c.regAlloc.Alloc()
-								c.emitLoadUninitialized(tempReg, s.Token.Line)
-								c.emitStoreSpill(spillIdx, tempReg, s.Token.Line)
-								c.regAlloc.Free(tempReg)
-								debugPrintf("// [BlockPredefine] Pre-defined const '%s' in SPILL SLOT %d (symbolTable=%p)\n", s.Name.Value, spillIdx, c.currentSymbolTable)
-							}
-						}
+					for _, name := range parser.DeclaredNames(s) {
+						c.predefineLexicalName(name, true, s.Token.Line)
 					}
 				case *parser.ObjectDestructuringDeclaration:
-					// Pre-define all variables from object destructuring pattern
-					// This is needed so closures can capture them before the destructuring is executed
-					// Use TDZ for let/const, regular Define for var
+					// Pre-define all variables from the pattern so closures can
+					// capture them before the destructuring executes.
+					//
+					// A `var` pattern is function-scoped and its names were already
+					// hoisted into the function (or module) scope by
+					// collectVarDeclarations. Pre-defining them again HERE, in the
+					// block's own table, created a second binding at a fresh
+					// register that shadowed the hoisted one - so the destructuring
+					// wrote to the shadow and a read after the block saw the
+					// still-undefined hoisted register. Route var to the function
+					// table, exactly as the VarStatement case below does.
 					useTDZ := s.Token.Type == lexer.LET || s.Token.Type == lexer.CONST
 					isConst := s.Token.Type == lexer.CONST
+					isVar := s.Token.Type == lexer.VAR
 					varNames := extractDestructuringVarNames(s)
 					for _, name := range varNames {
+						if isVar {
+							funcTable := c.varHoistTable()
+							if sym, _, found := funcTable.Resolve(name); found && (sym.Register != nilRegister || sym.IsSpilled || sym.IsGlobal) {
+								debugPrintf("// [BlockPredefine] var destructured '%s' already hoisted in function scope, skipping\n", name)
+								continue
+							}
+							reg, ok := c.regAlloc.TryAllocForVariable()
+							if ok {
+								funcTable.Define(name, reg)
+								c.emitLoadUndefined(reg, s.Token.Line)
+								debugPrintf("// [BlockPredefine] Pre-defined var destructured '%s' in register R%d in function scope\n", name, reg)
+							} else {
+								spillIdx := c.AllocSpillSlot()
+								funcTable.DefineSpilled(name, spillIdx)
+								spillTempUsed = true
+								c.emitLoadUndefined(spillTempReg, s.Token.Line)
+								c.emitStoreSpill(spillIdx, spillTempReg, s.Token.Line)
+								debugPrintf("// [BlockPredefine] Pre-defined var destructured '%s' in SPILL SLOT %d in function scope\n", name, spillIdx)
+							}
+							continue
+						}
 						if _, alreadyInCurrentScope := c.currentSymbolTable.store[name]; !alreadyInCurrentScope {
 							reg, ok := c.regAlloc.TryAllocForVariable()
 							if ok {
@@ -1389,12 +1992,43 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 						}
 					}
 				case *parser.ArrayDestructuringDeclaration:
-					// Pre-define all variables from array destructuring pattern
-					// Use TDZ for let/const, regular Define for var
+					// Pre-define all variables from the pattern so closures can
+					// capture them before the destructuring executes.
+					//
+					// A `var` pattern is function-scoped and its names were already
+					// hoisted into the function (or module) scope by
+					// collectVarDeclarations. Pre-defining them again HERE, in the
+					// block's own table, created a second binding at a fresh
+					// register that shadowed the hoisted one - so the destructuring
+					// wrote to the shadow and a read after the block saw the
+					// still-undefined hoisted register. Route var to the function
+					// table, exactly as the VarStatement case below does.
 					useTDZ := s.Token.Type == lexer.LET || s.Token.Type == lexer.CONST
 					isConst := s.Token.Type == lexer.CONST
+					isVar := s.Token.Type == lexer.VAR
 					varNames := extractArrayDestructuringVarNames(s)
 					for _, name := range varNames {
+						if isVar {
+							funcTable := c.varHoistTable()
+							if sym, _, found := funcTable.Resolve(name); found && (sym.Register != nilRegister || sym.IsSpilled || sym.IsGlobal) {
+								debugPrintf("// [BlockPredefine] var array destructured '%s' already hoisted in function scope, skipping\n", name)
+								continue
+							}
+							reg, ok := c.regAlloc.TryAllocForVariable()
+							if ok {
+								funcTable.Define(name, reg)
+								c.emitLoadUndefined(reg, s.Token.Line)
+								debugPrintf("// [BlockPredefine] Pre-defined var array destructured '%s' in register R%d in function scope\n", name, reg)
+							} else {
+								spillIdx := c.AllocSpillSlot()
+								funcTable.DefineSpilled(name, spillIdx)
+								spillTempUsed = true
+								c.emitLoadUndefined(spillTempReg, s.Token.Line)
+								c.emitStoreSpill(spillIdx, spillTempReg, s.Token.Line)
+								debugPrintf("// [BlockPredefine] Pre-defined var array destructured '%s' in SPILL SLOT %d in function scope\n", name, spillIdx)
+							}
+							continue
+						}
 						if _, alreadyInCurrentScope := c.currentSymbolTable.store[name]; !alreadyInCurrentScope {
 							reg, ok := c.regAlloc.TryAllocForVariable()
 							if ok {
@@ -1438,15 +2072,7 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 					// walk up to find the function-level symbol table
 					for _, declarator := range s.Declarations {
 						if declarator.Name != nil {
-							// Find the function-level symbol table (the one with Outer == nil OR whose Outer is from enclosing compiler)
-							funcTable := c.currentSymbolTable
-							for funcTable.Outer != nil {
-								// Stop if the outer scope belongs to an enclosing compiler (for nested functions)
-								if c.enclosing != nil && c.isDefinedInEnclosingCompiler(funcTable.Outer) {
-									break
-								}
-								funcTable = funcTable.Outer
-							}
+							funcTable := c.varHoistTable()
 
 							// Check if var already defined in function scope
 							if sym, _, found := funcTable.Resolve(declarator.Name.Value); !found || sym.Register == nilRegister {
@@ -1500,6 +2126,21 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		// For nested blocks at module level, vars are already hoisted by module-level hoisting.
 		// For nested blocks in functions, vars are already hoisted by the function body.
 		varNames := collectVarDeclarations(node.Statements)
+		if !needsEnclosedScope && c.isFunctionBody && !c.isArrowFunction && !c.chunk.IsStrict && parser.AssignsArguments(node) {
+			// Sloppy `arguments = v` rebinds the function's arguments binding:
+			// give it a variable (initialized to the arguments object below,
+			// like `var arguments`) so later reads see the new value.
+			hasArgumentsVar := false
+			for _, name := range varNames {
+				if name == "arguments" {
+					hasArgumentsVar = true
+					break
+				}
+			}
+			if !hasArgumentsVar {
+				varNames = append(varNames, "arguments")
+			}
+		}
 		if !needsEnclosedScope {
 			// This is a function body - hoist vars here
 			for _, name := range varNames {
@@ -1510,91 +2151,119 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				if _, alreadyInCurrentScope := c.currentSymbolTable.store[name]; alreadyInCurrentScope {
 					continue
 				}
-			// Allocate register and define the variable, initialize to undefined
-			reg, ok := c.regAlloc.TryAllocForVariable()
-			if ok {
-				c.currentSymbolTable.Define(name, reg)
-				// Special case: in non-strict mode, `var arguments` is initialized to the Arguments object
-				// Per ECMAScript spec, the arguments binding is initialized to the arguments object
-				if name == "arguments" && c.isFunctionBody && !c.isArrowFunction && !c.chunk.IsStrict {
-					c.emitGetArguments(reg, node.Token.Line)
-					debugPrintf("// [VarHoist] Hoisted var 'arguments' in R%d (initialized to Arguments object)\n", reg)
+				// Allocate register and define the variable, initialize to undefined
+				reg, ok := c.regAlloc.TryAllocForVariable()
+				if ok {
+					c.currentSymbolTable.Define(name, reg)
+					// Special case: in non-strict mode, `var arguments` is initialized to the Arguments object
+					// Per ECMAScript spec, the arguments binding is initialized to the arguments object
+					if name == "arguments" && c.isFunctionBody && !c.isArrowFunction && !c.chunk.IsStrict {
+						c.emitGetArguments(reg, node.Token.Line)
+						debugPrintf("// [VarHoist] Hoisted var 'arguments' in R%d (initialized to Arguments object)\n", reg)
+					} else {
+						// Initialize the register to undefined (hoisted vars start as undefined)
+						c.emitLoadUndefined(reg, node.Token.Line)
+						debugPrintf("// [VarHoist] Hoisted var '%s' in R%d (initialized to undefined)\n", name, reg)
+					}
+					// Don't pin - let smart pinning handle it when/if captured
 				} else {
-					// Initialize the register to undefined (hoisted vars start as undefined)
-					c.emitLoadUndefined(reg, node.Token.Line)
-					debugPrintf("// [VarHoist] Hoisted var '%s' in R%d (initialized to undefined)\n", name, reg)
+					// Variable threshold reached, use spilling
+					spillIdx := c.AllocSpillSlot()
+					c.currentSymbolTable.DefineSpilled(name, spillIdx)
+					// Special case: in non-strict mode, `var arguments` is initialized to the Arguments object
+					tempReg := c.regAlloc.Alloc()
+					if name == "arguments" && c.isFunctionBody && !c.isArrowFunction && !c.chunk.IsStrict {
+						c.emitGetArguments(tempReg, node.Token.Line)
+						debugPrintf("// [VarHoist] Hoisted var 'arguments' in SPILL SLOT %d (initialized to Arguments object)\n", spillIdx)
+					} else {
+						// Initialize spill slot to undefined
+						c.emitLoadUndefined(tempReg, node.Token.Line)
+						debugPrintf("// [VarHoist] Hoisted var '%s' in SPILL SLOT %d (initialized to undefined)\n", name, spillIdx)
+					}
+					c.emitStoreSpill(spillIdx, tempReg, node.Token.Line)
+					c.regAlloc.Free(tempReg)
 				}
-				// Don't pin - let smart pinning handle it when/if captured
-			} else {
-				// Variable threshold reached, use spilling
-				spillIdx := c.AllocSpillSlot()
-				c.currentSymbolTable.DefineSpilled(name, spillIdx)
-				// Special case: in non-strict mode, `var arguments` is initialized to the Arguments object
-				tempReg := c.regAlloc.Alloc()
-				if name == "arguments" && c.isFunctionBody && !c.isArrowFunction && !c.chunk.IsStrict {
-					c.emitGetArguments(tempReg, node.Token.Line)
-					debugPrintf("// [VarHoist] Hoisted var 'arguments' in SPILL SLOT %d (initialized to Arguments object)\n", spillIdx)
-				} else {
-					// Initialize spill slot to undefined
-					c.emitLoadUndefined(tempReg, node.Token.Line)
-					debugPrintf("// [VarHoist] Hoisted var '%s' in SPILL SLOT %d (initialized to undefined)\n", name, spillIdx)
+			}
+		} // end if !needsEnclosedScope (function body var hoisting)
+
+		// 0.6) Pre-register this block's own local class declarations BEFORE
+		// compiling ANY statement in this block below - not just its hoisted
+		// functions. A closure compiled at its own sequential position in
+		// this block's statement loop (an ordinary `const f = () => ...`, a
+		// plain function expression assigned to a binding - anything that
+		// isn't itself hoisted) can still be positioned earlier in source
+		// order than a class it references, as long as it's only actually
+		// *called* later, after the class has been declared - completely
+		// ordinary, common JS with no real TDZ violation. Originally this
+		// only ran when the block had hoisted functions, covering a hoisted
+		// function's own forward reference to a later sibling class (#141);
+		// generalizing the same pre-registration to every block (not just
+		// ones with hoisted declarations) additionally covers a non-hoisted
+		// closure doing the same thing (#144) - real JS scoping means a
+		// block-scoped class binding conceptually exists (in TDZ) for the
+		// entire block from the start, not just from its own declaration
+		// point onward, so any closure compiled anywhere in the block should
+		// be able to capture its final storage location. Without this, such
+		// a closure would resolve the class name before
+		// compileClassDeclaration has allocated its spill slot, baking in a
+		// dangling capture that can never be fixed up - same root-cause
+		// shape as #128 (a hoisted binding compiled before its own value
+		// exists), just for an ordinary sequential-position closure instead
+		// of a hoisted function or a closure nested directly inside the
+		// class body itself.
+		//
+		// Only for classes that will actually take compileClassDeclaration's
+		// local/spilled path (mirrors its own isGlobalClassScope check) - a
+		// class that will end up global-scoped there must NOT get a spill
+		// slot here, or an earlier-compiled closure would capture the wrong
+		// storage location once the class's own declaration switches to the
+		// global binding.
+		//
+		// Known remaining gap, NOT fixed here: this only covers a closure
+		// and the class it references being direct siblings in the *same*
+		// block (collectClassDeclarations looks at node.Statements, this
+		// block's own statement list only). A closure inside a *nested*
+		// block that references a class declared in an *enclosing* block
+		// still throws ReferenceError, because that nested block's own
+		// pre-registration pass never sees the outer block's statements.
+		// Same shape as #128's own documented loop-body limitation - a
+		// separate, deeper cross-scope-forward-reference problem than the
+		// same-scope one this targets.
+		if c.enclosing != nil || c.isIndirectEval {
+			classNames := collectClassDeclarations(node.Statements)
+			for _, name := range classNames {
+				if _, alreadyInCurrentScope := c.currentSymbolTable.store[name]; !alreadyInCurrentScope {
+					spillIdx := c.AllocSpillSlot()
+					// TDZ-marked, and the slot is seeded with the TDZ sentinel
+					// at runtime. Reserving the slot without either of those
+					// silently DELETED TDZ for class bindings: a spill slot
+					// reads as Undefined when unwritten, and neither the
+					// spilled-identifier nor the upvalue load path checked for
+					// the sentinel, so `try { C } catch {}` before `class C {}`
+					// stopped throwing ReferenceError and just yielded
+					// undefined. Caught in review by @mparrett on #143.
+					c.currentSymbolTable.DefineTDZSpilled(name, spillIdx)
+					// Seed the sentinel BEFORE any statement in this block
+					// runs, and on every entry to the block (this whole step
+					// re-executes per block entry, so a class in a loop body
+					// gets a fresh dead slot each iteration rather than
+					// inheriting the previous iteration's constructor).
+					sentinelReg := c.regAlloc.Alloc()
+					c.emitLoadUninitialized(sentinelReg, node.Token.Line)
+					c.emitStoreSpill(spillIdx, sentinelReg, node.Token.Line)
+					c.regAlloc.Free(sentinelReg)
+					debugPrintf("// [ClassHoist] Pre-defined local class '%s' in SPILL SLOT %d (TDZ-seeded) for early-closure forward reference\n", name, spillIdx)
 				}
-				c.emitStoreSpill(spillIdx, tempReg, node.Token.Line)
-				c.regAlloc.Free(tempReg)
 			}
 		}
-		} // end if !needsEnclosedScope (function body var hoisting)
 
 		// 1) Hoist function declarations within this block (function-scoped hoisting)
 		if len(node.HoistedDeclarations) > 0 {
-			debugPrintf("// [BlockStatement] Processing %d hoisted declarations\n", len(node.HoistedDeclarations))
-			// Sort hoisted function names for deterministic compilation order
-			// Go maps have non-deterministic iteration order, which can cause
-			// different register/spill slot assignments between runs
-			hoistedNames := make([]string, 0, len(node.HoistedDeclarations))
-			for name := range node.HoistedDeclarations {
-				hoistedNames = append(hoistedNames, name)
+			usedSpill, err := c.emitHoistedFunctionDeclarations(node.HoistedDeclarations, spillTempReg)
+			if err != nil {
+				return BadRegister, err
 			}
-			sort.Strings(hoistedNames)
-			// Pre-allocate registers (or spill slots) for all hoisted function names to enable mutual recursion with stable locations
-			for _, name := range hoistedNames {
-				if sym, _, found := c.currentSymbolTable.Resolve(name); !found || sym.Register == nilRegister {
-					reg, ok := c.regAlloc.TryAllocForVariable()
-					if ok {
-						c.currentSymbolTable.Define(name, reg)
-						c.regAlloc.Pin(reg)
-						debugPrintf("// [HoistedFunc] Pre-defined function '%s' in register R%d\n", name, reg)
-					} else {
-						// Variable register threshold reached, use spilling for hoisted function
-						spillIdx := c.AllocSpillSlot()
-						c.currentSymbolTable.DefineSpilled(name, spillIdx)
-						debugPrintf("// [HoistedFunc] Pre-defined function '%s' in SPILL SLOT %d\n", name, spillIdx)
-					}
-				}
-			}
-			// Compile each hoisted function and emit its closure into the preallocated register or spill slot
-			for _, name := range hoistedNames {
-				decl := node.HoistedDeclarations[name]
-				if funcLit, ok := decl.(*parser.FunctionLiteral); ok {
-					funcConstIndex, freeSymbols, err := c.compileFunctionLiteral(funcLit, name)
-					if err != nil {
-						return BadRegister, err
-					}
-					// Get the preallocated location for this name
-					sym, _, _ := c.currentSymbolTable.Resolve(name)
-					if sym.IsSpilled {
-						// Emit closure into temp register, then store to spill slot
-						spillTempUsed = true
-						c.emitClosure(spillTempReg, funcConstIndex, funcLit, freeSymbols)
-						c.emitStoreSpill(sym.SpillIndex, spillTempReg, funcLit.Token.Line)
-						debugPrintf("// [HoistedFunc] Emitted closure for '%s' to spill slot %d via temp R%d\n", name, sym.SpillIndex, spillTempReg)
-					} else {
-						bindingReg := sym.Register
-						c.emitClosure(bindingReg, funcConstIndex, funcLit, freeSymbols)
-						debugPrintf("// [HoistedFunc] Emitted closure for '%s' to register R%d\n", name, bindingReg)
-					}
-				}
-			}
+			spillTempUsed = spillTempUsed || usedSpill
 		}
 
 		// Free spillTempReg (the remaining temp pool register)
@@ -1657,8 +2326,14 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 
 		// Check specifically for NAMED function literals used as standalone statements.
 		// Anonymous ones are handled by the case *parser.FunctionLiteral above now.
-		if funcLit, ok := node.Expression.(*parser.FunctionLiteral); ok && funcLit.Name != nil {
+		if funcLit, ok := node.Expression.(*parser.FunctionLiteral); ok && funcLit.Name != nil && !funcLit.Parenthesized {
 			debugPrintf("// DEBUG ExprStmt: Handling NAMED function declaration '%s' as statement.\n", funcLit.Name.Value)
+
+			// Eval code hoisted its top-level declarations into the caller's
+			// eval env (compile_eval_env.go), leaving no symbol behind.
+			if c.evalHoistsToEnv() && c.currentSymbolTable.Outer == nil {
+				return BadRegister, nil
+			}
 
 			// Check if this function was already processed during hoisting
 			// For global hoisted functions, IsGlobal is true (but Register may be nilRegister since it was freed)
@@ -1689,9 +2364,13 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 			// 4. Update the symbol table entry with the register holding the closure.
 			c.currentSymbolTable.UpdateRegister(funcLit.Name.Value, bindingReg)
 
-			// 5. If at top level, also set as global variable
-			if c.enclosing == nil {
-				globalIdx := c.GetOrAssignGlobalIndex(funcLit.Name.Value)
+			// 5. If at top level, also set as global variable. Inside a block
+			// (a switch's case block) only a plain sloppy function gets the
+			// Annex B var binding; generators and async functions stay
+			// block-scoped.
+			if c.enclosing == nil && (c.currentSymbolTable.Outer == nil ||
+				(!funcLit.IsGenerator && !funcLit.IsAsync && !c.chunk.IsStrict)) {
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(funcLit.Name.Value))
 				c.emitSetGlobal(globalIdx, bindingReg, funcLit.Token.Line)
 				c.currentSymbolTable.DefineGlobal(funcLit.Name.Value, globalIdx)
 				// Mark as non-configurable (DontDelete) only for true top-level function declarations,
@@ -1743,6 +2422,8 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 
 		classDecl := &parser.ClassDeclaration{
 			Token:          node.Token,
+			SourceStart:    node.SourceStart,
+			SourceEnd:      node.SourceEnd,
 			Name:           className,
 			TypeParameters: node.TypeParameters,
 			SuperClass:     node.SuperClass,
@@ -1769,6 +2450,20 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 
 	case *parser.ObjectDestructuringDeclaration:
 		return c.compileObjectDestructuringDeclaration(node, hint)
+
+	case *parser.DeclarationGroup:
+		// A single let/const/var clause mixing plain bindings with destructuring
+		// patterns. The group adds no scope of its own - compile its members in
+		// source order, exactly as if they were siblings.
+		var lastReg Register = BadRegister
+		for _, decl := range node.Declarations {
+			reg, err := c.compileNode(decl, hint)
+			if err != nil {
+				return BadRegister, err
+			}
+			lastReg = reg
+		}
+		return lastReg, nil
 
 	case *parser.ReturnStatement: // Although less relevant for top-level script return
 		return c.compileReturnStatement(node, hint) // TODO: Fix this
@@ -1817,6 +2512,20 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		return c.compileWithStatement(node, hint)
 
 	// --- Module Statements ---
+	case *parser.RunInitializersStatement:
+		arrReg := c.regAlloc.Alloc()
+		defer c.regAlloc.Free(arrReg)
+		if _, err := c.compileNode(node.Initializers, arrReg); err != nil {
+			return BadRegister, err
+		}
+		thisReg := c.regAlloc.Alloc()
+		defer c.regAlloc.Free(thisReg)
+		if _, err := c.compileNode(&parser.ThisExpression{Token: node.Token}, thisReg); err != nil {
+			return BadRegister, err
+		}
+		c.emitRunInitializers(arrReg, thisReg, node.Token.Line)
+		return BadRegister, nil
+
 	case *parser.ImportDeclaration:
 		return c.compileImportDeclaration(node, hint)
 
@@ -1828,6 +2537,25 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 
 	case *parser.ExportAllDeclaration:
 		return c.compileExportAllDeclaration(node, hint)
+
+	case *parser.ExportAssignment:
+		// FIXME: `export =` does not set the module's export at runtime; the
+		// expression is evaluated for its effects, as before. Its types are
+		// exported by the checker.
+		return c.compileNode(&parser.ExpressionStatement{Token: node.Token, Expression: node.Expression}, hint)
+
+	case *parser.ImportEqualsDeclaration:
+		if node.Require != nil {
+			// FIXME: CommonJS require at runtime.
+			return BadRegister, NewCompileError(node, "import = require() is not supported at runtime")
+		}
+		if node.IsTypeOnly {
+			return BadRegister, nil
+		}
+		// import x = N.M: a constant bound to the entity's value.
+		decl := &parser.ConstStatement{Token: node.Token, Name: node.Name, Value: node.Entity,
+			Declarations: []*parser.VarDeclarator{{Name: node.Name, Value: node.Entity}}}
+		return c.compileNode(decl, hint)
 
 	// --- Expressions (excluding FunctionLiteral which is handled above) ---
 	case *parser.NumberLiteral:
@@ -1869,6 +2597,17 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		return hint, nil // ADDED: Explicit return
 
 	case *parser.UndefinedLiteral: // Added
+		// 'undefined' is not a reserved word - a local binding named
+		// 'undefined' shadows the global value (#440). This includes plain
+		// declarations (tracked in the symbol table) and import bindings
+		// (tracked separately in moduleBindings, e.g. `import { x as undefined }`).
+		// Delegate to normal identifier lookup when such a shadow exists.
+		_, _, foundLocal := c.currentSymbolTable.Resolve("undefined")
+		foundImport := c.moduleBindings != nil && c.moduleBindings.IsImported("undefined")
+		if foundLocal || foundImport {
+			shadowIdent := &parser.Identifier{Token: node.Token, Value: "undefined"}
+			return c.compileNode(shadowIdent, hint)
+		}
 		c.emitLoadUndefined(hint, node.Token.Line)
 		return hint, nil // ADDED: Explicit return
 
@@ -1899,8 +2638,18 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		// Check: isIndirectEval + no callerScopeDesc (no function context to inherit from) + no newTargetAvailable
 		// For direct eval, callerScopeDesc provides the enclosing function context.
 		// For arrow functions in indirect eval, they inherit newTargetAvailable from enclosing scope.
-		if c.isIndirectEval && c.callerScopeDesc == nil && !c.newTargetAvailable {
-			return BadRegister, NewCompileError(node, "new.target expression is not allowed in indirect eval")
+		// Only function code (including eval code called from it) may use
+		// new.target; arrows inherit availability from their enclosing code.
+		if !c.newTargetAvailable {
+			err := NewCompileError(node, "SyntaxError: new.target expression is not allowed here")
+			c.errors = append(c.errors, err)
+			return BadRegister, err
+		}
+		// Field initializers are inlined into the constructor, but their
+		// new.target is undefined.
+		if c.inFieldInitializerFunctionScope() {
+			c.emitLoadUndefined(hint, node.Token.Line)
+			return hint, nil
 		}
 		// Load new.target value from constructor context
 		c.emitLoadNewTarget(hint, node.Token.Line)
@@ -1919,35 +2668,42 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 		return hint, nil
 
 	case *parser.DynamicImportExpression:
-		// Compile the module specifier expression
+		// The specifier, then the options, are evaluated before import()
+		// does anything else (an abrupt completion there throws).
 		specifierReg := c.regAlloc.Alloc()
 		defer c.regAlloc.Free(specifierReg)
-
 		specifierReg, err := c.compileNode(node.Source, specifierReg)
 		if err != nil {
 			return nilRegister, err
 		}
-
-		// Emit dynamic import instruction
-		// For now, this will load the module synchronously (simplified implementation)
-		// TODO: Implement proper Promise-based async loading
-		c.emitDynamicImport(hint, specifierReg, node.Token.Line)
+		optionsReg := specifierReg
+		flags := vm.ImportPhaseEvaluation
+		if node.Options != nil {
+			optionsReg = c.regAlloc.Alloc()
+			defer c.regAlloc.Free(optionsReg)
+			optionsReg, err = c.compileNode(node.Options, optionsReg)
+			if err != nil {
+				return nilRegister, err
+			}
+			flags |= vm.DynamicImportHasOptions
+		}
+		c.emitDynamicImport(hint, specifierReg, optionsReg, flags, node.Token.Line)
 		return hint, nil
 
 	case *parser.DeferredImportExpression:
-		// Compile the module specifier expression
 		specifierReg := c.regAlloc.Alloc()
 		defer c.regAlloc.Free(specifierReg)
-
 		specifierReg, err := c.compileNode(node.Source, specifierReg)
 		if err != nil {
 			return nilRegister, err
 		}
-
-		// Emit deferred import instruction
-		// For now, treat it the same as dynamic import (simplified implementation)
-		// TODO: Implement proper deferred loading semantics
-		c.emitDynamicImport(hint, specifierReg, node.Token.Line)
+		phase := vm.ImportPhaseDefer
+		if node.Phase == "source" {
+			phase = vm.ImportPhaseSource
+		}
+		// FIXME: import.defer() evaluates the module eagerly; deferred
+		// evaluation (on first namespace access) is not implemented.
+		c.emitDynamicImport(hint, specifierReg, specifierReg, phase, node.Token.Line)
 		return hint, nil
 
 	case *parser.PrivateIdentifier:
@@ -2048,9 +2804,11 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 			if c.callerScopeDesc != nil {
 				if callerRegIdx := c.resolveCallerLocal(node.Value); callerRegIdx >= 0 {
 					debugPrintf("// DEBUG Identifier '%s': Found in caller scope at CallerR%d\n", node.Value, callerRegIdx)
-					c.emitOpCode(vm.OpGetCallerLocal, node.Token.Line)
-					c.emitByte(byte(hint))
-					c.emitByte(byte(callerRegIdx))
+					c.emitGetCallerBinding(hint, callerRegIdx, false, node.Token.Line)
+					return hint, nil
+				}
+				if upIdx := c.resolveCallerUpvalue(node.Value); upIdx >= 0 {
+					c.emitGetCallerBinding(hint, upIdx, true, node.Token.Line)
 					return hint, nil
 				}
 			}
@@ -2078,9 +2836,17 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				return hint, nil
 			}
 
-			// Variable not found in any scope, treat as a global variable access
-			// This will return undefined at runtime if the global doesn't exist
-			globalIdx := c.GetOrAssignGlobalIndex(node.Value)
+			// Variable not found in any scope, treat as a global variable access.
+			// This will return undefined at runtime if the global doesn't exist -
+			// UNLESS this name is one of this module's own top-level var/let/const
+			// declarations, not yet compiled (a hoisted function's body compiles
+			// before the module's sequential statements are reached). In that
+			// case the real declaration will (under module mode) write to a
+			// moduleGlobalKey-namespaced heap slot, so this reference must use
+			// the same namespaced key rather than a bare one, or it resolves to
+			// a different, never-written slot ("X is not defined" - #117, and
+			// its var-specific counterpart).
+			globalIdx := c.GetOrAssignGlobalIndex(c.unresolvedGlobalKey(node.Value))
 			c.emitGetGlobal(hint, globalIdx, node.Token.Line)
 			return hint, nil // Handle as global access
 		}
@@ -2094,10 +2860,8 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 			// If we're in the eval compiler (have callerScopeDesc), emit OpGetCallerLocal
 			// Load into the symbol's register so upvalue capture works correctly
 			if c.callerScopeDesc != nil {
-				// Emit OpGetCallerLocal to load value into the symbol's register
-				c.emitOpCode(vm.OpGetCallerLocal, node.Token.Line)
-				c.emitByte(byte(symbolRef.Register))
-				c.emitByte(byte(symbolRef.CallerLocalIndex))
+				// Load the caller's current value into the symbol's register
+				c.emitGetCallerBinding(symbolRef.Register, symbolRef.CallerLocalIndex, symbolRef.IsCallerUpvalue, node.Token.Line)
 				// Move to hint if different
 				if symbolRef.Register != hint {
 					c.emitMove(hint, symbolRef.Register, node.Token.Line)
@@ -2142,8 +2906,13 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				// This is a global recursive call - module mode top-level function
 				// The variable will be stored as a global, so use OpGetGlobal
 				debugPrintf("// DEBUG Identifier '%s': Recursive call to GLOBAL (IsGlobal=%v, isModuleLevelDef=%v), using OpGetGlobal\n", node.Value, symbolRef.IsGlobal, isModuleLevelDef)
-				// Get or assign the global index
-				globalIdx := c.GetOrAssignGlobalIndex(node.Value)
+				// Get or assign the global index. This name isn't marked
+				// IsGlobal yet (we're compiling its own initializer/body,
+				// before the real DefineGlobal call runs), but it WILL become
+				// one at this same module-level key - moduleGlobalKey must
+				// match here so this pre-derivation lands on the identical
+				// heap slot the real declaration later installs (#106).
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Value))
 				c.emitGetGlobal(hint, globalIdx, node.Token.Line)
 			} else {
 				// True local recursive call - needs upvalue capture
@@ -2166,12 +2935,22 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				c.emitGetGlobal(hint, symbolRef.GlobalIndex, node.Token.Line)
 			}
 		} else if !isLocal {
-			// Check if this is an imported identifier before treating as free variable
+			// Check if this is an imported identifier before treating as free variable.
+			// Imports are never registered in the symbol table under module mode (see
+			// processImportBinding), so a `found` symbolRef sharing a name with a
+			// module-level import is only ever a real, nearer binding (e.g. a
+			// parameter of an enclosing function shadowing the import) that Resolve
+			// correctly walked up to - never the import itself. Gating on
+			// symbolRef.Register == nilRegister (mirroring the isLocal path below)
+			// makes sure that real, closer binding is used instead of the
+			// name-only-matched import, fixing a nested function incorrectly seeing
+			// a module-level import through an enclosing function's same-named
+			// parameter (#501).
 			isModuleMode := c.IsModuleMode()
 			isImported := c.moduleBindings != nil && c.moduleBindings.IsImported(node.Value)
 			debugPrintf("// DEBUG Identifier '%s': NOT LOCAL, IsModuleMode=%v, IsImported=%v\n", node.Value, isModuleMode, isImported)
 
-			if isModuleMode && isImported {
+			if isModuleMode && isImported && symbolRef.Register == nilRegister {
 				debugPrintf("// DEBUG Identifier '%s': This is an imported name, generating runtime import resolution (non-local path)\n", node.Value)
 				// Generate code to resolve the import at runtime
 				c.emitImportResolve(hint, node.Value, node.Token.Line)
@@ -2183,7 +2962,10 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				// This is a module-level variable that's being defined (let/const in module scope)
 				// It will become a global, so use OpGetGlobal
 				debugPrintf("// DEBUG Identifier '%s': NOT LOCAL, Register==nilRegister, treating as module-level global\n", node.Value)
-				globalIdx := c.GetOrAssignGlobalIndex(node.Value)
+				// Same pre-derivation reasoning as the recursive-self-call case
+				// above: this name will become global at its module-scoped key
+				// once its own DefineGlobal call runs (#106).
+				globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Value))
 				c.emitGetGlobal(hint, globalIdx, node.Token.Line)
 			} else if c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
 				debugPrintf("// DEBUG Identifier '%s': NOT LOCAL, defined in OUTER FUNCTION, treating as FREE VARIABLE\n", node.Value)
@@ -2191,10 +2973,31 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 				// Use OpLoadFree to access it via closure mechanism
 				freeVarIndex := c.addFreeSymbol(node, &symbolRef)
 				c.emitLoadFree(hint, freeVarIndex, node.Token.Line)
+				// No TDZ check emitted here on purpose: OpLoadFree already
+				// performs an unconditional runtime TDZ check in the VM
+				// (see the `val.typ == TypeUninitialized` guard in vm.go's
+				// OpLoadFree case). That is strictly better than emitting
+				// OpCheckUninitialized here would be, because it is not
+				// subject to that opcode's self-rewrite-to-OpNop, so it keeps
+				// firing for every call rather than only the first. This is
+				// what makes an early call of a closure that captured a
+				// class's TDZ-seeded spill slot throw ReferenceError. Verified
+				// by removing an equivalent emitted check here and confirming
+				// the behavior is unchanged. OpLoadSpill has no such guard,
+				// which is why the two spilled paths below do need one.
 			} else if symbolRef.IsSpilled {
 				// Variable is spilled (stored in spill slot, not a register)
 				debugPrintf("// DEBUG Identifier '%s': NOT LOCAL, SPILLED variable in outer block scope, spillIdx=%d\n", node.Value, symbolRef.SpillIndex)
 				c.emitLoadSpill(hint, symbolRef.SpillIndex, node.Token.Line)
+				// Same missing TDZ check as the other spilled load path below.
+				// This is the branch a direct `C` reference in the class's own
+				// block takes (the block's table is an outer block scope of the
+				// same function), so leaving it out here made `try { C } catch`
+				// before `class C {}` yield the raw sentinel instead of
+				// throwing.
+				if symbolRef.IsTDZ {
+					c.emitCheckUninitialized(hint, node.Token.Line)
+				}
 			} else if c.currentFuncWithDepth > 0 {
 				// Inside a with block in the CURRENT function, with-object properties shadow outer block variables.
 				// NOTE: We use currentFuncWithDepth (not withBlockDepth) because this is still within
@@ -2222,6 +3025,12 @@ func (c *Compiler) compileNode(node parser.Node, hint Register) (Register, error
 			// LOCAL spilled variable - load from spill slot
 			debugPrintf("// DEBUG Identifier '%s': LOCAL SPILLED variable, spillIdx=%d\n", node.Value, symbolRef.SpillIndex)
 			c.emitLoadSpill(hint, symbolRef.SpillIndex, node.Token.Line)
+			// Spilled loads had no TDZ check at all, unlike the two
+			// register-based paths below, so a spilled let/const/class read
+			// before its declaration produced undefined instead of throwing.
+			if symbolRef.IsTDZ {
+				c.emitCheckUninitialized(hint, node.Token.Line)
+			}
 		} else {
 			debugPrintf("// DEBUG Identifier '%s': LOCAL variable, register=R%d\n", node.Value, symbolRef.Register) // <<< ADDED
 			// This is a standard local variable (handled by current stack frame)
@@ -2404,73 +3213,69 @@ func (c *Compiler) compileShorthandMethod(node *parser.ShorthandMethod, nameHint
 		functionCompiler.currentSymbolTable.Define(funcNameForLookup, nilRegister)
 	}
 
-	// 4. Define parameters in the function compiler's enclosed scope
+	// 4. Define parameters in the function compiler's enclosed scope:
+	// register-bound, or (paserati#467) spill-slot-bound once the register
+	// budget reserved for parameters is exhausted.
+	registerParamCount := 0
 	for _, param := range node.Parameters {
-		reg := functionCompiler.regAlloc.Alloc()
-		functionCompiler.currentSymbolTable.Define(param.Name.Value, reg)
-		// Pin the register since parameters can be captured by inner functions
-		functionCompiler.regAlloc.Pin(reg)
+		if _, usedRegister := functionCompiler.defineParamOrSpill(param.Name.Value); usedRegister {
+			registerParamCount++
+		}
+	}
+
+	// 4.5. Reserve the rest parameter's slot (if present) right here,
+	// before default-parameter compilation below gets a chance to allocate
+	// and free its own temporary registers - see
+	// compileFunctionLiteralWithOptions's step 2.4 for the full explanation
+	// of why this ordering matters (#443 investigation): when register-bound,
+	// the VM hard-codes the rest array's destination as register index
+	// `calleeFunc.Arity`, which is only correct if this is the very next
+	// register handed out after the named parameters above.
+	var restParamReg Register
+	var restParamSpillIdx uint16
+	var restParamIsSpilled bool
+	haveRestParam := node.RestParameter != nil
+	if haveRestParam {
+		restParamReg, restParamSpillIdx, restParamIsSpilled = functionCompiler.reserveRestParamSlot()
+		if !restParamIsSpilled {
+			registerParamCount++
+		}
 	}
 
 	// 5. Handle default parameters
 	for _, param := range node.Parameters {
 		if param.DefaultValue != nil {
-			// Get the parameter's register
+			// Get the parameter's symbol (register- or, paserati#467,
+			// spill-slot-bound)
 			symbol, _, exists := functionCompiler.currentSymbolTable.Resolve(param.Name.Value)
 			if !exists {
 				// This should not happen if parameter definition worked correctly
 				functionCompiler.addError(param.Name, fmt.Sprintf("parameter %s not found in symbol table", param.Name.Value))
 				continue
 			}
-			paramReg := symbol.Register
-
-			// Create a temporary register to hold undefined for comparison
-			undefinedReg := functionCompiler.regAlloc.Alloc()
-			functionCompiler.emitLoadUndefined(undefinedReg, param.Token.Line)
-
-			// Create another temporary register for the comparison result
-			compareReg := functionCompiler.regAlloc.Alloc()
-			functionCompiler.emitStrictEqual(compareReg, paramReg, undefinedReg, param.Token.Line)
-
-			// Jump if the comparison is false (parameter is not undefined, so keep original value)
-			jumpIfDefinedPos := functionCompiler.emitPlaceholderJump(vm.OpJumpIfFalse, compareReg, param.Token.Line)
-
-			// Free temporary registers
-			functionCompiler.regAlloc.Free(undefinedReg)
-			functionCompiler.regAlloc.Free(compareReg)
-
-			// Compile the default value expression
-			defaultValueReg := functionCompiler.regAlloc.Alloc()
-			_, err := functionCompiler.compileNode(param.DefaultValue, defaultValueReg)
-			if err != nil {
-				// Continue with compilation even if default value has errors
-				functionCompiler.addError(param.DefaultValue, fmt.Sprintf("error compiling default value for parameter %s", param.Name.Value))
-			} else {
-				// Move the default value to the parameter register
-				if defaultValueReg != paramReg {
-					functionCompiler.emitMove(paramReg, defaultValueReg, param.Token.Line)
-				}
-			}
-
-			// Patch the jump to come here (end of default value assignment)
-			functionCompiler.patchJump(jumpIfDefinedPos)
+			// No TDZ tracking here (matches this loop's pre-existing behavior).
+			functionCompiler.emitParamDefault(symbol, param.DefaultValue, -1, param.Token.Line, param.DefaultValue, param.Name.Value)
 		}
 	}
 
 	// 6. Handle rest parameter (if present)
-	if node.RestParameter != nil {
-		// Define the rest parameter in the symbol table
-		restParamReg := functionCompiler.regAlloc.Alloc()
-		// Handle both simple rest parameters (...args) and destructured (...[x, y])
+	// The register itself was already reserved at step 4.5, before default-
+	// value temp registers could get in its way.
+	if haveRestParam {
+		restParamName := "__rest__"
 		if node.RestParameter.Name != nil {
-			functionCompiler.currentSymbolTable.Define(node.RestParameter.Name.Value, restParamReg)
-			debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", node.RestParameter.Name.Value, restParamReg)
-		} else if node.RestParameter.Pattern != nil {
-			functionCompiler.currentSymbolTable.Define("__rest__", restParamReg)
-			debugPrintf("// [Compiler] Rest parameter (destructured) defined in R%d\n", restParamReg)
+			restParamName = node.RestParameter.Name.Value
 		}
-		// Pin the register since rest parameters can be captured by inner functions
-		functionCompiler.regAlloc.Pin(restParamReg)
+		// Handle both simple rest parameters (...args) and destructured (...[x, y])
+		if node.RestParameter.Name != nil || node.RestParameter.Pattern != nil {
+			if restParamIsSpilled {
+				functionCompiler.currentSymbolTable.DefineSpilled(restParamName, restParamSpillIdx)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in spill slot %d\n", restParamName, restParamSpillIdx)
+			} else {
+				functionCompiler.currentSymbolTable.Define(restParamName, restParamReg)
+				debugPrintf("// [Compiler] Rest parameter '%s' defined in R%d\n", restParamName, restParamReg)
+			}
+		}
 	}
 
 	// 7. Compile the body using the function compiler
@@ -2508,83 +3313,51 @@ func (c *Compiler) compileShorthandMethod(node *parser.ShorthandMethod, nameHint
 	arity := 0
 	length := 0
 	seenDefault := false
+	hasSimpleParams := node.RestParameter == nil
 	for _, param := range node.Parameters {
 		if param.IsThis {
 			continue
 		}
 		arity++
+		if param.IsDestructuring || param.DefaultValue != nil ||
+			(param.Name != nil && strings.HasPrefix(param.Name.Value, "__destructured_param_")) {
+			hasSimpleParams = false
+		}
 		if !seenDefault && param.DefaultValue == nil {
 			length++
 		} else {
 			seenDefault = true
 		}
 	}
+	functionChunk.HasSimpleParameterList = hasSimpleParams
 	funcValue := vm.NewFunction(arity, length, len(freeSymbols), int(regSize), node.RestParameter != nil, funcName, functionChunk, false, false, false, functionCompiler.hasLocalCaptures) // isGenerator=false, isAsync=false, isArrowFunction=false
+	funcValue.AsFunction().SourceText = c.sourceTextOf(node)
+	funcValue.AsFunction().NumRegisterParams = registerParamCount // paserati#467
 	constIdx := c.chunk.AddConstant(funcValue)
 
 	return constIdx, freeSymbols, nil
 }
 
-// compileArgumentsWithOptionalHandling compiles the provided arguments and pads missing optional
-// parameters with undefined values. Uses contiguous allocation to place arguments in their final positions.
+// compileArgumentsWithOptionalHandling compiles the provided call arguments
+// using contiguous allocation to place them in their final positions.
+//
+// It used to also pad the argument count up to the callee's declared
+// parameter count when the checker resolved a static function type with
+// trailing optional parameters the call omitted, emitting an explicit
+// OpLoadUndefined into each padded slot - see determineTotalArgCount
+// (compile_expression.go) for the full explanation of why that padding
+// was removed: the VM's own call setup (prepareCall, OpNew, and
+// OpTailCall/OpTailCallMethod's frame-reuse path) already independently
+// fills every declared parameter register up to Arity with Undefined
+// regardless of how many arguments the call site actually passed, so the
+// padding was redundant for default-parameter application and only
+// corrupted `arguments.length`/the arguments object's contents with a
+// phantom argument. finalArgCount is now simply the number of arguments
+// the caller actually wrote (spread elements expanded where their length
+// is known - see calculateEffectiveArgCount).
 func (c *Compiler) compileArgumentsWithOptionalHandling(node *parser.CallExpression, firstTargetReg Register) ([]Register, int, errors.PaseratiError) {
-	// 1. Determine the expected argument count including optional parameters
 	providedArgCount := len(node.Arguments)
-
-	// Get function type to check for optional parameters
-	functionType := node.Function.GetComputedType()
-	var expectedParamCount int
-	var optionalParams []bool
-
-	if functionType != nil {
-		if objType, ok := functionType.(*types.ObjectType); ok && objType.IsCallable() && len(objType.CallSignatures) > 0 {
-			// TODO: This is a temporary solution. The checker should resolve overloads during type checking
-			// and attach the specific selected signature to the call expression.
-			// For now, try to pick the best matching signature based on argument count
-			sig := objType.CallSignatures[0] // Default to first signature
-			bestMatch := sig
-			bestScore := -1
-
-			for _, candidateSig := range objType.CallSignatures {
-				score := 0
-				// Prefer exact parameter count match
-				if len(candidateSig.ParameterTypes) == providedArgCount {
-					score += 10
-				}
-				// Or compatible with optional parameters
-				requiredParams := 0
-				for i, isOptional := range candidateSig.OptionalParams {
-					if i < len(candidateSig.ParameterTypes) && !isOptional {
-						requiredParams++
-					}
-				}
-				if providedArgCount >= requiredParams && providedArgCount <= len(candidateSig.ParameterTypes) {
-					score += 5
-				}
-
-				if score > bestScore {
-					bestScore = score
-					bestMatch = candidateSig
-				}
-			}
-
-			expectedParamCount = len(bestMatch.ParameterTypes)
-			optionalParams = bestMatch.OptionalParams
-		}
-	}
-
-	// Determine final argument count (provided args + undefined padding for optional params)
 	finalArgCount := providedArgCount
-	if len(optionalParams) == expectedParamCount && providedArgCount < expectedParamCount {
-		// Count how many optional parameters we need to pad
-		for i := providedArgCount; i < expectedParamCount; i++ {
-			if i < len(optionalParams) && optionalParams[i] {
-				finalArgCount++
-			} else {
-				break // Stop at first required parameter
-			}
-		}
-	}
 
 	// 2. Ensure argument registers exist and build register list
 	// CRITICAL: Arguments must be at funcReg+1, funcReg+2, ... (VM calling convention)
@@ -2654,12 +3427,6 @@ func (c *Compiler) compileArgumentsWithOptionalHandling(node *parser.CallExpress
 		}
 	}
 
-	// 4. Pad missing optional parameters with undefined
-	for i := providedArgCount; i < finalArgCount; i++ {
-		targetReg := argRegs[i]
-		c.emitLoadUndefined(targetReg, node.Token.Line)
-	}
-
 	return argRegs, finalArgCount, nil
 }
 
@@ -2693,9 +3460,60 @@ func (c *Compiler) addFreeSymbol(node parser.Node, symbol *Symbol) uint16 {
 // Also sets newTargetAvailable - if scopeDesc is provided, new.target is available from caller.
 func (c *Compiler) SetCallerScopeDesc(scopeDesc *vm.ScopeDescriptor) {
 	c.callerScopeDesc = scopeDesc
-	// For direct eval (scopeDesc != nil), new.target is available from caller's context
-	// For indirect eval (scopeDesc == nil), new.target is not available
-	c.newTargetAvailable = scopeDesc != nil
+	// Direct eval code may use new.target only when its caller could
+	// (ECMA-262 19.2.1.1 PerformEval step 7: inFunction).
+	c.newTargetAvailable = scopeDesc != nil && scopeDesc.NewTargetAvailable
+}
+
+// inFieldInitializerFunctionScope reports whether the nearest non-arrow
+// function scope here is a class field initializer (inlined into the
+// constructor) rather than an ordinary function nested inside one, which
+// inherits isClassFieldInitializer from its enclosing compiler.
+func (c *Compiler) inFieldInitializerFunctionScope() bool {
+	cc := c
+	for cc.isArrowFunction && cc.enclosing != nil {
+		cc = cc.enclosing
+	}
+	return cc.isClassFieldInitializer && (cc.enclosing == nil || !cc.enclosing.isClassFieldInitializer)
+}
+
+// isStrictEvalCode reports whether this is the top-level compiler of strict
+// eval code, whose var and function declarations live in a fresh variable
+// environment instead of the caller's.
+func (c *Compiler) isStrictEvalCode() bool {
+	return c.enclosing == nil && c.chunk.IsStrict && (c.isIndirectEval || c.callerScopeDesc != nil)
+}
+
+// superPropertyAvailable reports whether code compiled here may use
+// super.x / super[x]: inside a method or class field initializer (which have
+// a [[HomeObject]]), inside an arrow nested in one, or in direct eval code
+// whose caller could (PerformEval step 7: inMethod).
+func (c *Compiler) superPropertyAvailable() bool {
+	for cc := c; cc != nil; cc = cc.enclosing {
+		if cc.isMethodCompilation || cc.isClassFieldInitializer {
+			return true
+		}
+		if cc.enclosing == nil {
+			return cc.callerScopeDesc != nil && cc.callerScopeDesc.HasSuperBinding
+		}
+		if !cc.isArrowFunction {
+			return false
+		}
+	}
+	return false
+}
+
+// checkSuperPropertyAllowed reports a SyntaxError for super property access
+// in top-level script code, or eval code not called from a function, where no
+// [[HomeObject]] can exist. For direct eval inside a function the home object
+// is only known at run time; OpGetSuper and friends throw the SyntaxError.
+func (c *Compiler) checkSuperPropertyAllowed(node parser.Node) errors.PaseratiError {
+	if c.enclosing != nil || c.callerScopeDesc != nil {
+		return nil
+	}
+	err := NewCompileError(node, "SyntaxError: 'super' keyword unexpected here")
+	c.errors = append(c.errors, err)
+	return err
 }
 
 // GetCallerScopeDesc returns the caller's scope descriptor (if any).
@@ -2752,6 +3570,126 @@ func (c *Compiler) ShouldUseHeapForEvalBinding(name string) bool {
 // Unlike Resolve(), this stops at function boundaries (doesn't cross into enclosing compilers).
 // This is used to check if a var was pre-defined during block hoisting in the SAME function.
 // Returns the symbol and the function-level table if found, otherwise returns zero Symbol and nil.
+// storeToHoistedVar emits the store for a `var` binding whose name was already
+// hoisted into this function's scope (or, at top level, to a global) by
+// collectVarDeclarations, and reports whether such a binding was found.
+//
+// `var` is function-scoped, so a declaration or loop head nested inside a block
+// must write *through* to the hoisted binding rather than define a new one -
+// defining one in the current scope shadows the hoisted register, so the value
+// lands in the shadow and a read after the block sees the still-undefined
+// hoisted binding. findVarInFunctionScope walks out of enclosing blocks but
+// stops at the enclosing compiler, so a var can never write into an outer
+// function's binding.
+func (c *Compiler) storeToHoistedVar(name string, valueReg Register, line int) bool {
+	sym, funcTable := c.findVarInFunctionScope(name)
+	if funcTable == nil {
+		return false
+	}
+	switch {
+	case sym.IsGlobal:
+		// Top-level var inside a block: the hoisted binding is a global.
+		c.emitSetGlobal(sym.GlobalIndex, valueReg, line)
+	case sym.IsSpilled:
+		c.emitStoreSpill(sym.SpillIndex, valueReg, line)
+	case sym.Register != nilRegister:
+		if valueReg != sym.Register {
+			c.emitMove(sym.Register, valueReg, line)
+		}
+	default:
+		// Symbol exists but has no storage yet - claim this register for it.
+		funcTable.Define(name, valueReg)
+		c.regAlloc.Pin(valueReg)
+	}
+	return true
+}
+
+// predefineLexicalName gives one let/const binding its TDZ marker in the current
+// block scope, so a read before the declaration line throws
+// "Cannot access '<name>' before initialization" rather than falling through to
+// an outer binding or reporting the name as undefined.
+//
+// A no-op when the name is already defined in the CURRENT scope only (not outer
+// scopes), which is what lets an inner block shadow an outer binding.
+//
+// Callers must invoke this once per declarator. The three sites that used to
+// inline this body all read the statement's legacy first-declaration alias
+// (s.Name), so `let a = 1, b = 2` marked only a.
+func (c *Compiler) predefineLexicalName(name string, isConst bool, line int) {
+	if _, alreadyInCurrentScope := c.currentSymbolTable.store[name]; alreadyInCurrentScope {
+		return
+	}
+	if reg, ok := c.regAlloc.TryAllocForVariable(); ok {
+		if isConst {
+			c.currentSymbolTable.DefineConstTDZ(name, reg)
+		} else {
+			c.currentSymbolTable.DefineTDZ(name, reg)
+		}
+		c.regAlloc.Pin(reg)
+		c.emitLoadUninitialized(reg, line)
+		debugPrintf("// [BlockPredefine] Pre-defined lexical '%s' in register R%d (symbolTable=%p)\n", name, reg, c.currentSymbolTable)
+		return
+	}
+	// Variable register threshold reached, use spilling.
+	spillIdx := c.AllocSpillSlot()
+	if isConst {
+		c.currentSymbolTable.DefineConstTDZSpilled(name, spillIdx)
+	} else {
+		c.currentSymbolTable.DefineTDZSpilled(name, spillIdx)
+	}
+	tempReg := c.regAlloc.Alloc()
+	c.emitLoadUninitialized(tempReg, line)
+	c.emitStoreSpill(spillIdx, tempReg, line)
+	c.regAlloc.Free(tempReg)
+	debugPrintf("// [BlockPredefine] Pre-defined lexical '%s' in SPILL SLOT %d (symbolTable=%p)\n", name, spillIdx, c.currentSymbolTable)
+}
+
+// predefineEvalLexicalName is predefineLexicalName for direct-eval code, where a
+// caller-local of the same name must be *shadowed* rather than deferred to: the
+// eval's own let/const always introduces a fresh binding in its own lexical
+// environment, so only a real (non-caller-local) definition already in this
+// scope suppresses the marker.
+func (c *Compiler) predefineEvalLexicalName(name string, isConst bool, line int) {
+	if existing, ok := c.currentSymbolTable.store[name]; ok && !existing.IsCallerLocal {
+		return
+	}
+	if reg, ok := c.regAlloc.TryAllocForVariable(); ok {
+		if isConst {
+			c.currentSymbolTable.DefineConstTDZ(name, reg)
+		} else {
+			c.currentSymbolTable.DefineTDZ(name, reg)
+		}
+		c.regAlloc.Pin(reg)
+		c.emitLoadUninitialized(reg, line)
+		return
+	}
+	spillIdx := c.AllocSpillSlot()
+	if isConst {
+		c.currentSymbolTable.DefineConstTDZSpilled(name, spillIdx)
+	} else {
+		c.currentSymbolTable.DefineTDZSpilled(name, spillIdx)
+	}
+	tempReg := c.regAlloc.Alloc()
+	c.emitLoadUninitialized(tempReg, line)
+	c.emitStoreSpill(spillIdx, tempReg, line)
+	c.regAlloc.Free(tempReg)
+}
+
+// varHoistTable returns the symbol table a `var` binding belongs in: this
+// compiler's function-level table, found by walking out of any enclosing block
+// scopes but stopping at the enclosing compiler (a var never lands in an outer
+// function's scope).
+func (c *Compiler) varHoistTable() *SymbolTable {
+	funcTable := c.currentSymbolTable
+	for funcTable.Outer != nil {
+		if c.enclosing != nil && c.isDefinedInEnclosingCompiler(funcTable.Outer) {
+			break
+		}
+		funcTable = funcTable.Outer
+	}
+	return funcTable
+}
+
 func (c *Compiler) findVarInFunctionScope(name string) (Symbol, *SymbolTable) {
 	// Walk up the scope chain within this compiler's function
 	funcTable := c.currentSymbolTable
@@ -2786,6 +3724,52 @@ func (c *Compiler) resolveCallerLocal(name string) int {
 	return -1
 }
 
+// paramScopeHasArguments reports whether this function's parameter scope
+// binds 'arguments': the implicit arguments object of a non-arrow function,
+// or a parameter of that name.
+func (c *Compiler) paramScopeHasArguments() bool {
+	if !c.isArrowFunction {
+		return true
+	}
+	for _, name := range c.parameterList {
+		if name == "arguments" {
+			return true
+		}
+	}
+	return false
+}
+
+// evalImmutableNames is ScopeDescriptor.ImmutableNames: the immutable local
+// bindings in scope (innermost binding of each name wins).
+func (c *Compiler) evalImmutableNames() map[string]bool {
+	var out map[string]bool
+	seen := map[string]bool{}
+	for t := c.currentSymbolTable; t != nil; t = t.Outer {
+		for name, sym := range t.store {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if sym.IsImmutable && !sym.IsGlobal {
+				if out == nil {
+					out = map[string]bool{}
+				}
+				out[name] = sym.IsStrictImmutable
+			}
+		}
+	}
+	return out
+}
+
+// evalParameterNames is ScopeDescriptor.ParameterNames: the parameter names
+// when a direct eval sits in a parameter initializer, else nil.
+func (c *Compiler) evalParameterNames() []string {
+	if !c.hasEvalInDefaultParam {
+		return nil
+	}
+	return append([]string(nil), c.parameterList...)
+}
+
 // generateScopeDescriptor creates a ScopeDescriptor from the current symbol table.
 // This is called when a function contains direct eval, to allow eval code to access local variables.
 func (c *Compiler) generateScopeDescriptor() *vm.ScopeDescriptor {
@@ -2794,12 +3778,19 @@ func (c *Compiler) generateScopeDescriptor() *vm.ScopeDescriptor {
 	if maxReg == 0 {
 		return &vm.ScopeDescriptor{
 			LocalNames:              []string{},
+			UpvalueNames:            c.upvalueNames(),
+			EvalEnvNames:            c.evalEnvNamesInScope(),
 			HasArgumentsBinding:     !c.isArrowFunction, // Non-arrow functions have implicit 'arguments'
 			InDefaultParameterScope: c.hasEvalInDefaultParam,
-			HasSuperBinding:         c.isMethodCompilation,                  // Methods have [[HomeObject]] for super
-			InClassFieldInitializer: c.hasEvalInFieldInitializer,            // Class field initializers forbid 'arguments' in eval
-			PrivateBrandStack:       c.convertBrandStackToVM(),              // Private field brand context
-			CurrentPrivateBrand:     c.currentPrivateBrand,                  // Current brand ID
+			ParamScopeHasArguments:  c.paramScopeHasArguments(),
+			HasLexicalArguments:     c.hasLexicalArguments,
+			ParameterNames:          c.evalParameterNames(),
+			ImmutableNames:          c.evalImmutableNames(),
+			HasSuperBinding:         c.superPropertyAvailable(),
+			NewTargetAvailable:      c.newTargetAvailable,
+			InClassFieldInitializer: c.hasEvalInFieldInitializer, // Class field initializers forbid 'arguments' in eval
+			PrivateBrandStack:       c.convertBrandStackToVM(),   // Private field brand context
+			CurrentPrivateBrand:     c.currentPrivateBrand,       // Current brand ID
 			CurrentPrivateBrandInfo: c.convertBrandInfoToVM(&c.currentPrivateBrandInfo),
 		}
 	}
@@ -2809,24 +3800,32 @@ func (c *Compiler) generateScopeDescriptor() *vm.ScopeDescriptor {
 
 	// Use allLocalNames if available (tracks all variables including those from popped scopes)
 	// Otherwise fall back to walking the current symbol table
-	if len(c.allLocalNames) > 0 {
-		for reg, name := range c.allLocalNames {
-			if int(reg) < len(localNames) {
-				localNames[reg] = name
-			}
+	// allLocalNames also covers block scopes that have closed; the
+	// function's own scope then wins for the registers it holds (pinned for
+	// the whole call). Either alone can miss names: a function may track
+	// only its eval env (compile_eval_env.go) in allLocalNames.
+	for reg, name := range c.allLocalNames {
+		if int(reg) < len(localNames) {
+			localNames[reg] = name
 		}
-	} else {
-		c.collectLocalNames(c.currentSymbolTable, localNames)
 	}
+	c.collectLocalNames(c.currentSymbolTable, localNames)
 
 	return &vm.ScopeDescriptor{
 		LocalNames:              localNames,
+		UpvalueNames:            c.upvalueNames(),
+		EvalEnvNames:            c.evalEnvNamesInScope(),
 		HasArgumentsBinding:     !c.isArrowFunction, // Non-arrow functions have implicit 'arguments'
 		InDefaultParameterScope: c.hasEvalInDefaultParam,
-		HasSuperBinding:         c.isMethodCompilation,                  // Methods have [[HomeObject]] for super
-		InClassFieldInitializer: c.hasEvalInFieldInitializer,            // Class field initializers forbid 'arguments' in eval
-		PrivateBrandStack:       c.convertBrandStackToVM(),              // Private field brand context
-		CurrentPrivateBrand:     c.currentPrivateBrand,                  // Current brand ID
+		ParamScopeHasArguments:  c.paramScopeHasArguments(),
+		HasLexicalArguments:     c.hasLexicalArguments,
+		ParameterNames:          c.evalParameterNames(),
+		ImmutableNames:          c.evalImmutableNames(),
+		HasSuperBinding:         c.superPropertyAvailable(),
+		NewTargetAvailable:      c.newTargetAvailable,
+		InClassFieldInitializer: c.hasEvalInFieldInitializer, // Class field initializers forbid 'arguments' in eval
+		PrivateBrandStack:       c.convertBrandStackToVM(),   // Private field brand context
+		CurrentPrivateBrand:     c.currentPrivateBrand,       // Current brand ID
 		CurrentPrivateBrandInfo: c.convertBrandInfoToVM(&c.currentPrivateBrandInfo),
 	}
 }
@@ -2946,10 +3945,16 @@ func (c *Compiler) trackLocalName(name string, reg Register) {
 	}
 }
 
-// emitPlaceholderJump emits a jump instruction with a placeholder offset (0xFFFF).
+// emitPlaceholderJump emits a jump instruction with a placeholder offset (0xFFFFFFFF).
 // Returns the position of the start of the jump instruction in the bytecode.
 // For OpJumpIfFalse, srcReg is the condition register.
 // For OpJump, srcReg is ignored (pass 0 or any value).
+//
+// The offset operand is 32-bit (see #482): a function whose compiled bytecode
+// is large enough to need a jump distance beyond a 16-bit signed range (real
+// generated code, such as ajv's compiled JSON-Schema validators, gets there)
+// used to be uncompilable. 32 bits away from ever mattering for a single
+// function's bytecode size is a good trade against the extra 2 bytes/jump.
 func (c *Compiler) emitPlaceholderJump(op vm.OpCode, srcReg Register, line int) int {
 	pos := len(c.chunk.Code)
 	if debugCompiler {
@@ -2959,9 +3964,9 @@ func (c *Compiler) emitPlaceholderJump(op vm.OpCode, srcReg Register, line int) 
 	c.emitOpCode(op, line)
 	if op == vm.OpJumpIfFalse || op == vm.OpJumpIfUndefined || op == vm.OpJumpIfNull || op == vm.OpJumpIfNullish {
 		c.emitByte(byte(srcReg)) // Register operand
-		c.emitUint16(0xFFFF)     // Placeholder offset
+		c.emitUint32(0xFFFFFFFF) // Placeholder offset
 	} else { // OpJump
-		c.emitUint16(0xFFFF) // Placeholder offset
+		c.emitUint32(0xFFFFFFFF) // Placeholder offset
 	}
 	return pos
 }
@@ -2977,7 +3982,7 @@ func (c *Compiler) patchJump(placeholderPos int) {
 	// OpPushBreak and OpPushContinue have no register operand, just the offset
 
 	// Calculate offset from the position *after* the jump instruction
-	jumpInstructionEndPos := operandStartPos + 2
+	jumpInstructionEndPos := operandStartPos + 4
 	offset := len(c.chunk.Code) - jumpInstructionEndPos
 
 	if debugCompiler {
@@ -2985,25 +3990,52 @@ func (c *Compiler) patchJump(placeholderPos int) {
 			placeholderPos, op, offset, jumpInstructionEndPos, len(c.chunk.Code))
 	}
 
-	if offset > math.MaxInt16 || offset < math.MinInt16 { // Use math constants
+	if offset > math.MaxInt32 || offset < math.MinInt32 { // Use math constants
 		c.recordJumpOverflow(placeholderPos, offset)
 		return
 	}
 
-	// Write the 16-bit offset back into the placeholder bytes (Big Endian)
-	c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)     // High byte
-	c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF) // Low byte
+	// Write the 32-bit offset back into the placeholder bytes (Big Endian)
+	writeInt32BE(c.chunk.Code[operandStartPos:operandStartPos+4], int32(offset))
 }
 
-// recordJumpOverflow reports a jump whose distance exceeds the 16-bit branch
+// emitBackwardJump emits an unconditional OpJump whose target (an already-known
+// earlier position, such as a loop's start) is encoded directly rather than via
+// a placeholder+patch, since the offset is known immediately. Used by loop
+// constructs to jump back to their condition/start.
+func (c *Compiler) emitBackwardJump(targetPC int, line int) {
+	c.emitJumpToKnownTarget(vm.OpJump, 0, targetPC, line)
+}
+
+// emitJumpToKnownTarget emits a jump instruction (conditional if srcReg's op
+// needs a register operand, e.g. OpJumpIfFalse; unconditional OpJump
+// otherwise) whose target position is already known, encoding the offset
+// directly rather than via a placeholder+patch.
+func (c *Compiler) emitJumpToKnownTarget(op vm.OpCode, srcReg Register, targetPC int, line int) {
+	c.emitOpCode(op, line)
+	hasRegOperand := op == vm.OpJumpIfFalse || op == vm.OpJumpIfUndefined || op == vm.OpJumpIfNull || op == vm.OpJumpIfNullish
+	if hasRegOperand {
+		c.emitByte(byte(srcReg))
+	}
+	jumpInstructionEndPos := len(c.chunk.Code) + 4
+	offset := targetPC - jumpInstructionEndPos
+	if offset > math.MaxInt32 || offset < math.MinInt32 {
+		c.recordJumpOverflow(len(c.chunk.Code)-1, offset)
+		c.emitUint32(0) // keep bytecode well-formed even though compile will fail
+		return
+	}
+	c.emitUint32(uint32(int32(offset)))
+}
+
+// recordJumpOverflow reports a jump whose distance exceeds the 32-bit branch
 // offset — i.e. a function too large for the bytecode format — as a graceful
 // compile error instead of panicking. The unpatched placeholder is harmless: a
 // non-empty error list aborts the compile before the chunk can run.
 func (c *Compiler) recordJumpOverflow(placeholderPos, offset int) {
 	c.errors = append(c.errors, &errors.CompileError{
 		Position: errors.Position{Line: c.chunk.GetLine(placeholderPos)},
-		Msg: fmt.Sprintf("function too large: a jump offset of %d bytes exceeds the 16-bit "+
-			"branch limit (±32767); split this function into smaller ones", offset),
+		Msg: fmt.Sprintf("function too large: a jump offset of %d bytes exceeds the 32-bit "+
+			"branch limit (±2147483647); split this function into smaller ones", offset),
 	})
 }
 
@@ -3016,7 +4048,7 @@ func (c *Compiler) patchJumpToTarget(placeholderPos int, targetPC int) {
 	}
 
 	// Calculate offset from the position *after* the jump instruction to the target
-	jumpInstructionEndPos := operandStartPos + 2
+	jumpInstructionEndPos := operandStartPos + 4
 	offset := targetPC - jumpInstructionEndPos
 
 	if debugCompiler {
@@ -3024,14 +4056,21 @@ func (c *Compiler) patchJumpToTarget(placeholderPos int, targetPC int) {
 			placeholderPos, op, offset, jumpInstructionEndPos, targetPC)
 	}
 
-	if offset > math.MaxInt16 || offset < math.MinInt16 {
+	if offset > math.MaxInt32 || offset < math.MinInt32 {
 		c.recordJumpOverflow(placeholderPos, offset)
 		return
 	}
 
-	// Write the 16-bit offset back into the placeholder bytes (Big Endian)
-	c.chunk.Code[operandStartPos] = byte(int16(offset) >> 8)     // High byte
-	c.chunk.Code[operandStartPos+1] = byte(int16(offset) & 0xFF) // Low byte
+	// Write the 32-bit offset back into the placeholder bytes (Big Endian)
+	writeInt32BE(c.chunk.Code[operandStartPos:operandStartPos+4], int32(offset))
+}
+
+// writeInt32BE writes a signed 32-bit value into 4 bytes, Big Endian.
+func writeInt32BE(dst []byte, v int32) {
+	dst[0] = byte(v >> 24)
+	dst[1] = byte(v >> 16)
+	dst[2] = byte(v >> 8)
+	dst[3] = byte(v)
 }
 
 // storeToLvalue is a helper function to store a value back to different types of lvalues
@@ -3044,17 +4083,20 @@ func (c *Compiler) storeToLvalue(lvalueKind int, identInfo, memberInfo, indexInf
 
 	switch lvalueKind {
 	case lvalueIdentifier:
-		info := identInfo.(struct {
-			targetReg    Register
-			isUpvalue    bool
-			upvalueIndex uint16 // 16-bit to support large closures
-			isGlobal     bool
-			globalIndex  uint16
-		})
-		if info.isGlobal {
+		info := identInfo.(updateIdentInfo)
+		if info.isCaller {
+			if info.targetReg != nilRegister && valueReg != info.targetReg {
+				c.emitMove(info.targetReg, valueReg, line)
+			}
+			c.emitSetCallerBinding(info.callerIndex, info.callerIsUpvalue, valueReg, line)
+		} else if info.isGlobal {
 			c.emitSetGlobal(info.globalIndex, valueReg, line)
 		} else if info.isUpvalue {
 			c.emitSetUpvalue(info.upvalueIndex, valueReg, line)
+		} else if info.isSpilled {
+			// Same defect as the fused path had: a spilled local's Register is
+			// zero, so moving into it writes R0 and drops the assignment.
+			c.emitStoreSpill(info.spillIndex, valueReg, line)
 		} else {
 			if valueReg != info.targetReg {
 				c.emitMove(info.targetReg, valueReg, line)
@@ -3086,6 +4128,19 @@ func (c *Compiler) storeToLvalue(lvalueKind int, identInfo, memberInfo, indexInf
 }
 
 // addError creates a CompileError and appends it to the compiler's error list.
+// addErrorWithCode reports a compile error tagged with the TypeScript error
+// code it corresponds to. Messages on coded diagnostics must match
+// TypeScript's wording exactly — see checker.addErrorWithCode.
+func (c *Compiler) addErrorWithCode(node parser.Node, code string, msg string) {
+	before := len(c.errors)
+	c.addError(node, msg)
+	if len(c.errors) > before {
+		if compileErr, ok := c.errors[len(c.errors)-1].(*errors.CompileError); ok {
+			compileErr.ErrorCode = code
+		}
+	}
+}
+
 func (c *Compiler) addError(node parser.Node, msg string) {
 	token := parser.GetTokenFromNode(node)
 	compileErr := &errors.CompileError{
@@ -3098,6 +4153,12 @@ func (c *Compiler) addError(node parser.Node, msg string) {
 		Msg: msg,
 	}
 	c.errors = append(c.errors, compileErr)
+}
+
+// resolutionError marks err as a module loading/linking failure.
+func resolutionError(err *errors.CompileError) *errors.CompileError {
+	err.Resolution = true
+	return err
 }
 
 func NewCompileError(node parser.Node, msg string) *errors.CompileError {
@@ -3122,6 +4183,7 @@ func (c *Compiler) pushLoopContext(loopStartPos, continueTargetPos int) {
 		ContinuePlaceholderPosList: make([]int, 0),
 	}
 	c.loopContextStack = append(c.loopContextStack, context)
+	context.WithDepth, context.WithCount = c.currentFuncWithDepth, c.currentFuncWithCount
 }
 
 // popLoopContext removes the current loop context from the stack.
@@ -3138,6 +4200,112 @@ func (c *Compiler) currentLoopContext() *LoopContext {
 		return nil
 	}
 	return c.loopContextStack[len(c.loopContextStack)-1]
+}
+
+// declareLoopBodyLocalRegister records that reg backs a let/const/class binding
+// declared directly in the innermost currently-compiling loop's body (#132),
+// so the loop can close any open upvalue pointing at it once each iteration
+// finishes - giving that iteration's closures their own captured value instead
+// of all iterations sharing whatever the register holds when the loop ends.
+// A no-op outside of a loop body. The register is pinned like a loop header's
+// per-iteration registers, for the same reason: it must not be handed to a
+// different declaration later in the same loop body, or closing it at the
+// iteration boundary could close the wrong variable's upvalue.
+//
+// The binding is recorded with EVERY enclosing loop context, not just the
+// innermost: a switch or a labeled statement pushes its own pseudo context
+// (for break) that never closes anything, so a binding in a switch case (or
+// in a block under a label) inside a loop was never closed. Its
+// register kept an open upvalue across iterations, and code earlier in the
+// loop body that had used the same register as a temporary (the switch's
+// case comparison, say) overwrote the captured value on the next iteration
+// (paserati#531). Closing at an outer loop's iteration boundary is always
+// safe: whatever binding occupies a loop-body register there is itself
+// per-iteration.
+func (c *Compiler) declareLoopBodyLocalRegister(reg Register) {
+	if len(c.loopContextStack) == 0 {
+		return
+	}
+	c.regAlloc.Pin(reg)
+	for _, lc := range c.loopContextStack {
+		lc.BodyPerIterationRegs = append(lc.BodyPerIterationRegs, reg)
+	}
+}
+
+// declareLoopBodyLocalSpill is declareLoopBodyLocalRegister's spill-slot
+// counterpart, for a class declared directly in a loop body - local class
+// name bindings always live in a spill slot (#128), never a register. Spill
+// slots are never reused (AllocSpillSlot is a monotonic counter), so unlike
+// the register case there's no need to pin anything against reuse.
+func (c *Compiler) declareLoopBodyLocalSpill(spillIdx uint16) {
+	// Every enclosing loop context, for the same reason as
+	// declareLoopBodyLocalRegister.
+	for _, lc := range c.loopContextStack {
+		lc.BodyPerIterationSpills = append(lc.BodyPerIterationSpills, spillIdx)
+	}
+}
+
+// trackIfLoopBodyLocal looks up name in the current symbol table and, if it
+// resolved to a local (non-global) register- or spill-backed binding, records
+// it against the innermost currently-compiling loop's body for per-iteration
+// closing (#132). Call this once a let/const/class declaration's binding has
+// reached its final form in the symbol table. A no-op if name didn't resolve
+// to a local binding, or outside of a loop body.
+func (c *Compiler) trackIfLoopBodyLocal(name string) {
+	sym, _, found := c.currentSymbolTable.Resolve(name)
+	if !found || sym.IsGlobal {
+		return
+	}
+	if sym.IsSpilled {
+		c.declareLoopBodyLocalSpill(sym.SpillIndex)
+	} else if sym.Register != nilRegister {
+		c.declareLoopBodyLocalRegister(sym.Register)
+	}
+}
+
+// headPerIterationBindings returns the storage of the bindings a let/const loop
+// *head* pattern introduced, so the loop can give each iteration a fresh one.
+// It is the header counterpart of trackIfLoopBodyLocal (#132), and exists
+// because a pattern head's bindings are created deep inside the destructuring
+// helpers - nested targets, defaults and rest elements all land in the symbol
+// table through different paths - so collecting registers at each binding site
+// would mean threading a sink through all of them. Looking the names up once
+// the pattern is bound gets every shape.
+//
+// Only the CURRENT scope is consulted, deliberately: unlike a body declaration,
+// whose binding is certainly in the current table by the time it is tracked, a
+// head pattern name may coincide with an outer binding. Resolving outward and
+// closing that register would clobber an enclosing scope's variable.
+func (c *Compiler) headPerIterationBindings(decl parser.Statement) (regs []Register, spills []uint16) {
+	for _, name := range parser.DeclaredNames(decl) {
+		sym, ok := c.currentSymbolTable.store[name]
+		if !ok || sym.IsGlobal {
+			continue
+		}
+		if sym.IsSpilled {
+			spills = append(spills, sym.SpillIndex)
+		} else if sym.Register != nilRegister {
+			regs = append(regs, sym.Register)
+		}
+	}
+	return regs, spills
+}
+
+// closeLoopBodyPerIterationBindings emits OpCloseUpvalue(Spill) for every
+// body-declared per-iteration binding tracked on lc (#132). Called at the
+// same point in each loop's compile where its own header per-iteration
+// registers are closed - once continues have been patched to land there, and
+// before the update/next-iteration step runs.
+func (c *Compiler) closeLoopBodyPerIterationBindings(lc *LoopContext, line int) {
+	if lc == nil {
+		return
+	}
+	for _, reg := range lc.BodyPerIterationRegs {
+		c.emitCloseUpvalue(reg, line)
+	}
+	for _, spillIdx := range lc.BodyPerIterationSpills {
+		c.emitCloseUpvalueSpill(spillIdx, line)
+	}
 }
 
 // --- Private Field Brand Tracking ---
@@ -3396,9 +4564,14 @@ func (c *Compiler) emitClosure(destReg Register, funcConstIndex uint16, node *pa
 // emitClosureGeneric is a generic version of emitClosure that works with any node type
 // that has Token.Line and Name fields (like ShorthandMethod)
 // OPTIMIZATION: If there are no upvalues, just load the function constant directly.
-func (c *Compiler) emitClosureGeneric(destReg Register, funcConstIndex uint16, line int, nameNode *parser.Identifier, freeSymbols []*Symbol) Register {
+// This optimization is unsafe for arrow functions: they always need their own
+// Closure wrapper so CapturedThis (and new.target/arguments inheritance) is
+// populated, even when they capture zero named free variables (e.g. an arrow
+// whose only free reference is `this`). Callers must pass isArrowFunction=true
+// for arrow functions so this path always goes through OpClosure instead.
+func (c *Compiler) emitClosureGeneric(destReg Register, funcConstIndex uint16, line int, nameNode *parser.Identifier, freeSymbols []*Symbol, isArrowFunction bool) Register {
 	// OPTIMIZATION: If no upvalues, just load the function constant
-	if len(freeSymbols) == 0 {
+	if len(freeSymbols) == 0 && !isArrowFunction {
 		debugPrintf("// [emitClosureGeneric OPTIMIZED] No upvalues, using OpLoadConstant instead of OpClosure\n")
 		c.emitLoadConstant(destReg, funcConstIndex, line)
 		return destReg
@@ -3450,7 +4623,12 @@ func (c *Compiler) emitClosureGeneric(destReg Register, funcConstIndex uint16, l
 				}
 			} else {
 				debugPrintf("// [emitClosureGeneric] Free '%s' is Local in same function, will capture from R%d\n", freeSym.Name, enclosingSymbol.Register)
-				c.regAlloc.Pin(enclosingSymbol.Register)
+				// PinCapture, not Pin: block-exit reclamation (freeScopeRegisters)
+				// drops plain pins and frees the register, so the next statement
+				// reused a captured block binding's slot and the closure read
+				// whatever landed there (paserati#531). emitClosure above already
+				// did this; arrows and methods come through here.
+				c.regAlloc.PinCapture(enclosingSymbol.Register)
 				upvalueDescriptors[i] = upvalueInfo{captureType: CaptureFromRegister, index: uint16(enclosingSymbol.Register)}
 			}
 		} else {
@@ -3499,137 +4677,6 @@ func (c *Compiler) emitClosureGeneric(destReg Register, funcConstIndex uint16, l
 
 	debugPrintf("// [emitClosureGeneric %s] Closure emitted to R%d. Set lastExprReg/Valid.\n", funcNameForLookup, destReg)
 	return destReg
-}
-
-// resolveRegisterMoves handles moving values from sourceRegs to consecutive target registers
-// starting at firstTargetReg. It correctly handles register cycles by using temporary registers.
-func (c *Compiler) resolveRegisterMoves(sourceRegs []Register, firstTargetReg Register, line int) {
-	argCount := len(sourceRegs)
-	if argCount == 0 {
-		return
-	}
-
-	// Create mapping of source -> target
-	moves := make(map[Register]Register)
-	for i, sourceReg := range sourceRegs {
-		targetReg := firstTargetReg + Register(i)
-		if sourceReg != targetReg {
-			moves[sourceReg] = targetReg
-		}
-	}
-
-	debugPrintf("// DEBUG RegisterMoves: Processing %d moves\n", len(moves))
-	for source, target := range moves {
-		debugPrintf("// DEBUG RegisterMoves: R%d -> R%d\n", source, target)
-	}
-
-	// Track which registers have been resolved
-	resolved := make(map[Register]bool)
-
-	// Process each move, handling cycles
-	for sourceReg, targetReg := range moves {
-		if resolved[sourceReg] {
-			continue
-		}
-
-		// Check if this is part of a cycle
-		cycle := c.findMoveCycle(sourceReg, moves, resolved)
-
-		debugPrintf("// DEBUG RegisterMoves: Found cycle starting from R%d: %v\n", sourceReg, cycle)
-
-		if len(cycle) > 1 {
-			// Handle cycle by using a temporary register
-			debugPrintf("// DEBUG RegisterMoves: Resolving cycle of length %d\n", len(cycle))
-			c.resolveCycle(cycle, moves, line)
-			// Mark all registers in the cycle as resolved
-			for _, reg := range cycle {
-				resolved[reg] = true
-			}
-		} else {
-			// Simple move, no cycle
-			debugPrintf("// DEBUG RegisterMoves: Simple move R%d -> R%d\n", sourceReg, targetReg)
-			c.emitMove(targetReg, sourceReg, line)
-			resolved[sourceReg] = true
-		}
-	}
-}
-
-// findMoveCycle detects if a register is part of a move cycle
-func (c *Compiler) findMoveCycle(startReg Register, moves map[Register]Register, resolved map[Register]bool) []Register {
-	visited := make(map[Register]bool)
-	path := []Register{}
-	current := startReg
-
-	for {
-		if resolved[current] {
-			// Already resolved, no cycle involving this register
-			return []Register{startReg}
-		}
-
-		if visited[current] {
-			// Found a cycle - find where it starts
-			cycleStart := -1
-			for i, reg := range path {
-				if reg == current {
-					cycleStart = i
-					break
-				}
-			}
-			if cycleStart >= 0 {
-				return path[cycleStart:] // Return just the cycle portion
-			}
-			break
-		}
-
-		visited[current] = true
-		path = append(path, current)
-
-		// Follow the move chain
-		next, exists := moves[current]
-		if !exists {
-			// Chain ends here, no cycle
-			return []Register{startReg}
-		}
-		current = next
-	}
-
-	// No cycle found
-	return []Register{startReg}
-}
-
-// resolveCycle breaks a register move cycle using a temporary register
-func (c *Compiler) resolveCycle(cycle []Register, moves map[Register]Register, line int) {
-	if len(cycle) <= 1 {
-		return
-	}
-
-	debugPrintf("// DEBUG ResolveCycle: Cycle %v\n", cycle)
-
-	// Use a temporary register to break the cycle
-	tempReg := c.regAlloc.Alloc()
-	debugPrintf("// DEBUG ResolveCycle: Using temp register R%d\n", tempReg)
-
-	// Move the first register to temp
-	debugPrintf("// DEBUG ResolveCycle: Move R%d -> R%d (first to temp)\n", cycle[0], tempReg)
-	c.emitMove(tempReg, cycle[0], line)
-
-	// Move each register to the next in sequence
-	for i := 0; i < len(cycle)-1; i++ {
-		sourceReg := cycle[i+1]
-		targetReg := moves[cycle[i]] // Fix: use moves[cycle[i]], not moves[cycle[i+1]]
-		debugPrintf("// DEBUG ResolveCycle: Move R%d -> R%d (chain move %d)\n", sourceReg, targetReg, i)
-		c.emitMove(targetReg, sourceReg, line)
-	}
-
-	// Move temp to the final position
-	firstReg := cycle[0]
-	targetReg := moves[firstReg]
-	debugPrintf("// DEBUG ResolveCycle: Move R%d -> R%d (temp to final)\n", tempReg, targetReg)
-	c.emitMove(targetReg, tempReg, line)
-
-	// Free the temporary register
-	c.regAlloc.Free(tempReg)
-	debugPrintf("// DEBUG ResolveCycle: Freed temp register R%d\n", tempReg)
 }
 
 // --- NEW: Global Variable Index Management ---
@@ -3741,6 +4788,38 @@ func (c *Compiler) GetGlobalIndex(name string) int {
 	return -1
 }
 
+// resolveExportGlobalIndex returns the heap index that a plain top-level name
+// currently resolves to for export purposes, preferring the symbol table's
+// own record over a fresh heap-allocator lookup by that same plain name.
+//
+// This matters because a module-scope class's heap slot may be keyed by
+// something other than its plain name (see moduleGlobalKey, #103/#106):
+// GetGlobalIndex(plainName) would then miss it and silently allocate an
+// unrelated, never-written slot. The symbol table always binds the plain
+// name to the real index regardless of how the underlying heap key was
+// derived, so consulting it first is correct for every top-level binding
+// kind, not just classes, and changes nothing for the plain-keyed ones.
+func (c *Compiler) resolveExportGlobalIndex(name string) int {
+	if globalIdx := c.lookupExportGlobalIndex(name); globalIdx >= 0 {
+		return globalIdx
+	}
+	return int(c.GetOrAssignGlobalIndex(name))
+}
+
+// lookupExportGlobalIndex is the non-allocating counterpart to
+// resolveExportGlobalIndex: it returns -1 (never allocates a fresh index) when
+// name isn't already bound anywhere. GetExportGlobalIndices relies on that -1
+// to skip names it can't resolve, falling back to findExportValueInHeap's
+// by-value heap scan; resolveExportGlobalIndex's "assign one if missing"
+// behavior would silently paper over that miss with an unrelated, never
+// -written slot instead of letting the fallback run.
+func (c *Compiler) lookupExportGlobalIndex(name string) int {
+	if sym, _, found := c.currentSymbolTable.Resolve(name); found && sym.IsGlobal {
+		return int(sym.GlobalIndex)
+	}
+	return c.GetGlobalIndex(name)
+}
+
 // SetGlobalIndex forces a global variable name to use a specific index
 // This is used to coordinate global indices between different compiler instances
 func (c *Compiler) SetGlobalIndex(name string, index int) {
@@ -3784,9 +4863,23 @@ func (c *Compiler) GetExportGlobalIndices() map[string]int {
 					// fmt.Printf("// [Compiler] GetExportGlobalIndices: Re-export '%s' maps to local global[%d]\n", exportName, globalIdx)
 				}
 			}
+		} else if exportRef.GlobalIndex >= 0 {
+			// Local export: prefer the index recorded on the ExportReference
+			// itself (set at DefineExport time, when the caller had the exact
+			// index in hand - e.g. a namespaced module-scope key, see
+			// moduleGlobalKey #103/#106, or "export * from" re-exporting
+			// another module's value under this module's own global). A
+			// fresh lookupExportGlobalIndex(exportRef.LocalName) re-derivation
+			// would miss both of those: neither is bound in the symbol table
+			// under its plain local name, and the heap slot itself may not be
+			// plain-keyed either.
+			exportIndices[exportName] = exportRef.GlobalIndex
 		} else {
-			// Local export: The export name should correspond to the local name in globals
-			if globalIdx := c.GetGlobalIndex(exportRef.LocalName); globalIdx >= 0 {
+			// No index recorded on the reference (declaration compiled before
+			// this export was processed, or a legacy caller) - fall back to
+			// re-deriving it, preferring the symbol table's own record over a
+			// fresh by-name heap lookup for the same reason as above.
+			if globalIdx := c.lookupExportGlobalIndex(exportRef.LocalName); globalIdx >= 0 {
 				exportIndices[exportName] = globalIdx
 				// fmt.Printf("// [Compiler] GetExportGlobalIndices: Local export '%s' maps to global[%d]\n", exportName, globalIdx)
 			}
@@ -3795,26 +4888,53 @@ func (c *Compiler) GetExportGlobalIndices() map[string]int {
 
 	// Handle default export if it exists
 	if c.moduleBindings.DefaultExport != nil {
-		defaultLocalName := c.moduleBindings.DefaultExport.LocalName
-		if globalIdx := c.GetGlobalIndex(defaultLocalName); globalIdx >= 0 {
+		if globalIdx := c.moduleBindings.DefaultExport.GlobalIndex; globalIdx >= 0 {
 			exportIndices["default"] = globalIdx
-			// fmt.Printf("// [Compiler] GetExportGlobalIndices: Default export '%s' maps to global[%d]\n", defaultLocalName, globalIdx)
+		} else {
+			defaultLocalName := c.moduleBindings.DefaultExport.LocalName
+			if globalIdx := c.GetGlobalIndex(defaultLocalName); globalIdx >= 0 {
+				exportIndices["default"] = globalIdx
+			}
 		}
 	}
 
 	return exportIndices
 }
 
+// GetReExports returns re-exports: named (`export { x } from "./mod"`) and
+// the names a bare `export * from` flattened in.
+func (c *Compiler) GetReExports() map[string]vm.ModuleReExport {
+	out := make(map[string]vm.ModuleReExport)
+	if !c.IsModuleMode() || c.moduleBindings == nil {
+		return out
+	}
+	for exportName, exportRef := range c.moduleBindings.ExportedNames {
+		if exportRef != nil && exportRef.IsReExport {
+			out[exportName] = vm.ModuleReExport{
+				SourceModule: exportRef.SourceModule,
+				SourceName:   exportRef.LocalName,
+			}
+		}
+	}
+	// Names a bare `export * from` flattened in (see StarReExports).
+	for exportName, sourceModule := range c.moduleBindings.StarReExports {
+		if _, named := out[exportName]; !named {
+			out[exportName] = vm.ModuleReExport{SourceModule: sourceModule, SourceName: exportName}
+		}
+	}
+	return out
+}
+
 // hasMethodInType checks if an object type has a method with the given name
 // This includes checking the object's own properties and any prototype chain
 func (c *Compiler) hasMethodInType(objType *types.ObjectType, methodName string) bool {
 	// Check own properties
-	if _, exists := objType.Properties[methodName]; exists {
+	if _, exists := objType.Props()[methodName]; exists {
 		return true
 	}
 
 	// Check in base types (prototypes)
-	for _, baseType := range objType.BaseTypes {
+	for _, baseType := range objType.Bases() {
 		if baseObjType, ok := baseType.(*types.ObjectType); ok {
 			if c.hasMethodInType(baseObjType, methodName) {
 				return true
@@ -3857,7 +4977,22 @@ func (c *Compiler) compileImportDeclaration(node *parser.ImportDeclaration, hint
 	}
 
 	// Generate OpEvalModule to ensure the module is loaded and executed
-	// Only emit if this module hasn't been processed yet
+	// Only emit if this module hasn't been processed yet. A deferred import
+	// (import defer * as ns) leaves evaluation to the first use of ns.
+	if node.IsDeferred {
+		// The asynchronous parts of the deferred module's graph (modules
+		// with top-level await) are still evaluated now, since evaluating
+		// them later could not be synchronous.
+		for _, spec := range c.asyncModulesOfDeferredImport(sourceModulePath) {
+			c.emitEvalModule(spec, node.Token.Line)
+		}
+		for _, spec := range node.Specifiers {
+			if ns, ok := spec.(*parser.ImportNamespaceSpecifier); ok && ns.Local != nil {
+				c.processImportBinding(ns.Local.Value, sourceModulePath, deferredNamespaceImport, ImportNamespaceRef)
+			}
+		}
+		return BadRegister, nil
+	}
 	if !c.processedModules[sourceModulePath] {
 		debugPrintf("// [Compiler] Generating OpEvalModule for import from: %s\n", sourceModulePath)
 		c.emitEvalModule(sourceModulePath, node.Token.Line)
@@ -3954,7 +5089,7 @@ func (c *Compiler) compileJSONImport(node *parser.ImportDeclaration, sourceModul
 
 			// Only allow importing "default"
 			if importSpec.Imported.Value != "default" {
-				return BadRegister, NewCompileError(node, fmt.Sprintf("JSON modules only have a 'default' export, cannot import '%s'", importSpec.Imported.Value))
+				return BadRegister, resolutionError(NewCompileError(node, fmt.Sprintf("JSON modules only have a 'default' export, cannot import '%s'", importSpec.Imported.Value)))
 			}
 
 			localName := importSpec.Local.Value
@@ -3984,14 +5119,10 @@ func (c *Compiler) compileJSONImport(node *parser.ImportDeclaration, sourceModul
 func (c *Compiler) processImportBinding(localName, sourceModule, sourceName string, importType ImportReferenceType) {
 	// If we're in module mode, use the module bindings for proper tracking
 	if c.IsModuleMode() {
-		// Since we're using a unified heap, the import should resolve to the same global index
-		// as the export. The source name (what we're importing) should have a global index.
-		globalIdx := c.GetGlobalIndex(sourceName)
-		if globalIdx == -1 {
-			// If not found, assign a new index (this coordinates the global index across modules)
-			globalIdx = int(c.GetOrAssignGlobalIndex(sourceName))
-		}
-		c.moduleBindings.DefineImport(localName, sourceModule, sourceName, importType, globalIdx)
+		// Imported names must not share unified-heap slots by export name
+		// (every module's `parse` / `default` would collide). Read the
+		// per-module snapshot via OpGetModuleExport instead.
+		c.moduleBindings.DefineImport(localName, sourceModule, sourceName, importType, -1)
 
 		// Try to resolve the actual value from the source module
 		resolvedValue := c.moduleBindings.ResolveImportedValue(localName)
@@ -4015,7 +5146,8 @@ func (c *Compiler) processImportBinding(localName, sourceModule, sourceName stri
 // Parallels type checker's checkExportNamedDeclaration
 func (c *Compiler) compileExportNamedDeclaration(node *parser.ExportNamedDeclaration, hint Register) (Register, errors.PaseratiError) {
 	// Type-only exports are handled during type checking only - no runtime code needed
-	if node.IsTypeOnly {
+	if node.IsTypeOnly || (node.Declaration != nil && isAmbientDeclaration(node.Declaration)) {
+		// `export type`, and `export declare ...`, which exports a type and no value.
 		debugPrintf("// [Compiler] Skipping type-only export\n")
 		return BadRegister, nil
 	}
@@ -4041,9 +5173,13 @@ func (c *Compiler) compileExportNamedDeclaration(node *parser.ExportNamedDeclara
 			// Re-export: export { x } from "module"
 			sourceModule := node.Source.Value
 			debugPrintf("// [Compiler] Re-export from: %s\n", sourceModule)
+			c.emitEvalModule(sourceModule, node.Token.Line)
 
 			for _, spec := range node.Specifiers {
 				if exportSpec, ok := spec.(*parser.ExportNamedSpecifier); ok {
+					if exportSpec.IsTypeOnly {
+						continue // `export { type T }` has no runtime binding
+					}
 					localName := getExportSpecName(exportSpec.Local)
 					exportName := getExportSpecName(exportSpec.Exported)
 
@@ -4058,6 +5194,9 @@ func (c *Compiler) compileExportNamedDeclaration(node *parser.ExportNamedDeclara
 			// Validate that the exported names exist and register them
 			for _, spec := range node.Specifiers {
 				if exportSpec, ok := spec.(*parser.ExportNamedSpecifier); ok {
+					if exportSpec.IsTypeOnly {
+						continue // `export { type T }` has no runtime binding
+					}
 					if exportSpec.Local == nil {
 						return BadRegister, NewCompileError(node, "export specifier missing local name")
 					}
@@ -4072,13 +5211,52 @@ func (c *Compiler) compileExportNamedDeclaration(node *parser.ExportNamedDeclara
 							// For now, we can't get the runtime value until execution
 							// So we register it with undefined and resolve later
 							// Get the global index for this export
-							globalIdx := c.GetGlobalIndex(localName)
-							if globalIdx == -1 {
-								globalIdx = int(c.GetOrAssignGlobalIndex(localName))
-							}
+							globalIdx := c.resolveExportGlobalIndex(localName)
 							c.moduleBindings.DefineExport(localName, exportName, vm.Undefined, nil, globalIdx)
 						}
 						debugPrintf("// [Compiler] Exported: %s as %s\n", localName, exportName)
+					} else if c.IsModuleMode() && c.moduleBindings.IsImported(localName) &&
+						c.moduleBindings.ImportedNames[localName].ImportType != ImportNamespaceRef {
+						// The local name isn't a local declaration - it's an
+						// imported named/default binding (import { X } from
+						// "./mod"; export { X };, or the default-import
+						// equivalent). Imported names are deliberately never
+						// defined in the symbol table (see processImportBinding
+						// above), so treat this the same as a direct re-export
+						// clause: resolve it through the import's own source
+						// module/name rather than this module's own scope.
+						// See paserati#163.
+						//
+						// A namespace import (import * as NS) falls through to
+						// the "not found" error below instead: its "source
+						// name" is the sentinel "*", which nothing downstream
+						// (GetReExports/VM.GetModuleExport) can resolve as a
+						// real export name, so accepting it here would silently
+						// compile to an undefined re-export rather than erroring.
+						importRef := c.moduleBindings.ImportedNames[localName]
+						c.moduleBindings.DefineReExport(exportName, importRef.SourceModule, importRef.SourceName)
+						debugPrintf("// [Compiler] Re-exported (via import): %s as %s from %s\n", importRef.SourceName, exportName, importRef.SourceModule)
+					} else if c.IsModuleMode() && c.moduleBindings.IsImported(localName) &&
+						c.moduleBindings.ImportedNames[localName].ImportType == ImportNamespaceRef {
+						// export { ns } where ns is a namespace import (import * as
+						// ns from "module"). Unlike named/default imports, "*" isn't
+						// a real export name in the source module to re-export by
+						// reference, but the namespace object itself is a genuine
+						// runtime value - materialize it into a global slot exactly
+						// like "export * as ns from 'module'" already does
+						// (compileExportAllDeclaration), and register that slot as
+						// a real (non-re-export) export. See paserati#424.
+						importRef := c.moduleBindings.ImportedNames[localName]
+						globalIdx := int(c.GetOrAssignGlobalIndex(c.moduleGlobalKey(exportName)))
+						c.moduleBindings.DefineExport(localName, exportName, vm.Undefined, nil, globalIdx)
+
+						nsReg := c.regAlloc.Alloc()
+						c.emitEvalModule(importRef.SourceModule, node.Token.Line)
+						c.emitCreateNamespace(nsReg, importRef.SourceModule, node.Token.Line)
+						c.emitSetGlobal(uint16(globalIdx), nsReg, node.Token.Line)
+						c.regAlloc.Free(nsReg)
+
+						debugPrintf("// [Compiler] Exported namespace import: %s as %s from %s\n", localName, exportName, importRef.SourceModule)
 					} else {
 						return BadRegister, NewCompileError(node, fmt.Sprintf("exported name '%s' not found in current scope", localName))
 					}
@@ -4099,16 +5277,63 @@ func (c *Compiler) compileExportDefaultDeclaration(node *parser.ExportDefaultDec
 
 	debugPrintf("// [Compiler] Processing default export\n")
 
-	// Compile the default export expression
-	resultReg, err := c.compileNode(node.Declaration, hint)
+	// Compile the default export expression. A named function declaration
+	// was hoisted as a module binding, so the export takes that binding's
+	// value; an anonymous function or class is named "default".
+	var resultReg Register
+	var err errors.PaseratiError
+	switch d := node.Declaration.(type) {
+	case *parser.FunctionLiteral:
+		if d.Name != nil && node.IsDeclaration {
+			resultReg, err = c.compileNode(d.Name, hint)
+		} else if d.Name == nil {
+			funcConstIndex, freeSymbols, compileErr := c.compileFunctionLiteral(d, "default")
+			if compileErr != nil {
+				return BadRegister, compileErr
+			}
+			resultReg = c.regAlloc.Alloc()
+			c.emitClosure(resultReg, funcConstIndex, d, freeSymbols)
+		} else {
+			resultReg, err = c.compileNode(d, hint)
+		}
+	case *parser.ArrowFunctionLiteral:
+		funcConstIndex, freeSymbols, compileErr := c.compileArrowFunctionWithName(d, "default")
+		if compileErr != nil {
+			return BadRegister, compileErr
+		}
+		resultReg = c.regAlloc.Alloc()
+		c.emitClosureGeneric(resultReg, funcConstIndex, d.Token.Line, &parser.Identifier{Token: d.Token, Value: "default"}, freeSymbols, true)
+	case *parser.ClassExpression:
+		if d.Name == nil {
+			// Same inferred-name convention as object literal properties: the
+			// prefix names the class without creating an inner binding.
+			d.Name = &parser.Identifier{Token: d.Token, Value: "__Inferred__default"}
+		}
+		resultReg, err = c.compileNode(d, hint)
+	default:
+		resultReg, err = c.compileNode(node.Declaration, hint)
+	}
 	if err != nil {
 		return BadRegister, err
 	}
 
 	// Register the default export
 	if c.IsModuleMode() {
-		// Get or assign a global index for the default export
-		globalIdx := c.GetOrAssignGlobalIndex("default")
+		key := "default"
+		if c.moduleBindings != nil && c.moduleBindings.ModulePath != "" {
+			key = c.moduleBindings.ModulePath + "\x00default"
+		}
+		// A named function declaration's default export is that function's
+		// own binding (ExportEntry local name = fn), so a later `fn = x`
+		// inside the module is visible through the default export. Alias the
+		// binding's slot instead of snapshotting its value into a new one.
+		if fl, ok := node.Declaration.(*parser.FunctionLiteral); ok && fl.Name != nil && node.IsDeclaration {
+			if idx := c.lookupExportGlobalIndex(fl.Name.Value); idx >= 0 {
+				c.moduleBindings.DefineExport(fl.Name.Value, "default", vm.Undefined, nil, idx)
+				return resultReg, nil
+			}
+		}
+		globalIdx := c.GetOrAssignGlobalIndex(key)
 		c.moduleBindings.DefineExport("default", "default", vm.Undefined, nil, int(globalIdx))
 
 		// IMPORTANT: Store the compiled value to the global slot
@@ -4144,29 +5369,66 @@ func (c *Compiler) compileExportAllDeclaration(node *parser.ExportAllDeclaration
 		return BadRegister, nil
 	}
 
-	sourceModuleRecord, err := c.moduleLoader.LoadModule(sourceModule, ".")
+	fromPath := "."
+	if c.moduleBindings != nil && c.moduleBindings.ModulePath != "" {
+		fromPath = c.moduleBindings.ModulePath
+	}
+	sourceModuleRecord, err := c.moduleLoader.LoadModule(sourceModule, fromPath)
 	if err != nil {
-		return BadRegister, NewCompileError(node, fmt.Sprintf("Failed to load source module '%s' for re-export: %v", sourceModule, err))
+		return BadRegister, resolutionError(NewCompileError(node, fmt.Sprintf("Failed to load source module '%s' for re-export: %v", sourceModule, err)))
 	}
 
-	// Get export names from the source module
-	// Try runtime values first, then fall back to export names
-	sourceExports := sourceModuleRecord.GetExportValues()
-	exportNames := sourceModuleRecord.GetExportNames()
-
-	debugPrintf("// [Compiler] Source module '%s' has %d runtime exports and %d export names\n", sourceModule, len(sourceExports), len(exportNames))
-
-	// If we have runtime exports, use those names (most reliable)
-	if len(sourceExports) > 0 {
-		exportNames = nil // Clear the names array
-		for exportName := range sourceExports {
-			exportNames = append(exportNames, exportName)
+	// "export * as ns from 'module'" binds a single namespace export; unlike bare
+	// "export *" it does NOT flatten the source module's names into this one.
+	if node.Exported != nil {
+		nsName := getExportSpecName(node.Exported)
+		if nsName == "" {
+			return BadRegister, NewCompileError(node, "invalid export name in 'export * as' declaration")
 		}
-		debugPrintf("// [Compiler] Using runtime export names: %v\n", exportNames)
-	} else if len(exportNames) > 0 {
-		debugPrintf("// [Compiler] Using export names from module record: %v\n", exportNames)
-	} else {
-		debugPrintf("// [Compiler] No exports found in source module\n")
+
+		// Namespace the heap key the same way any other top-level module
+		// binding is (see moduleGlobalKey, #103/#106): "ns" is a real new
+		// binding this module installs, exactly like a class or function
+		// declaration, and must not alias an unrelated module's same-named
+		// bare global.
+		globalIdx := int(c.GetOrAssignGlobalIndex(c.moduleGlobalKey(nsName)))
+		c.moduleBindings.DefineExport(nsName, nsName, vm.Undefined, nil, globalIdx)
+
+		nsReg := c.regAlloc.Alloc()
+		c.emitEvalModule(sourceModule, node.Token.Line)
+		c.emitCreateNamespace(nsReg, sourceModule, node.Token.Line)
+		c.emitSetGlobal(uint16(globalIdx), nsReg, node.Token.Line)
+		c.regAlloc.Free(nsReg)
+
+		debugPrintf("// [Compiler] Bound namespace export '%s' from '%s'\n", nsName, sourceModule)
+		return BadRegister, nil
+	}
+
+	// Get export names from the source module. Try runtime/checker-populated data
+	// first (checkExportAllDeclaration normally fills this in), then fall back to
+	// harvesting names from the source module's AST -- needed under skip-typecheck,
+	// where the checker never ran and never populated either map (see #99).
+	//
+	// visited starts empty (NOT pre-seeded with this module's own path): a mutual
+	// cycle like d.ts "export * from e.ts" / e.ts "export * from d.ts" must still
+	// discover d.ts's own local names when the traversal loops back through e.ts.
+	// collectExportAllNames marks each module visited as it is entered, which is
+	// enough on its own to stop a module (including this one) from being expanded
+	// more than once.
+	exportNames, collectErr := c.collectExportAllNames(sourceModuleRecord, sourceModule, make(map[string]bool), node)
+	if collectErr != nil {
+		// #433: real ESM link-time semantics fail the *whole* importing module
+		// synchronously when a re-exported ("export * from") module (direct or
+		// transitively, through a re-exported barrel) fails to load/parse -- it
+		// is not enough to just omit that module's names from the merged
+		// namespace, which is what silently happened before this check existed
+		// (LoadModule itself returns a nil `error` with the failure recorded
+		// only on the record, see moduleLoader.loadModuleSequential; a bare
+		// "export *" never called emitEvalModule/emitGetModuleExport per name,
+		// unlike a named import or "export * as ns from", so nothing ever
+		// tripped the runtime load-error check in vm.go either -- the failure
+		// had no code path left to surface through at all).
+		return BadRegister, collectErr
 	}
 
 	debugPrintf("// [Compiler] Will re-export %d names from '%s'\n", len(exportNames), sourceModule)
@@ -4175,47 +5437,158 @@ func (c *Compiler) compileExportAllDeclaration(node *parser.ExportAllDeclaration
 	// This transforms "export * from './math'" into:
 	// 1. Generate import resolution for each export
 	// 2. Store each imported value as a global (like normal exports do)
+	seen := make(map[string]bool, len(exportNames))
 	for _, exportName := range exportNames {
 		// Skip default exports for "export *" (TypeScript behavior)
 		if exportName == "default" {
 			debugPrintf("// [Compiler] Skipping default export '%s' in re-export all\n", exportName)
 			continue
 		}
+		if seen[exportName] {
+			// Diamond re-export (e.g. a barrel that export*s two modules which both
+			// transitively export*  the same shared module) - only emit it once.
+			continue
+		}
+		seen[exportName] = true
+
+		if c.moduleBindings.IsExported(exportName) || c.moduleBindings.ExplicitExports[exportName] {
+			// This module already exports this name itself (an own declaration
+			// exported earlier in source order, or - notably - a mutual re-export
+			// cycle where the "source" module's own name harvest looped back and
+			// picked up this module's name). Per spec, a module's own binding
+			// always wins over a star re-export of the same name; re-exporting it
+			// here would overwrite the correct value with a stale/self-referential
+			// one (see the "own local export vs. cyclic export *" case).
+			debugPrintf("// [Compiler] Skipping '%s' in re-export all: already exported locally\n", exportName)
+			continue
+		}
 
 		debugPrintf("// [Compiler] Re-exporting '%s' from '%s'\n", exportName, sourceModule)
 
-		// Get/assign global index for this re-export
-		globalIdx := int(c.GetOrAssignGlobalIndex(exportName))
-
-		// 1. Define the import binding (like processImportDeclaration does)
-		// Use -1 for GlobalIndex to force module export lookup instead of direct global access
+		// Namespace the heap key the same way "export * as ns" does above:
+		// this module's own re-exported binding for exportName is a real new
+		// global this module installs (see moduleGlobalKey, #103/#106).
+		key := c.moduleGlobalKey(exportName)
+		globalIdx := int(c.GetOrAssignGlobalIndex(key))
 		c.moduleBindings.DefineImport(exportName, sourceModule, exportName, ImportNamedRef, -1)
-
-		// 2. Define the export binding (like processExportDeclaration does)
 		c.moduleBindings.DefineExport(exportName, exportName, vm.Undefined, nil, globalIdx)
+		if c.moduleBindings.StarReExports == nil {
+			c.moduleBindings.StarReExports = make(map[string]string)
+		}
+		c.moduleBindings.StarReExports[exportName] = sourceModule
 
-		// 3. Generate bytecode to import and re-export the value
-		// Allocate a temporary register for the imported value
 		tempReg := c.regAlloc.Alloc()
-
-		// First ensure the source module is loaded
 		c.emitEvalModule(sourceModule, node.Token.Line)
-
-		// Then get the specific export from the source module
 		c.emitGetModuleExport(tempReg, sourceModule, exportName, node.Token.Line)
-
-		// Store the imported value as a global (like normal exports do)
-		globalIdxUint16 := c.GetOrAssignGlobalIndex(exportName)
+		globalIdxUint16 := c.GetOrAssignGlobalIndex(key)
 		c.emitSetGlobal(globalIdxUint16, tempReg, node.Token.Line)
-
-		debugPrintf("// [Compiler] Stored re-exported '%s' as global at index %d\n", exportName, globalIdxUint16)
-
-		// Free the temporary register
 		c.regAlloc.Free(tempReg)
 	}
 
-	debugPrintf("// [Compiler] Completed re-export transformation for %d exports\n", len(exportNames))
+	debugPrintf("// [Compiler] Completed re-export transformation for %d exports\n", len(seen))
 	return BadRegister, nil
+}
+
+// collectExportAllNames resolves the flattened set of names that "export * from
+// specifier" should re-export. It prefers already-populated data (runtime export
+// values, or export names the type checker's checkExportAllDeclaration recorded)
+// and falls back to harvesting names from the module's AST when neither is
+// available -- the case under skip-typecheck, where the checker never runs.
+//
+// It recurses into nested bare "export *" re-exports (a barrel re-exporting
+// another barrel is the common npm shape) and treats a nested "export * as ns"
+// as contributing exactly one name, "ns", per spec. visited guards against
+// re-export cycles by resolved module path.
+func (c *Compiler) collectExportAllNames(rec vm.ModuleRecord, specifier string, visited map[string]bool, node parser.Node) ([]string, errors.PaseratiError) {
+	resolvedPath := rec.GetResolvedPath()
+	if resolvedPath == "" {
+		resolvedPath = specifier
+	}
+	if visited[resolvedPath] {
+		return nil, nil
+	}
+	visited[resolvedPath] = true
+
+	// #433: a module that failed to load/parse must fail the *importing*
+	// module's compile, not just silently contribute zero names. LoadModule
+	// reports this only on the record (its own `error` return stays nil, see
+	// moduleLoader.loadModuleSequential) precisely so a failed dependency
+	// doesn't abort the whole program by itself -- a module is allowed to
+	// `import()` a broken one dynamically and handle the rejection. But a
+	// static "export * from" is unconditional and synchronous, like a static
+	// `import`/`export * as ns from`, and must propagate here exactly as
+	// those do.
+	if loadErr := rec.GetError(); loadErr != nil {
+		return nil, resolutionError(NewCompileError(node, fmt.Sprintf("Failed to load module '%s' for re-export: %v", specifier, loadErr)))
+	}
+
+	if exportValues := rec.GetExportValues(); len(exportValues) > 0 {
+		names := make([]string, 0, len(exportValues))
+		for name := range exportValues {
+			names = append(names, name)
+		}
+		return names, nil
+	}
+	if exportNames := rec.GetExportNames(); len(exportNames) > 0 {
+		return exportNames, nil
+	}
+
+	// Nothing populated yet - harvest from the source module's AST.
+	if c.moduleLoader == nil {
+		return nil, nil
+	}
+	// rec is this very module's record; only the concrete type exposes the AST.
+	concreteRec, _ := rec.(*modules.ModuleRecord)
+	if concreteRec != nil && concreteRec.AST == nil {
+		// The module's syntax was released after it compiled; its link
+		// summary has what the harvest below would find.
+		kept, ok := concreteRec.LinkSummary.(*linkModule)
+		if !ok {
+			return nil, nil
+		}
+		names := append([]string(nil), kept.exportNames...)
+		for _, spec := range kept.stars {
+			nestedRec, err := c.moduleLoader.LoadModule(spec, resolvedPath)
+			if err != nil {
+				continue
+			}
+			nestedNames, nestedErr := c.collectExportAllNames(nestedRec, spec, visited, node)
+			if nestedErr != nil {
+				return nil, nestedErr
+			}
+			names = append(names, nestedNames...)
+		}
+		return names, nil
+	}
+	if concreteRec == nil || concreteRec.AST == nil {
+		return nil, nil
+	}
+
+	names := c.extractExportNamesFromAST(concreteRec.AST)
+	for _, stmt := range concreteRec.AST.Statements {
+		all, ok := stmt.(*parser.ExportAllDeclaration)
+		if !ok || all.Source == nil {
+			continue
+		}
+		if all.Exported != nil {
+			// "export * as ns from '...'" contributes exactly one name: ns.
+			if nsName := getExportSpecName(all.Exported); nsName != "" {
+				names = append(names, nsName)
+			}
+			continue
+		}
+		// Nested bare "export * from '...'" - recurse into the nested source.
+		nestedRec, err := c.moduleLoader.LoadModule(all.Source.Value, resolvedPath)
+		if err != nil {
+			continue
+		}
+		nestedNames, nestedErr := c.collectExportAllNames(nestedRec, all.Source.Value, visited, node)
+		if nestedErr != nil {
+			return nil, nestedErr
+		}
+		names = append(names, nestedNames...)
+	}
+	return names, nil
 }
 
 // extractExportNamesFromAST extracts export names from a module's AST
@@ -4230,6 +5603,9 @@ func (c *Compiler) extractExportNamesFromAST(program *parser.Program) []string {
 	for _, stmt := range program.Statements {
 		switch node := stmt.(type) {
 		case *parser.ExportNamedDeclaration:
+			if node.Declaration != nil && isAmbientDeclaration(node.Declaration) {
+				continue // export declare ...: no runtime binding
+			}
 			if node.Declaration != nil {
 				// Direct export: export const x = 1; export function foo() {}
 				switch decl := node.Declaration.(type) {
@@ -4246,15 +5622,21 @@ func (c *Compiler) extractExportNamesFromAST(program *parser.Program) []string {
 						exportNames = append(exportNames, decl.Name.Value)
 					}
 				case *parser.ExpressionStatement:
-					// Handle function declarations: export function foo() {}
 					if expr, ok := decl.Expression.(*parser.FunctionLiteral); ok && expr.Name != nil {
 						exportNames = append(exportNames, expr.Name.Value)
+					}
+				case *parser.ClassDeclaration:
+					if decl.Name != nil {
+						exportNames = append(exportNames, decl.Name.Value)
 					}
 				}
 			} else if len(node.Specifiers) > 0 {
 				// Named exports: export { x, y }
 				for _, spec := range node.Specifiers {
 					if exportSpec, ok := spec.(*parser.ExportNamedSpecifier); ok {
+						if exportSpec.IsTypeOnly {
+							continue // `export { type T }` has no runtime binding
+						}
 						if exportSpec.Local != nil {
 							// Use the export name (or local name if no alias)
 							exportName := getExportSpecName(exportSpec.Local)
@@ -4281,59 +5663,57 @@ func (c *Compiler) extractExportNamesFromAST(program *parser.Program) []string {
 // Parallels type checker's processExportDeclaration
 func (c *Compiler) processExportDeclaration(decl parser.Statement) {
 	switch d := decl.(type) {
-	case *parser.LetStatement:
-		if c.IsModuleMode() {
-			if d.Name != nil {
-				// Let/const declarations also get stored as globals at top-level
-				globalIdx := c.GetGlobalIndex(d.Name.Value)
-				if globalIdx == -1 {
-					globalIdx = int(c.GetOrAssignGlobalIndex(d.Name.Value))
-				}
-				c.moduleBindings.DefineExport(d.Name.Value, d.Name.Value, vm.Undefined, d, globalIdx)
-				debugPrintf("// [Compiler] Exported let: %s at global[%d]\n", d.Name.Value, globalIdx)
-			}
+	case *parser.LetStatement, *parser.ConstStatement, *parser.VarStatement,
+		*parser.ObjectDestructuringDeclaration, *parser.ArrayDestructuringDeclaration,
+		*parser.DeclarationGroup:
+		// Every name the declaration binds is exported, not just the first
+		// declarator - and a destructuring pattern binds several. Reading the
+		// statement's legacy first-declarator Name field exported exactly one
+		// name (and, for a multi-declarator clause, the *last* one, because
+		// compileLetStatement aliases node.Name to each declarator as it goes
+		// and the declaration is compiled before we get here); a destructuring
+		// declaration had no case at all, so `export const {a} = obj` exported
+		// nothing.
+		if !c.IsModuleMode() {
+			return
 		}
-
-	case *parser.VarStatement:
-		if c.IsModuleMode() {
-			if d.Name != nil {
-				// Var declarations also get stored as globals at top-level
-				globalIdx := c.GetGlobalIndex(d.Name.Value)
-				if globalIdx == -1 {
-					globalIdx = int(c.GetOrAssignGlobalIndex(d.Name.Value))
-				}
-				c.moduleBindings.DefineExport(d.Name.Value, d.Name.Value, vm.Undefined, d, globalIdx)
-				debugPrintf("// [Compiler] Exported var: %s at global[%d]\n", d.Name.Value, globalIdx)
-			}
-		}
-
-	case *parser.ConstStatement:
-		if c.IsModuleMode() {
-			if d.Name != nil {
-				// Let/const declarations also get stored as globals at top-level
-				globalIdx := c.GetGlobalIndex(d.Name.Value)
-				if globalIdx == -1 {
-					globalIdx = int(c.GetOrAssignGlobalIndex(d.Name.Value))
-				}
-				c.moduleBindings.DefineExport(d.Name.Value, d.Name.Value, vm.Undefined, d, globalIdx)
-				debugPrintf("// [Compiler] Exported const: %s at global[%d]\n", d.Name.Value, globalIdx)
-			}
+		for _, name := range parser.DeclaredNames(decl) {
+			// Top-level let/const/var and pattern bindings are all stored as
+			// globals. Prefer the symbol table's own record over a fresh by-name
+			// heap lookup: a top-level binding's heap slot may be keyed by
+			// something other than its plain name (see moduleGlobalKey,
+			// #103/#106), which GetGlobalIndex(plainName) would miss entirely.
+			globalIdx := c.resolveExportGlobalIndex(name)
+			c.moduleBindings.DefineExport(name, name, vm.Undefined, decl, globalIdx)
+			debugPrintf("// [Compiler] Exported declaration binding: %s at global[%d]\n", name, globalIdx)
 		}
 
 	case *parser.ExpressionStatement:
 		// Handle function declarations in expression statements
 		if expr, ok := d.Expression.(*parser.FunctionLiteral); ok && expr.Name != nil {
 			if c.IsModuleMode() {
-				// Function declarations are automatically stored as globals at top-level
-				// Get the global index that was already assigned during function compilation
-				globalIdx := c.GetGlobalIndex(expr.Name.Value)
-				if globalIdx == -1 {
-					// If not found, assign a new one (though this shouldn't happen for functions)
-					globalIdx = int(c.GetOrAssignGlobalIndex(expr.Name.Value))
-				}
+				// Function declarations are automatically stored as globals at
+				// top-level. Get the global index that was already assigned
+				// during function compilation - via resolveExportGlobalIndex,
+				// not a fresh plain-name lookup, since a top-level function's
+				// heap slot may be namespaced (see moduleGlobalKey, #103/#106).
+				globalIdx := c.resolveExportGlobalIndex(expr.Name.Value)
 				c.moduleBindings.DefineExport(expr.Name.Value, expr.Name.Value, vm.Undefined, d, globalIdx)
 				debugPrintf("// [Compiler] Exported function: %s at global[%d]\n", expr.Name.Value, globalIdx)
 			}
+		} else if expr, ok := d.Expression.(*parser.ClassExpression); ok && expr.Name != nil {
+			if c.IsModuleMode() {
+				globalIdx := c.resolveExportGlobalIndex(expr.Name.Value)
+				c.moduleBindings.DefineExport(expr.Name.Value, expr.Name.Value, vm.Undefined, d, globalIdx)
+				debugPrintf("// [Compiler] Exported class expression: %s at global[%d]\n", expr.Name.Value, globalIdx)
+			}
+		}
+
+	case *parser.ClassDeclaration:
+		if c.IsModuleMode() && d.Name != nil {
+			globalIdx := c.resolveExportGlobalIndex(d.Name.Value)
+			c.moduleBindings.DefineExport(d.Name.Value, d.Name.Value, vm.Undefined, d, globalIdx)
+			debugPrintf("// [Compiler] Exported class: %s at global[%d]\n", d.Name.Value, globalIdx)
 		}
 
 	default:
@@ -4353,7 +5733,9 @@ func (c *Compiler) emitImportResolve(destReg Register, importName string, line i
 	// Get the import reference for this name
 	if importRef, exists := c.moduleBindings.ImportedNames[importName]; exists {
 		// Handle namespace imports specially
-		if importRef.ImportType == ImportNamespaceRef && importRef.SourceName == "*" {
+		if importRef.ImportType == ImportNamespaceRef && importRef.SourceName == deferredNamespaceImport {
+			c.emitCreateDeferredNamespace(destReg, importRef.SourceModule, line)
+		} else if importRef.ImportType == ImportNamespaceRef && importRef.SourceName == "*" {
 			debugPrintf("// [Compiler] emitImportResolve: Handling namespace import for '%s'\n", importName)
 			// For namespace imports, we need to create the namespace object from module exports
 			// TODO: This might need special handling for namespace creation
@@ -4362,14 +5744,11 @@ func (c *Compiler) emitImportResolve(destReg Register, importName string, line i
 			if importRef.GlobalIndex != -1 {
 				c.emitSetGlobal(uint16(importRef.GlobalIndex), destReg, line)
 			}
-		} else if importRef.GlobalIndex != -1 {
-			// Direct global access - imported values should already be loaded
-			debugPrintf("// [Compiler] emitImportResolve: Using direct global access for '%s' at index %d\n",
-				importName, importRef.GlobalIndex)
-			c.emitGetGlobal(destReg, uint16(importRef.GlobalIndex), line)
 		} else {
-			// Fallback to module export lookup (for backwards compatibility)
-			debugPrintf("// [Compiler] emitImportResolve: Fallback to module export lookup for '%s'\n", importName)
+			// Named and default imports always read the per-module export
+			// snapshot. A unified-heap index here would collide across modules
+			// (SettingsManager, valid, parse, default, …).
+			debugPrintf("// [Compiler] emitImportResolve: Module export lookup for '%s'\n", importName)
 			c.emitGetModuleExport(destReg, importRef.SourceModule, importRef.SourceName, line)
 		}
 	} else {
@@ -4378,9 +5757,37 @@ func (c *Compiler) emitImportResolve(destReg Register, importName string, line i
 	}
 }
 
+// canonicalModulePath maps an import specifier, as written in the module being
+// compiled, to the loader's resolved path for it. The bytecode names the file
+// rather than the specifier text because the same relative spelling
+// ("./_helper.mjs") means different files from different directories, and an
+// import binding read inside a function body executes long after the importing
+// module finished running, when the VM's notion of "current module" is the
+// caller's (#183). Resolving here mirrors ESM link-time resolution. Falls back
+// to the specifier when it cannot be resolved; the VM then reports the load
+// failure at run time exactly as before.
+func (c *Compiler) canonicalModulePath(specifier string) string {
+	if c.moduleLoader == nil {
+		return specifier
+	}
+	fromPath := "."
+	if c.moduleBindings != nil {
+		fromPath = c.linkFromPath()
+	}
+	rec, err := c.moduleLoader.LoadModule(specifier, fromPath)
+	if err != nil || rec == nil {
+		return specifier
+	}
+	if resolved := rec.GetResolvedPath(); resolved != "" {
+		return resolved
+	}
+	return specifier
+}
+
 // emitEvalModule generates OpEvalModule bytecode to execute a module
 func (c *Compiler) emitEvalModule(modulePath string, line int) {
 	// Add module path as a string constant
+	modulePath = c.canonicalModulePath(modulePath)
 	modulePathValue := vm.String(modulePath)
 	constantIdx := c.chunk.AddConstant(modulePathValue)
 
@@ -4400,9 +5807,23 @@ func (c *Compiler) emitLoadJSONModule(modulePath string, line int) {
 	c.emitEvalModule(modulePath, line)
 }
 
+// deferredNamespaceImport is the import name recorded for an
+// `import defer * as ns` binding.
+const deferredNamespaceImport = "*defer*"
+
+// emitCreateDeferredNamespace loads a module's deferred namespace.
+func (c *Compiler) emitCreateDeferredNamespace(destReg Register, modulePath string, line int) {
+	modulePathIdx := c.chunk.AddConstant(vm.String(c.canonicalModulePath(modulePath)))
+	c.emitOpCode(vm.OpCreateDeferredNamespace, line)
+	c.emitByte(byte(destReg))
+	c.emitByte(byte(modulePathIdx >> 8))
+	c.emitByte(byte(modulePathIdx & 0xFF))
+}
+
 // emitCreateNamespace generates bytecode to create a namespace object from module exports
 func (c *Compiler) emitCreateNamespace(destReg Register, modulePath string, line int) {
 	// Add module path as a string constant
+	modulePath = c.canonicalModulePath(modulePath)
 	modulePathValue := vm.String(modulePath)
 	modulePathIdx := c.chunk.AddConstant(modulePathValue)
 
@@ -4418,6 +5839,7 @@ func (c *Compiler) emitCreateNamespace(destReg Register, modulePath string, line
 // emitGetModuleExport generates OpGetModuleExport bytecode to get an exported value
 func (c *Compiler) emitGetModuleExport(destReg Register, modulePath string, exportName string, line int) {
 	// Add module path as a string constant
+	modulePath = c.canonicalModulePath(modulePath)
 	modulePathValue := vm.String(modulePath)
 	modulePathIdx := c.chunk.AddConstant(modulePathValue)
 
@@ -4438,7 +5860,7 @@ func (c *Compiler) emitGetModuleExport(destReg Register, modulePath string, expo
 
 // emitIteratorCleanup emits bytecode to call iterator.return() if it exists
 // This is used for proper cleanup when for...of loops exit early (break, return, throw)
-func (c *Compiler) emitIteratorCleanup(iteratorReg Register, line int) {
+func (c *Compiler) emitIteratorCleanup(iteratorReg Register, isAsync bool, line int) {
 	// We need to check if iterator.return exists and call it if present
 	// This is done defensively - we don't want cleanup to throw errors
 
@@ -4472,6 +5894,13 @@ func (c *Compiler) emitIteratorCleanup(iteratorReg Register, line int) {
 	defer c.regAlloc.Free(resultReg)
 
 	c.emitCallMethod(resultReg, returnMethodReg, iteratorReg, 0, line)
+
+	// AsyncIteratorClose awaits return()'s result before checking it
+	if isAsync {
+		c.emitOpCode(vm.OpAwait, line)
+		c.emitByte(byte(resultReg))
+		c.emitByte(byte(resultReg))
+	}
 
 	// Per ECMAScript spec 7.4.6 IteratorClose step 9:
 	// If Type(innerResult.[[value]]) is not Object, throw a TypeError
@@ -4519,6 +5948,18 @@ func (c *Compiler) emitIteratorCleanupWithDone(iteratorReg Register, doneReg Reg
 
 	// Skip calling return if it's nullish
 	skipCallJump := c.emitPlaceholderJump(vm.OpJumpIfFalse, notNullishReg, line)
+
+	// Mark the iterator as done *before* calling return(), not after: this
+	// whole normal-path close sits inside the surrounding destructuring
+	// pattern's own abrupt-completion try region (see compileArrayPattern's
+	// iteratorCleanupTryStart/TryEnd - it has to, so that a yield mid-pattern
+	// still resumes correctly). If this return() call itself throws, that
+	// throw is still "inside" the try region, and the pattern's own
+	// IsIteratorCleanup handler (emitIteratorCleanupAbruptIfNotDone) would
+	// otherwise see doneReg still false and call return() on the same
+	// iterator a second time - which is exactly what already happened here:
+	// return() shouldn't be re-entered once we've committed to closing.
+	c.emitLoadTrue(doneReg, line)
 
 	// Call iterator.return()
 	resultReg := c.regAlloc.Alloc()
@@ -4623,13 +6064,24 @@ func (c *Compiler) compileClassExpression(node *parser.ClassDeclaration, hint Re
 							superConstructorReg = c.regAlloc.Alloc()
 							needToFreeSuperReg = true
 							c.emitGetGlobal(superConstructorReg, symbol.GlobalIndex, node.Token.Line)
-						} else if symbol.IsSpilled {
-							superConstructorReg = c.regAlloc.Alloc()
-							needToFreeSuperReg = true
-							c.emitLoadSpill(superConstructorReg, symbol.SpillIndex, node.Token.Line)
 						} else if !c.isInCurrentScopeChain(defTable) && c.enclosing != nil {
 							// Symbol from enclosing function's scope - compile as expression
-							// for proper upvalue access through the closure mechanism
+							// for proper upvalue access through the closure mechanism.
+							// This must be checked BEFORE the IsSpilled branch below: a
+							// spilled symbol can belong to an ENCLOSING function's own
+							// spill-slot array, not this function's. Spill slots are
+							// per-chunk (see AllocSpillSlot/NumSpillSlots), so emitting a
+							// direct OpLoadSpill here - as the old code did whenever
+							// symbol.IsSpilled was true, regardless of which function
+							// defined it - reads slot N out of *this* function's own
+							// (possibly smaller, or zero) spill array instead of capturing
+							// it as an upvalue through the closure mechanism the normal
+							// identifier-reference path already uses (see the analogous
+							// ordering in compileNode's Identifier case). That produced a
+							// VM panic ("OpLoadSpill: invalid spill slot index") for a
+							// `class extends Base {}` returned from a nested function whose
+							// `Base` superclass was a spilled binding one function further
+							// out (#416).
 							superConstructorReg = c.regAlloc.Alloc()
 							needToFreeSuperReg = true
 							_, err := c.compileNode(node.SuperClass, superConstructorReg)
@@ -4640,13 +6092,27 @@ func (c *Compiler) compileClassExpression(node *parser.ClassDeclaration, hint Re
 								c.regAlloc.Free(superConstructorReg)
 								return BadRegister, err
 							}
+						} else if symbol.IsSpilled {
+							superConstructorReg = c.regAlloc.Alloc()
+							needToFreeSuperReg = true
+							c.emitLoadSpill(superConstructorReg, symbol.SpillIndex, node.Token.Line)
 						} else {
 							superConstructorReg = symbol.Register
 							needToFreeSuperReg = false
 						}
+					} else if c.IsModuleMode() && c.moduleBindings != nil && c.moduleBindings.IsImported(superClassName) {
+						// Imported names live in moduleBindings, never in the symbol
+						// table, so an import always reaches this branch. Resolve it
+						// as an import rather than guessing it's a global/builtin: a
+						// module-scope class's global slot may not even be
+						// plain-keyed (see moduleGlobalKey, #103/#106).
+						superConstructorReg = c.regAlloc.Alloc()
+						needToFreeSuperReg = true
+						c.emitImportResolve(superConstructorReg, superClassName, node.Token.Line)
 					} else {
-						// Not in symbol table - might be a built-in class
-						globalIdx := c.GetOrAssignGlobalIndex(superClassName)
+						// Not in symbol table and not an import - might be a built-in class
+						// - or one of this module's own classes declared further down.
+						globalIdx := c.GetOrAssignGlobalIndex(c.unresolvedGlobalKey(superClassName))
 						superConstructorReg = c.regAlloc.Alloc()
 						needToFreeSuperReg = true
 						c.emitGetGlobal(superConstructorReg, globalIdx, node.Token.Line)
@@ -4682,8 +6148,11 @@ func (c *Compiler) compileClassExpression(node *parser.ClassDeclaration, hint Re
 
 	// Enter class brand context for private field tracking
 	// Each class gets a unique brand ID to distinguish its private fields from other classes
-	c.enterClassBrand()
+	brandID := c.enterClassBrand()
 	defer c.exitClassBrand()
+	// This evaluation of the class declares its own private names.
+	c.emitPushPrivateEnv(brandID, node.Token.Line)
+	defer c.emitOpCode(vm.OpPopPrivateEnv, node.Token.Line)
 
 	// Declare all private fields this class has
 	c.declareClassPrivateNames(node)
@@ -4759,8 +6228,13 @@ func (c *Compiler) compileClassExpression(node *parser.ClassDeclaration, hint Re
 	// Also skip if the name was inferred from assignment target (isNamedClassExpr is false).
 	if hint == BadRegister && isNamedClassExpr {
 		if c.enclosing == nil {
-			// Top-level class - define as global
-			globalIdx := c.GetOrAssignGlobalIndex(node.Name.Value)
+			// Top-level class - define as global. Namespace the heap key the
+			// same way compileClassDeclaration does (see moduleGlobalKey,
+			// #103/#106): this is the same "top-level module declaration"
+			// shape, just reached via `export default class Named {}` (or any
+			// other standalone named class expression at module top level)
+			// instead of a plain `class Named {}` declaration.
+			globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(node.Name.Value))
 			c.currentSymbolTable.DefineGlobal(node.Name.Value, globalIdx)
 			c.emitSetGlobal(globalIdx, constructorReg, node.Token.Line)
 			debugPrintf("// DEBUG compileClassExpression: Defined global class '%s' at index %d\n", node.Name.Value, globalIdx)
@@ -4782,4 +6256,115 @@ func (c *Compiler) compileClassExpression(node *parser.ClassDeclaration, hint Re
 
 	debugPrintf("// DEBUG compileClassExpression: Returning constructor in R%d\n", constructorReg)
 	return constructorReg, nil
+}
+
+// sourceTextOf returns a function-like node's source text for
+// Function.prototype.toString (paserati#524): the slice of the source being
+// compiled that FunctionSourceSpan delimits, or "" when unknown. The slice
+// shares the source string's memory rather than copying it.
+func (c *Compiler) sourceTextOf(node parser.Node) string {
+	start, end, ok := parser.FunctionSourceSpan(node)
+	if !ok {
+		return ""
+	}
+	for cc := c; cc != nil; cc = cc.enclosing {
+		if cc.chunk != nil && cc.chunk.Source != nil {
+			content := cc.chunk.Source.Content
+			if end <= len(content) {
+				return content[start:end]
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// widenedType widens t under the type checker's options; without a checker,
+// under strictNullChecks.
+func (c *Compiler) widenedType(t types.Type) types.Type {
+	if c.typeChecker != nil {
+		return c.typeChecker.Relation().GetWidenedType(t)
+	}
+	return (&types.Relation{StrictNullChecks: true}).GetWidenedType(t)
+}
+
+// emitHoistedFunctionDeclarations binds every function declaration hoisted to
+// the current scope before any of them is compiled, so each body can refer to
+// any sibling (mutual recursion, forward references), then emits the closures.
+// spillTempReg is a scratch register for a binding that had to be spilled.
+func (c *Compiler) emitHoistedFunctionDeclarations(hoisted map[string]parser.Expression, spillTempReg Register) (bool, errors.PaseratiError) {
+	spillTempUsed := false
+	if len(hoisted) > 0 {
+		debugPrintf("// [BlockStatement] Processing %d hoisted declarations\n", len(hoisted))
+		// Sort hoisted function names for deterministic compilation order
+		// Go maps have non-deterministic iteration order, which can cause
+		// different register/spill slot assignments between runs
+		hoistedNames := make([]string, 0, len(hoisted))
+		for name := range hoisted {
+			hoistedNames = append(hoistedNames, name)
+		}
+		sort.Strings(hoistedNames)
+		// Pre-allocate registers (or spill slots) for all hoisted function names to enable mutual recursion with stable locations
+		//
+		// Must check only THIS scope chain (stopping at c.scopeBoundary), not the
+		// full Resolve() walk: Resolve() crosses straight into the enclosing
+		// compiler's symbol table (a function scope's Outer chain links directly to
+		// its enclosing compiler's currentSymbolTable - see newFunctionCompiler), so
+		// it can find a same-named binding from an OUTER function (e.g. an outer
+		// `var Foo`) and conclude this hoisted `function Foo` is "already defined"
+		// purely because of that unrelated outer binding, skipping the local
+		// register allocation below entirely. Per ECMAScript, a function
+		// declaration must always get its own binding in its own scope, shadowing
+		// any outer variable of the same name for every reference within that
+		// scope - it must never be conflated with, or skip allocation because of,
+		// an outer scope's same-named symbol. When that happened, the later emit
+		// loop's `c.currentSymbolTable.Resolve(name)` would also cross into the
+		// outer scope and reuse the OUTER function's register number as if it were
+		// local, emitting an OpClosure into a register index that could be beyond
+		// this (inner) function's own RegisterSize, causing a VM index-out-of-range
+		// panic - while every *reference* to the name elsewhere in this same scope
+		// (correctly, via isDefinedInEnclosingCompiler) resolved to an upvalue
+		// capture of the outer binding, so the two disagreed on which binding
+		// "Foo" was (#406).
+		for _, name := range hoistedNames {
+			if sym, _, found := c.currentSymbolTable.ResolveUpTo(name, c.scopeBoundary); !found || sym.Register == nilRegister {
+				reg, ok := c.regAlloc.TryAllocForVariable()
+				if ok {
+					c.currentSymbolTable.Define(name, reg)
+					c.regAlloc.Pin(reg)
+					debugPrintf("// [HoistedFunc] Pre-defined function '%s' in register R%d\n", name, reg)
+				} else {
+					// Variable register threshold reached, use spilling for hoisted function
+					spillIdx := c.AllocSpillSlot()
+					c.currentSymbolTable.DefineSpilled(name, spillIdx)
+					debugPrintf("// [HoistedFunc] Pre-defined function '%s' in SPILL SLOT %d\n", name, spillIdx)
+				}
+			}
+		}
+		// Compile each hoisted function and emit its closure into the preallocated register or spill slot
+		for _, name := range hoistedNames {
+			decl := hoisted[name]
+			if funcLit, ok := decl.(*parser.FunctionLiteral); ok {
+				funcConstIndex, freeSymbols, err := c.compileFunctionLiteral(funcLit, name)
+				if err != nil {
+					return spillTempUsed, err
+				}
+				// Get the preallocated location for this name
+				sym, _, _ := c.currentSymbolTable.Resolve(name)
+				if sym.IsSpilled {
+					// Emit closure into temp register, then store to spill slot
+					spillTempUsed = true
+					c.emitClosure(spillTempReg, funcConstIndex, funcLit, freeSymbols)
+					c.emitStoreSpill(sym.SpillIndex, spillTempReg, funcLit.Token.Line)
+					debugPrintf("// [HoistedFunc] Emitted closure for '%s' to spill slot %d via temp R%d\n", name, sym.SpillIndex, spillTempReg)
+				} else {
+					bindingReg := sym.Register
+					c.emitClosure(bindingReg, funcConstIndex, funcLit, freeSymbols)
+					debugPrintf("// [HoistedFunc] Emitted closure for '%s' to register R%d\n", name, bindingReg)
+				}
+			}
+		}
+	}
+
+	return spillTempUsed, nil
 }

@@ -2,6 +2,7 @@ package builtins
 
 import (
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -206,6 +207,12 @@ func (n *NumberInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Register number primitive prototype
 	ctx.SetPrimitivePrototype("number", numberProtoType)
+	// The Number interface (the wrapper object type) is the prototype's
+	// shape; `number` is assignable to it, but not the other way round.
+	numberProtoType.DisplayName = "Number"
+	if err := ctx.DefineTypeAlias("Number", numberProtoType); err != nil {
+		return err
+	}
 
 	// Add prototype property to constructor
 	numberCtorType = numberCtorType.WithProperty("prototype", numberProtoType)
@@ -223,16 +230,16 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Create Number.prototype as a Number object with [[PrimitiveValue]] = 0
 	// Per ECMAScript spec, Number.prototype is a Number object whose [[NumberData]] is +0
 	numberProto := vm.NewObject(objectProto).AsPlainObject()
-	numberProto.SetOwnNonEnumerable("[[PrimitiveValue]]", vm.NumberValue(0))
+	numberProto.SetInternal("[[PrimitiveValue]]", vm.NumberValue(0))
 
 	// Add Number prototype methods
 	numberProto.SetOwnNonEnumerable("toString", vm.NewNativeFunction(1, false, "toString", func(args []vm.Value) (vm.Value, error) {
 		thisNum := vmInstance.GetThis()
 
 		// Extract primitive value from Number wrapper object
-		if thisNum.IsObject() {
+		if thisNum.Type() == vm.TypeObject {
 			obj := thisNum.AsPlainObject()
-			if primVal, found := obj.GetOwn("[[PrimitiveValue]]"); found && primVal != vm.Undefined {
+			if primVal, found := obj.GetInternal("[[PrimitiveValue]]"); found && primVal != vm.Undefined {
 				thisNum = primVal
 			}
 		}
@@ -295,24 +302,22 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// Handle different radix - only for finite numbers
 		if thisNum.Type() == vm.TypeIntegerNumber {
 			return vm.NewString(strconv.FormatInt(int64(thisNum.AsInteger()), radix)), nil
-		} else {
-			// For float numbers with non-10 radix, convert to int first (JS behavior)
-			intVal := int64(numVal)
-			return vm.NewString(strconv.FormatInt(intVal, radix)), nil
 		}
+		return vm.NewString(floatToRadixString(numVal, radix)), nil
 	}))
 
 	numberProto.SetOwnNonEnumerable("toLocaleString", vm.NewNativeFunction(0, false, "toLocaleString", func(args []vm.Value) (vm.Value, error) {
-		thisNum := vmInstance.GetThis()
-
-		// Check if this is a number
-		if thisNum.Type() != vm.TypeFloatNumber && thisNum.Type() != vm.TypeIntegerNumber && thisNum.Type() != vm.TypeBigInt {
-			return vm.NewString(thisNum.ToString()), nil
+		// thisNumberValue, then Intl.NumberFormat(locales, options).format.
+		x := vmInstance.GetThis()
+		if x.IsObject() {
+			if prim, ok := x.AsPlainObject().GetInternal("[[PrimitiveValue]]"); ok && (prim.Type() == vm.TypeFloatNumber || prim.Type() == vm.TypeIntegerNumber) {
+				x = prim
+			}
 		}
-
-		// For now, just return the string representation (proper locale support would be complex)
-		// TODO: Implement proper locale formatting
-		return vm.NewString(thisNum.ToString()), nil
+		if x.Type() != vm.TypeFloatNumber && x.Type() != vm.TypeIntegerNumber {
+			return vm.Undefined, vmInstance.NewTypeError("Number.prototype.toLocaleString requires that 'this' be a Number")
+		}
+		return intlFormatNumberWith(vmInstance, x, intlArg(args, 0), intlArg(args, 1))
 	}))
 
 	numberProto.SetOwnNonEnumerable("valueOf", vm.NewNativeFunction(0, false, "valueOf", func(args []vm.Value) (vm.Value, error) {
@@ -326,8 +331,8 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// If this is a Number wrapper object, extract [[PrimitiveValue]]
 		// IMPORTANT: Must verify the [[PrimitiveValue]] is actually a Number type
 		// (String objects also have [[PrimitiveValue]] but with string type)
-		if thisNum.IsObject() {
-			if primitiveVal, exists := thisNum.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisNum.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisNum.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				// Verify it's a Number primitive
 				if primitiveVal.Type() == vm.TypeFloatNumber || primitiveVal.Type() == vm.TypeIntegerNumber {
 					return primitiveVal, nil
@@ -343,8 +348,8 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisNum := vmInstance.GetThis()
 
 		// Extract primitive value from wrapper if needed
-		if thisNum.IsObject() {
-			if primitiveVal, exists := thisNum.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisNum.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisNum.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				thisNum = primitiveVal
 			}
 		}
@@ -409,8 +414,8 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisNum := vmInstance.GetThis()
 
 		// Extract primitive value from wrapper if needed
-		if thisNum.IsObject() {
-			if primitiveVal, exists := thisNum.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisNum.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisNum.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				thisNum = primitiveVal
 			}
 		}
@@ -498,8 +503,8 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		thisNum := vmInstance.GetThis()
 
 		// Extract primitive value from wrapper if needed
-		if thisNum.IsObject() {
-			if primitiveVal, exists := thisNum.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisNum.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisNum.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				thisNum = primitiveVal
 			}
 		}
@@ -587,11 +592,23 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		} else {
 			arg := args[0]
 
-			// Handle boxed primitives by extracting primitive value
-			if arg.IsObject() {
-				obj := arg.AsPlainObject()
-				if primVal, found := obj.GetOwn("[[PrimitiveValue]]"); found && primVal != vm.Undefined {
-					arg = primVal
+			// Convert an object argument the way the spec does: ToNumber(obj)
+			// is ToNumber(ToPrimitive(obj, number)). This used to reach into
+			// [[PrimitiveValue]] for a wrapper and fall through to NaN for
+			// everything else, which meant Number(obj) never converted an
+			// ordinary object at all - Number([5]), Number(new Date(0)) and
+			// Number({valueOf: () => 7}) were all NaN - while unary + on the
+			// same values was correct, because that path goes through the VM's
+			// own ToPrimitive. Reading the slot directly also skipped the
+			// prototype's valueOf/toString entirely, so an override of either
+			// was ignored and the spec's "throw TypeError when neither is
+			// callable" never fired (#115's second half).
+			if arg.IsObject() || arg.IsCallable() {
+				vmInstance.EnterHelperCall()
+				arg = vmInstance.ToPrimitive(arg, "number")
+				vmInstance.ExitHelperCall()
+				if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
+					return vm.Undefined, nil
 				}
 			}
 
@@ -656,6 +673,8 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 			case vm.TypeBigInt:
 				// BigInt to Number conversion
 				primitiveValue = arg.ToFloat()
+			case vm.TypeSymbol:
+				return vm.Undefined, vmInstance.NewTypeError("Cannot convert a Symbol value to a number")
 			case vm.TypeNull:
 				primitiveValue = 0
 			case vm.TypeUndefined:
@@ -667,7 +686,7 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// If called with 'new', return a Number wrapper object
 		if vmInstance.IsConstructorCall() {
-			return vmInstance.NewNumberObject(primitiveValue), nil
+			return withNewTargetPrototype(vmInstance, vmInstance.NewNumberObject(primitiveValue), "%NumberPrototype%")
 		}
 		// Otherwise, return primitive number (type coercion)
 		return vm.NumberValue(primitiveValue), nil
@@ -735,40 +754,66 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.BooleanValue(!math.IsInf(f, 0) && !math.IsNaN(f) && math.Floor(f) == f && f >= -maxSafe && f <= maxSafe), nil
 	}))
 
-	numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseFloat", vm.NewNativeFunction(1, false, "parseFloat", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
+	// Number.parseFloat and Number.parseInt are the same function objects as
+	// the global parseFloat and parseInt (ES 21.1.2.12-13). The fallbacks
+	// below only run when the globals initializer did not (unit-test contexts).
+	if fn, ok := ctx.Intrinsic("parseFloat"); ok {
+		numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseFloat", fn)
+	} else {
+		numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseFloat", vm.NewNativeFunction(1, false, "parseFloat", func(args []vm.Value) (vm.Value, error) {
+			if len(args) == 0 {
+				return vm.NaN, nil
+			}
+			str := args[0].ToString()
+			if val, err := strconv.ParseFloat(str, 64); err == nil {
+				return vm.NumberValue(val), nil
+			}
 			return vm.NaN, nil
-		}
-		str := args[0].ToString()
-		if val, err := strconv.ParseFloat(str, 64); err == nil {
-			return vm.NumberValue(val), nil
-		}
-		return vm.NaN, nil
-	}))
+		}))
+	}
 
-	numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseInt", vm.NewNativeFunction(2, false, "parseInt", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
+	if fn, ok := ctx.Intrinsic("parseInt"); ok {
+		numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseInt", fn)
+	} else {
+		numberConstructor.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("parseInt", vm.NewNativeFunction(2, false, "parseInt", func(args []vm.Value) (vm.Value, error) {
+			if len(args) == 0 {
+				return vm.NaN, nil
+			}
+
+			str := args[0].ToString()
+			radix := 10
+			// Per spec (18.2.5 parseInt, which Number.parseInt is required to be
+			// the same function object as), radix goes through ToInt32 - which
+			// spec-mandates +0 for NaN and either Infinity (see toInt32/toUint32
+			// in math_init.go: NaN/±Infinity/±0 all map to 0). A radix of 0 is
+			// then treated as "unspecified" and defaults to 10 below. The
+			// previous code did an unconditional `int(args[1].ToFloat())`, which
+			// for a non-finite radix (an omitted argument padded to `undefined`
+			// by the compiler before paserati#310, or a real `Infinity`/NaN the
+			// caller wrote) relies on Go's implementation-defined float64->int
+			// conversion of a non-finite value - happens to yield 0 on this
+			// platform (coincidentally falling into the `radix == 0` default
+			// below), but is not portable and doesn't cover every non-finite
+			// input (Infinity, -Infinity, 1e20 all reproduced the same bug
+			// empirically, not just NaN). Route through the real ToInt32
+			// instead.
+			if len(args) > 1 {
+				radix = int(toInt32(args[1].ToFloat()))
+			}
+
+			if radix == 0 {
+				radix = 10 // Default radix
+			}
+			if radix < 2 || radix > 36 {
+				return vm.NaN, nil
+			}
+
+			if val, err := strconv.ParseInt(str, radix, 64); err == nil {
+				return vm.NumberValue(float64(val)), nil
+			}
 			return vm.NaN, nil
-		}
-
-		str := args[0].ToString()
-		radix := 10
-		if len(args) > 1 {
-			radix = int(args[1].ToFloat())
-		}
-
-		if radix == 0 {
-			radix = 10 // Default radix
-		}
-		if radix < 2 || radix > 36 {
-			return vm.NaN, nil
-		}
-
-		if val, err := strconv.ParseInt(str, radix, 64); err == nil {
-			return vm.NumberValue(float64(val)), nil
-		}
-		return vm.NaN, nil
-	}))
+		}))
+	}
 
 	// Set Number.prototype with proper property descriptor (writable:false, enumerable:false, configurable:false)
 	protoWritable := false
@@ -781,4 +826,73 @@ func (n *NumberInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 	// Define Number constructor in global scope
 	return ctx.DefineGlobal("Number", numberConstructor)
+}
+
+// floatToRadixString formats a finite float64 in the given radix (2..36),
+// including the fractional part. It follows V8's DoubleToRadixCString: the
+// fraction is expanded until the remaining value is below half the distance
+// to the next double, so the digits are the shortest that round-trip.
+func floatToRadixString(value float64, radix int) string {
+	const chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+	if value == 0 {
+		return "0"
+	}
+	neg := value < 0
+	if neg {
+		value = -value
+	}
+	integer := math.Floor(value)
+	fraction := value - integer
+	delta := 0.5 * (math.Nextafter(value, math.Inf(1)) - value)
+	if d0 := math.Nextafter(0, 1); delta < d0 {
+		delta = d0
+	}
+	var frac []byte
+	if fraction >= delta {
+		for {
+			fraction *= float64(radix)
+			delta *= float64(radix)
+			digit := int(fraction)
+			frac = append(frac, chars[digit])
+			fraction -= float64(digit)
+			if fraction > 0.5 || (fraction == 0.5 && digit&1 == 1) {
+				if fraction+delta > 1 {
+					// Round up, propagating carries into the integer part.
+					for {
+						if len(frac) == 0 {
+							integer++
+							break
+						}
+						last := frac[len(frac)-1]
+						frac = frac[:len(frac)-1]
+						d := strings.IndexByte(chars, last) + 1
+						if d < radix {
+							frac = append(frac, chars[d])
+							break
+						}
+					}
+					break
+				}
+			}
+			if fraction < delta {
+				break
+			}
+		}
+	}
+	var intStr string
+	if integer < 1<<63 {
+		intStr = strconv.FormatUint(uint64(integer), radix)
+	} else {
+		// float64 integers above 2^63 are exact, so use big arithmetic.
+		bi, _ := new(big.Float).SetFloat64(integer).Int(nil)
+		intStr = bi.Text(radix)
+	}
+	out := intStr
+	if len(frac) > 0 {
+		out += "." + string(frac)
+	}
+	if neg {
+		out = "-" + out
+	}
+	return out
 }

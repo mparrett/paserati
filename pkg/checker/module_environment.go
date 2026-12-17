@@ -15,6 +15,9 @@ type ModuleEnvironment struct {
 	// Module-specific information
 	ModulePath   string               // Current module's resolved path
 	ModuleLoader modules.ModuleLoader // Reference to module loader
+	// ESMFormat marks a module of ECMAScript format under node16 rules,
+	// whose namespace import of a JSON module has only a default.
+	ESMFormat bool
 
 	// Import/Export tracking
 	ImportedNames map[string]*ImportBinding // local_name -> import info
@@ -32,6 +35,14 @@ type ImportBinding struct {
 	SourceName   string            // Name in the source module ("default" for default imports)
 	ImportType   ImportBindingType // Type of import binding
 	ResolvedType types.Type        // Resolved type from source module
+	// Early records that the source module was still being checked (an
+	// import cycle) when the binding was resolved, from the declarations it
+	// had then; the binding is resolved again once they are all in place.
+	Early      bool
+	IsTypeOnly bool
+	// TypeOnlyVia is how a plain import's source export is type-only
+	// ("export" or "import", see modules.ModuleRecord.TypeOnlyExports).
+	TypeOnlyVia string
 }
 
 // ExportBinding represents an exported name's binding information
@@ -96,8 +107,61 @@ func (me *ModuleEnvironment) DefineExport(localName, exportName string, exported
 	if exportName == "default" {
 		me.DefaultExport = binding
 	} else {
+		if prev := me.ExportedNames[exportName]; prev != nil && !prev.IsReExport {
+			binding.ExportedType = mergeExportSides(prev, exportedType, decl)
+		}
 		me.ExportedNames[exportName] = binding
 	}
+}
+
+// exportSide is the meaning a declaration gives its name.
+type exportSide int
+
+const (
+	exportBothSides exportSide = iota // a class, enum, namespace or unknown
+	exportValueSide                   // var, let, const, function
+	exportTypeSide                    // interface, type alias
+)
+
+func declarationExportSide(decl parser.Statement) exportSide {
+	switch d := decl.(type) {
+	case *parser.InterfaceDeclaration, *parser.TypeAliasStatement:
+		return exportTypeSide
+	case *parser.LetStatement, *parser.ConstStatement, *parser.VarStatement, *parser.FunctionSignature:
+		return exportValueSide
+	case *parser.ExpressionStatement:
+		if _, fn := d.Expression.(*parser.FunctionLiteral); fn {
+			return exportValueSide
+		}
+	}
+	return exportBothSides
+}
+
+// mergeExportSides is the type a name exported again exports: when one
+// declaration is a value and the other a type (an interface and a const of
+// the same name), both sides, else the later declaration's type.
+func mergeExportSides(prev *ExportBinding, exportedType types.Type, decl parser.Statement) types.Type {
+	side := declarationExportSide(decl)
+	if side == exportBothSides {
+		return exportedType
+	}
+	if pair, ok := prev.ExportedType.(*types.ExportPair); ok {
+		merged := *pair
+		if side == exportValueSide {
+			merged.Value = exportedType
+		} else {
+			merged.Type = exportedType
+		}
+		return &merged
+	}
+	prevSide := declarationExportSide(prev.Declaration)
+	if prevSide == exportBothSides || prevSide == side || prev.ExportedType == nil || exportedType == nil {
+		return exportedType
+	}
+	if side == exportValueSide {
+		return &types.ExportPair{Value: exportedType, Type: prev.ExportedType}
+	}
+	return &types.ExportPair{Value: prev.ExportedType, Type: exportedType}
 }
 
 // DefineReExport adds a re-export binding (export { name } from "module")
@@ -130,17 +194,27 @@ func (me *ModuleEnvironment) ResolveImportedType(localName string) types.Type {
 
 	// Try to resolve the type from the source module using ModuleLoader
 	if me.ModuleLoader != nil {
-		sourceModule := me.ModuleLoader.GetModule(binding.SourceModule)
-			// If module not loaded yet, trigger loading (needed for type checking before compilation)
+		sourceModule := me.ModuleLoader.GetModule(binding.SourceModule, me.ModulePath)
+		// If module not loaded yet, trigger loading (needed for type checking before compilation)
 		if sourceModule == nil {
 			loaded, err := me.ModuleLoader.LoadModule(binding.SourceModule, me.ModulePath)
-					if err == nil {
+			if err == nil {
 				if mr, ok := loaded.(*modules.ModuleRecord); ok {
 					sourceModule = mr
 				}
 			}
 		}
-		if sourceModule != nil {
+		if sourceModule != nil && sourceModule.Exports == nil && !sourceModule.IsJSON {
+			if t, ok := me.earlyImport(sourceModule, binding); ok {
+				binding.ResolvedType = t
+			}
+		} else if sourceModule != nil && sourceModule.IsJSON && sourceModule.Exports == nil {
+			if sourceModule.Source != nil {
+				if t := jsonImportTypeFor(sourceModule.Source.Content, binding.SourceName, binding.ImportType == ImportNamespace, me.ESMFormat); t != nil {
+					binding.ResolvedType = t
+				}
+			}
+		} else if sourceModule != nil {
 			// Look up the exported type from the source module
 			if binding.ImportType == ImportNamespace {
 				// For namespace imports, create a namespace type with all exports
@@ -257,7 +331,7 @@ func (me *ModuleEnvironment) resolveReExportType(binding *ExportBinding) types.T
 	debugPrintf("// [ModuleEnv] Resolving re-export: %s from %s\n", binding.LocalName, binding.SourceModule)
 
 	// Get the source module
-	sourceModule := me.ModuleLoader.GetModule(binding.SourceModule)
+	sourceModule := me.ModuleLoader.GetModule(binding.SourceModule, me.ModulePath)
 	if sourceModule == nil {
 		debugPrintf("// [ModuleEnv] Source module '%s' not found for re-export\n", binding.SourceModule)
 		return nil
@@ -265,7 +339,9 @@ func (me *ModuleEnvironment) resolveReExportType(binding *ExportBinding) types.T
 
 	// Look up the exported type from the source module
 	if exportType, exists := sourceModule.Exports[binding.LocalName]; exists {
-		debugPrintf("// [ModuleEnv] Resolved re-export %s as: %s\n", binding.LocalName, exportType.String())
+		if checkerDebug {
+			debugPrintf("// [ModuleEnv] Resolved re-export %s as: %s\n", binding.LocalName, exportType.String())
+		}
 		return exportType
 	}
 

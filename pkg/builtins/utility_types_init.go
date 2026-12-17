@@ -20,7 +20,7 @@ func (u *UtilityTypesInitializer) InitTypes(ctx *TypeContext) error {
 	// Partial<T> = { [P in keyof T]?: T[P] }
 	u.registerPartialType(ctx)
 
-	// Required<T> = { [P in keyof T]: T[P] }
+	// Required<T> = { [P in keyof T]-?: T[P] }
 	u.registerRequiredType(ctx)
 
 	// Readonly<T> = { readonly [P in keyof T]: T[P] }
@@ -34,6 +34,9 @@ func (u *UtilityTypesInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Record<K, T> = { [P in K]: T }
 	u.registerRecordType(ctx)
+
+	// NonNullable<T>, Exclude<T, U>, Extract<T, U>
+	u.registerDistributiveFilters(ctx)
 
 	// ReturnType<T> = T extends (...args: any[]) => infer R ? R : never
 	u.registerReturnType(ctx)
@@ -87,7 +90,7 @@ func (u *UtilityTypesInitializer) registerPartialType(ctx *TypeContext) {
 	_ = ctx.DefineTypeAlias("Partial", partialGeneric)
 }
 
-// registerRequiredType registers Required<T> = { [P in keyof T]: T[P] }
+// registerRequiredType registers Required<T> = { [P in keyof T]-?: T[P] }
 func (u *UtilityTypesInitializer) registerRequiredType(ctx *TypeContext) {
 	// Create type parameter T
 	tParam := types.NewTypeParameter("T", 0, nil)
@@ -108,7 +111,7 @@ func (u *UtilityTypesInitializer) registerRequiredType(ctx *TypeContext) {
 		TypeParameter:    "P",
 		ConstraintType:   keyofT,
 		ValueType:        indexedAccess,
-		OptionalModifier: "", // No optional modifier
+		OptionalModifier: "-", // Remove optionality
 		ReadonlyModifier: "", // No readonly modifier
 	}
 
@@ -155,7 +158,7 @@ func (u *UtilityTypesInitializer) registerReadonlyType(ctx *TypeContext) {
 func (u *UtilityTypesInitializer) registerPickType(ctx *TypeContext) {
 	// Create type parameters T and K
 	tParam := types.NewTypeParameter("T", 0, nil)
-	kParam := types.NewTypeParameter("K", 1, nil)
+	kParam := types.NewTypeParameter("K", 1, &types.KeyofType{OperandType: &types.TypeParameterType{Parameter: tParam}})
 
 	// Create T[P] (indexed access)
 	indexedAccess := &types.IndexedAccessType{
@@ -170,6 +173,7 @@ func (u *UtilityTypesInitializer) registerPickType(ctx *TypeContext) {
 		ValueType:        indexedAccess,
 		OptionalModifier: "", // No optional modifier
 		ReadonlyModifier: "", // No readonly modifier
+		ModifiersType:    &types.TypeParameterType{Parameter: tParam},
 	}
 
 	// Create the generic type
@@ -210,13 +214,25 @@ func (u *UtilityTypesInitializer) registerReturnType(ctx *TypeContext) {
 	// For now, we'll create a simplified version that works with our existing infrastructure
 	// This represents: T extends Function ? ReturnTypeOfT : never
 
-	// Create a conditional type that checks if T is a function
-	// Since we don't have full infer support yet, we'll use a simplified approach
+	// T extends (...args: any) => infer R ? R : any
+	inferR := &types.InferType{TypeParameter: "R"}
+	callSignature := &types.Signature{
+		ParameterTypes:    []types.Type{},
+		ReturnType:        inferR,
+		OptionalParams:    []bool{},
+		IsVariadic:        true,
+		RestParameterType: &types.ArrayType{ElementType: types.Any},
+	}
+	functionType := &types.ObjectType{
+		Properties:         map[string]types.Type{},
+		OptionalProperties: map[string]bool{},
+		CallSignatures:     []*types.Signature{callSignature},
+	}
 	conditionalType := &types.ConditionalType{
 		CheckType:   &types.TypeParameterType{Parameter: tParam},
-		ExtendsType: types.Any, // We'll improve this to check for function types
-		TrueType:    types.Any, // This should be the inferred return type
-		FalseType:   types.Never,
+		ExtendsType: functionType,
+		TrueType:    inferR,
+		FalseType:   types.Any,
 	}
 
 	// Create the generic type
@@ -258,6 +274,7 @@ func (u *UtilityTypesInitializer) registerOmitType(ctx *TypeContext) {
 		ValueType:        indexedAccess,
 		OptionalModifier: "", // No optional modifier
 		ReadonlyModifier: "", // No readonly modifier
+		ModifiersType:    &types.TypeParameterType{Parameter: tParam},
 	}
 
 	// Create the generic type
@@ -391,4 +408,39 @@ func (u *UtilityTypesInitializer) registerInstanceType(ctx *TypeContext) {
 
 	// Register it in the environment
 	_ = ctx.DefineTypeAlias("InstanceType", instanceTypeGeneric)
+}
+
+// registerDistributiveFilters registers the conditional utilities that filter
+// a union's members:
+//
+//	NonNullable<T> = T extends null | undefined ? never : T
+//	Exclude<T, U>  = T extends U ? never : T
+//	Extract<T, U>  = T extends U ? T : never
+func (u *UtilityTypesInitializer) registerDistributiveFilters(ctx *TypeContext) {
+	tNN := types.NewTypeParameter("T", 0, nil)
+	nonNullable := &types.ConditionalType{
+		CheckType:   &types.TypeParameterType{Parameter: tNN},
+		ExtendsType: types.NewUnionType(types.Null, types.Undefined),
+		TrueType:    types.Never,
+		FalseType:   &types.TypeParameterType{Parameter: tNN},
+	}
+	_ = ctx.DefineTypeAlias("NonNullable", types.NewGenericType("NonNullable", []*types.TypeParameter{tNN}, nonNullable))
+
+	tEx, uEx := types.NewTypeParameter("T", 0, nil), types.NewTypeParameter("U", 1, nil)
+	exclude := &types.ConditionalType{
+		CheckType:   &types.TypeParameterType{Parameter: tEx},
+		ExtendsType: &types.TypeParameterType{Parameter: uEx},
+		TrueType:    types.Never,
+		FalseType:   &types.TypeParameterType{Parameter: tEx},
+	}
+	_ = ctx.DefineTypeAlias("Exclude", types.NewGenericType("Exclude", []*types.TypeParameter{tEx, uEx}, exclude))
+
+	tExt, uExt := types.NewTypeParameter("T", 0, nil), types.NewTypeParameter("U", 1, nil)
+	extract := &types.ConditionalType{
+		CheckType:   &types.TypeParameterType{Parameter: tExt},
+		ExtendsType: &types.TypeParameterType{Parameter: uExt},
+		TrueType:    &types.TypeParameterType{Parameter: tExt},
+		FalseType:   types.Never,
+	}
+	_ = ctx.DefineTypeAlias("Extract", types.NewGenericType("Extract", []*types.TypeParameter{tExt, uExt}, extract))
 }

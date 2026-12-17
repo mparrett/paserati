@@ -3,9 +3,11 @@ package vm
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/nooga/paserati/pkg/wtf8"
 	"math"
 	"math/big"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -14,14 +16,39 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	stderrors "errors"
 	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/runtime"
+	"github.com/nooga/paserati/pkg/source"
 )
 
 const RegFileSize = 256 // Max registers per function call frame
-const MaxFrames = 512   // Max call stack depth
-// NOTE: Total stack = RegFileSize * MaxFrames = ~3MB. For dynamic expansion in the future,
-// upvalues would need to change from raw pointers to indices. See docs/bucketlist.md.
+
+// MaxFrames is the maximum call stack depth (number of simultaneously live
+// activations) and also the hard cap on the register directory's block count
+// (see registerDirectory.maxBlocks) - i.e. the worst-case register-space
+// ceiling, matching what a flat RegFileSize*MaxFrames array would have held
+// before B4 (pkg/vm/register_directory.go). It is a var, not a const, so
+// embedders can tune it before creating a VM (see SetMaxFrames); VM.frames is
+// allocated once in NewVM from its then-current value and never reallocated,
+// so &frames[i] stays stable for the VM's lifetime - the register directory's
+// own blocks give open upvalues the equivalent guarantee (see its own doc
+// comment), just via lazy per-block allocation instead of one upfront array.
+//
+// Register file, worst case = RegFileSize * MaxFrames * sizeof(Value) (~24B):
+// 4096 frames => ~24MB, allocated lazily per VM. Deep recursive workloads (e.g.
+// running tsc's binder) need more than the historical 512.
+var MaxFrames = 4096
+
+// SetMaxFrames overrides the call-stack depth / register-file size used by VMs
+// created afterwards. It has no effect on already-constructed VMs. A value < 64
+// is clamped to 64.
+func SetMaxFrames(n int) {
+	if n < 64 {
+		n = 64
+	}
+	MaxFrames = n
+}
 
 // Debug flags - set these to control debug output
 const debugVM = false              // VM execution tracing
@@ -70,20 +97,65 @@ type ModuleRecord interface {
 	GetExportIndices() map[string]uint16
 	GetCompiledChunk() *Chunk
 	GetExportNames() []string
+	GetReExports() map[string]ModuleReExport
 	GetError() error
 	IsJSONModule() bool
 	GetSource() string
+	GetResolvedPath() string
+}
+
+// RealmExporter is implemented by module records whose runtime exports are
+// built by the host (native modules) rather than by evaluating code. Their
+// values are objects of a realm - functions, classes, prototypes - so a record
+// that is not shared hands each realm its own set, built on first use there.
+type RealmExporter interface {
+	// RealmExportValues returns the export values for the VM's current realm,
+	// calling build to create them if the realm has none yet.
+	RealmExportValues(vm *VM) map[string]Value
+}
+
+// RealmExports returns the cached export values of rec in the current realm,
+// building them once with build.
+func (vm *VM) RealmExports(rec ModuleRecord, build func() map[string]Value) map[string]Value {
+	r := vm.currentRealm
+	if vals, ok := r.realmExports[rec]; ok {
+		return vals
+	}
+	vals := build()
+	if r.realmExports == nil {
+		r.realmExports = make(map[ModuleRecord]map[string]Value)
+	}
+	r.realmExports[rec] = vals
+	return vals
+}
+
+// exportValuesOf returns the host-provided export values of rec for the
+// current realm.
+func (vm *VM) exportValuesOf(rec ModuleRecord) map[string]Value {
+	if re, ok := rec.(RealmExporter); ok {
+		return re.RealmExportValues(vm)
+	}
+	return rec.GetExportValues()
+}
+
+// ModuleReExport describes `export { SourceName as ExportName } from SourceModule`.
+type ModuleReExport struct {
+	SourceModule string
+	SourceName   string
 }
 
 // ModuleContext represents a cached module execution context
 type ModuleContext struct {
-	chunk       *Chunk           // Compiled module chunk
-	exports     map[string]Value // Module's exported values
-	executed    bool             // Whether module has been executed
-	executing   bool             // Whether module is currently being executed
-	globals     []Value          // Module-specific global variables (indices 0+ within module)
-	globalNames []string         // Module-specific global variable names (for debugging)
-	namespace   Value            // Cached namespace object (ES6 9.4.6 Module Namespace Exotic Object)
+	chunk             *Chunk           // Compiled module chunk
+	exports           map[string]Value // Module's exported values
+	executed          bool             // Whether module has been executed
+	executing         bool             // Whether module is currently being executed
+	globals           []Value          // Module-specific global variables (indices 0+ within module)
+	globalNames       []string         // Module-specific global variable names (for debugging)
+	namespace         Value            // Cached namespace object (ES6 9.4.6 Module Namespace Exotic Object)
+	resolvedPath      string           // Canonical path, used as fromPath for nested relative imports
+	record            ModuleRecord     // Loader record; nil for contexts pre-registered by the driver
+	collectingExports bool             // Guard against re-export collection recursion
 }
 
 // PendingAction represents actions that should be performed after finally blocks complete
@@ -111,22 +183,44 @@ type CallFrame struct {
 	ip      int            // Instruction pointer *within* this frame's closure.Fn.Chunk.Code
 	// `registers` is a slice pointing into the VM's main register stack,
 	// defining the window for this frame.
-	registers           []Value
-	spillSlots          []Value // Spill slots for register overflow (allocated only if needed)
-	allocatedRegSize    int     // Actual allocated register window size (may differ from function.RegisterSize due to TCO expansion)
-	targetRegister      byte    // Which register in the CALLER the result should go into
-	thisValue           Value   // The 'this' value for method calls (undefined for regular function calls)
-	homeObject          Value   // The [[HomeObject]] for super property access (object where method is defined)
-	hasOwnUpvalues      bool    // True iff captureUpvalue created an upvalue pointing into this frame's registers/spill slots. Runtime-tighter gate for closeUpvalues than the compile-time HasLocalCaptures flag.
-	isConstructorCall   bool    // Whether this frame was created by a constructor call (new expression)
-	newTargetValue      Value   // The constructor that was invoked with 'new' (for new.target)
-	isDirectCall        bool    // Whether this frame should return immediately upon OpReturn (for Function.prototype.call)
-	isSentinelFrame     bool    // Whether this frame is a sentinel that should cause vm.run() to return immediately
-	isGeneratorPrologue bool    // Whether this frame is executing a generator prologue (suppresses uncaught exception printing)
-	argCount            int     // Actual number of arguments passed to this function (for arguments object)
-	args                []Value // Actual argument values passed to this function (for arguments object, copied before registers are mutated)
-	argumentsObject     Value   // Cached arguments object (created on first access to 'arguments')
-	calleeValue         Value   // The original callee Value (for arguments.callee to reference the same object)
+	registers        []Value
+	spillSlots       []Value // Spill slots for register overflow (allocated only if needed)
+	allocatedRegSize int     // Actual allocated register window size (may differ from function.RegisterSize due to TCO expansion)
+	// regSlotBeforePush is vm.regDir's cursor as it was *immediately before*
+	// this frame's register window was pushed - the "release mark". It is
+	// what vm.regDir.popTo uses on every return path to give this window's
+	// space back. It is NOT necessarily this window's own location: a push
+	// that couldn't fit in the current block's tail skips to a fresh block,
+	// wasting that block's remaining slots - regSlotBeforePush still points
+	// at the old cursor position, just before the wasted slots, so popTo
+	// reclaims them too once this frame (and everything above it) is gone.
+	// See registerDirectory.push's own doc comment for the full reasoning.
+	// Recorded once, by whatever site first pushes this frame; never
+	// touched again by TCO (a tail call reuses the frame but its eventual
+	// real return still gives back everything since this same original mark).
+	regSlotBeforePush registerMark
+	// regWindowStart is where this frame's register window actually lives -
+	// equal to regSlotBeforePush except after a block-skip (see above), when
+	// it points into the new block instead. This is what TCO's
+	// tryExpand/move and checkRegWindowRelease reason about: "does my own
+	// window, possibly TCO-expanded, end where I think it does". TCO updates
+	// this field (not regSlotBeforePush) when it relocates the window via
+	// move(); tryExpand doesn't move it, so leaves it unchanged.
+	regWindowStart      registerMark
+	targetRegister      byte      // Which register in the CALLER the result should go into
+	thisValue           Value     // The 'this' value for method calls (undefined for regular function calls)
+	thisCell            *thisCell // Derived-constructor frames only: 'this' binding shared with arrows created before super() - see this_cell.go
+	homeObject          Value     // The [[HomeObject]] for super property access (object where method is defined)
+	openUpvalues        *Upvalue  // Head of this frame's open-upvalue list (captures into this frame's registers/spill slots), linked via Upvalue.next. nil iff the frame has captured nothing.
+	isConstructorCall   bool      // Whether this frame was created by a constructor call (new expression)
+	newTargetValue      Value     // The constructor that was invoked with 'new' (for new.target)
+	isDirectCall        bool      // Whether this frame should return immediately upon OpReturn (for Function.prototype.call)
+	isSentinelFrame     bool      // Whether this frame is a sentinel that should cause vm.run() to return immediately
+	isGeneratorPrologue bool      // Whether this frame is executing a generator prologue (suppresses uncaught exception printing)
+	argCount            int       // Actual number of arguments passed to this function (for arguments object)
+	args                []Value   // Actual argument values passed to this function (for arguments object, copied before registers are mutated)
+	argumentsObject     Value     // Cached arguments object (created on first access to 'arguments')
+	calleeValue         Value     // The original callee Value (for arguments.callee to reference the same object)
 
 	// For async native functions that can call bytecode
 	isNativeFrame    bool
@@ -141,6 +235,20 @@ type CallFrame struct {
 	promiseObj *PromiseObject // Reference to the promise object (if this is an async frame)
 }
 
+// newTarget returns the new.target value visible in this frame: a
+// constructor call's own new.target, otherwise the closure's captured one -
+// set for arrow functions and for direct eval code (which inherits its
+// caller's), and Undefined for any other function call.
+func (f *CallFrame) newTarget() Value {
+	if f.isConstructorCall && (f.closure == nil || f.closure.Fn == nil || !f.closure.Fn.IsArrowFunction) {
+		return f.newTargetValue
+	}
+	if f.closure != nil {
+		return f.closure.CapturedNewTarget
+	}
+	return Undefined
+}
+
 // BytecodeCall represents a request from a native function to call bytecode
 type BytecodeCall struct {
 	Function  Value
@@ -151,14 +259,18 @@ type BytecodeCall struct {
 
 // VM represents the virtual machine state.
 type VM struct {
-	// The call stack
-	frames     [MaxFrames]CallFrame
+	// The call stack. Allocated once in NewVM (len == MaxFrames) and never
+	// reallocated, so &frames[i] stays stable for the VM's lifetime.
+	frames     []CallFrame
 	frameCount int
 
-	// Register file, treated as a stack. Each CallFrame gets a window into this.
-	// This avoids reallocating register arrays for every call.
-	registerStack [RegFileSize * MaxFrames]Value
-	nextRegSlot   int // Points to the next available slot in registerStack
+	// Register storage: a directory of lazily allocated fixed-capacity blocks
+	// (pkg/vm/register_directory.go, B4) rather than one eagerly allocated
+	// RegFileSize*MaxFrames flat array. Each CallFrame's `registers` field is
+	// still a plain []Value slice into this storage - a window into whichever
+	// block holds it - so raw *Value pointers held by open upvalues stay valid
+	// for as long as that block is retained, exactly as before.
+	regDir *registerDirectory
 
 	// sentinelRegPool is a LIFO free-list of 1-element register slices reused as
 	// the sentinel frame's result holder on native->JS reentry
@@ -168,10 +280,17 @@ type VM struct {
 	// Promise executor, etc.).
 	sentinelRegPool [][]Value
 
-	// List of upvalues pointing to variables still on the registerStack
-	openUpvalues []*Upvalue
-	// Map for O(1) lookup of existing upvalues by location pointer
-	openUpvalueMap map[*Value]*Upvalue
+	// argsBufPool is a LIFO free-list of small (cap 4) []Value buffers reused by
+	// CallArgs2/3/4 to pass callback arguments without a per-invocation slice
+	// allocation. Same nesting invariant as sentinelRegPool.
+	argsBufPool [][]Value
+
+	// Open upvalues are tracked per-frame (CallFrame.openUpvalues), not VM-wide:
+	// every capture targets the currently-active frame's registers or spill slots,
+	// and dedup of sibling closures over the same local is a walk of that short
+	// per-frame list. Closing a frame walks its list only - O(this frame's
+	// captures), and it closes spill captures too (a global register-window scan
+	// could not).
 
 	// Enhanced inline cache for property access (maps instruction pointer to cache)
 	propCache      map[int]*PropInlineCache
@@ -186,6 +305,11 @@ type VM struct {
 
 	// With statement support - runtime stack of with objects
 	withObjectStack []Value
+	withObjectDepth []int // frame depth (vm.frameCount) that pushed each entry; see with_stack.go
+
+	// Class evaluations' private environments; see private_env.go
+	privateEnvStack  []privateEnvEntry
+	privateEvalCount map[int]int
 
 	// Realm management
 	defaultRealm *Realm // The initial/main realm
@@ -205,52 +329,63 @@ type VM struct {
 	// This is used by OpSetGlobal to determine if a deleted property error should be thrown
 	globalsFromGlobalObject map[uint16]bool
 
-	// Singleton empty array for rest parameters optimization
-	// Used when variadic functions are called with no extra arguments
-	emptyRestArray Value
-
 	// Built-in prototypes owned by this VM
-	ObjectPrototype         Value
-	FunctionPrototype       Value
-	ArrayPrototype          Value
-	StringPrototype         Value
-	NumberPrototype         Value
-	BigIntPrototype         Value
-	BooleanPrototype        Value
-	RegExpPrototype         Value
-	MapPrototype            Value
-	SetPrototype            Value
-	WeakMapPrototype        Value
-	WeakSetPrototype        Value
-	WeakRefPrototype        Value
-	GeneratorPrototype       Value
-	AsyncGeneratorPrototype  Value
-	IteratorPrototype        Value // %Iterator.prototype% - base for all iterators
-	IteratorHelperPrototype  Value // %IteratorHelperPrototype% - for iterator helper objects (map, filter, etc.)
+	ObjectPrototype               Value
+	callSiteProto                 Value // lazily built shared CallSite.prototype
+	FunctionPrototype             Value
+	ArrayPrototype                Value
+	StringPrototype               Value
+	NumberPrototype               Value
+	BigIntPrototype               Value
+	BooleanPrototype              Value
+	RegExpPrototype               Value
+	MapPrototype                  Value
+	SetPrototype                  Value
+	WeakMapPrototype              Value
+	WeakSetPrototype              Value
+	WeakRefPrototype              Value
+	FinalizationRegistryPrototype Value
+	IntlSegmenterPrototype        Value // %Intl.Segmenter.prototype%
+	IntlNumberFormatPrototype     Value // %Intl.NumberFormat.prototype%
+	IntlDateTimeFormatPrototype   Value // %Intl.DateTimeFormat.prototype%
+	IntlCollatorPrototype         Value // %Intl.Collator.prototype%
+	IntlPluralRulesPrototype      Value // %Intl.PluralRules.prototype%
+	IntlListFormatPrototype       Value // %Intl.ListFormat.prototype%
+	// IntlCache is the Intl builtins' per-VM cache (e.g. localeCompare's
+	// collators), opaque to the VM; per VM so VMs on different goroutines
+	// never share one.
+	IntlCache                     any
+	GeneratorPrototype            Value
+	AsyncGeneratorPrototype       Value
+	AsyncIteratorPrototype        Value // %AsyncIteratorPrototype%
+	IteratorPrototype             Value // %Iterator.prototype% - base for all iterators
+	IteratorHelperPrototype       Value // %IteratorHelperPrototype% - for iterator helper objects (map, filter, etc.)
 	WrapForValidIteratorPrototype Value // For Iterator.from() wrapped iterators
-	ArrayIteratorPrototype   Value // %ArrayIteratorPrototype% - for array iterators
-	MapIteratorPrototype     Value // %MapIteratorPrototype% - for map iterators
-	SetIteratorPrototype     Value // %SetIteratorPrototype% - for set iterators
-	StringIteratorPrototype        Value // %StringIteratorPrototype% - for string iterators
-	RegExpStringIteratorPrototype  Value // %RegExpStringIteratorPrototype% - for RegExp matchAll iterators
-	PromisePrototype               Value
-	DatePrototype                  Value
-	ErrorPrototype          Value
-	ErrorConstructor        Value // For NativeError constructors to inherit from
-	TypeErrorPrototype      Value
-	ReferenceErrorPrototype Value
-	SymbolPrototype         Value
+	ArrayIteratorPrototype        Value // %ArrayIteratorPrototype% - for array iterators
+	ArrayValuesIterator           Value // canonical Array.prototype.values / [Symbol.iterator]; identity-checked by OpArrayDestructFastCheck
+	MapIteratorPrototype          Value // %MapIteratorPrototype% - for map iterators
+	SetIteratorPrototype          Value // %SetIteratorPrototype% - for set iterators
+	StringIteratorPrototype       Value // %StringIteratorPrototype% - for string iterators
+	RegExpStringIteratorPrototype Value // %RegExpStringIteratorPrototype% - for RegExp matchAll iterators
+	PromisePrototype              Value
+	DatePrototype                 Value
+	ErrorPrototype                Value
+	ErrorConstructor              Value // For NativeError constructors to inherit from
+	TypeErrorPrototype            Value
+	ReferenceErrorPrototype       Value
+	SymbolPrototype               Value
 
 	// Constructors and prototypes for non-global built-in types
-	AsyncFunctionConstructor       Value
-	AsyncFunctionPrototype         Value
-	GeneratorFunctionPrototype     Value // %GeneratorFunction.prototype% - prototype of generator functions
+	AsyncFunctionConstructor        Value
+	AsyncFunctionPrototype          Value
+	GeneratorFunctionPrototype      Value // %GeneratorFunction.prototype% - prototype of generator functions
 	AsyncGeneratorFunctionPrototype Value // %AsyncGeneratorFunction.prototype% - prototype of async generator functions
 
 	// Cached constructors for instanceof checks
 	ArrayConstructor    Value
 	ObjectConstructor   Value
 	FunctionConstructor Value
+	PromiseConstructor  Value // %Promise%, used by PromiseResolve in Await
 
 	// Well-known symbols (stored as singletons)
 	SymbolIterator           Value
@@ -259,6 +394,15 @@ type VM struct {
 	SymbolHasInstance        Value
 	SymbolIsConcatSpreadable Value
 	SymbolSpecies            Value
+	// ErrorStackGetter/ErrorStackSetter are the shared accessor pair behind
+	// every error's lazily formatted "stack" (see error_stack.go); set by
+	// pkg/builtins.
+	ErrorStackGetter Value
+	ErrorStackSetter Value
+	// FunctionProtoHasInstance is the intrinsic Function.prototype[@@hasInstance]
+	// (non-writable, non-configurable). OpInstanceof skips the call when the
+	// resolved handler is this function and runs OrdinaryHasInstance inline.
+	FunctionProtoHasInstance Value
 	SymbolMatch              Value
 	SymbolMatchAll           Value
 	SymbolReplace            Value
@@ -267,6 +411,7 @@ type VM struct {
 	SymbolUnscopables        Value
 	SymbolAsyncIterator      Value
 	SymbolDispose            Value
+	SymbolAsyncDispose       Value
 
 	// %ThrowTypeError% intrinsic - singleton function used for strict mode arguments callee/caller
 	// Per ECMAScript spec, this function is NOT extensible (unlike normal functions)
@@ -277,29 +422,38 @@ type VM struct {
 	currentNewTarget  Value // newTarget for Reflect.construct cross-realm support
 
 	// Exception/call boundary diagnostics
-	lastThrownException       Value  // remembers the last thrown exception value
-	escapedDirectCallBoundary bool   // true if unwinding skipped a direct-call frame to reach outer handler
-	lastThrowLine             int    // line number where exception was thrown
-	lastThrowColumn           int    // column number where exception was thrown
-	lastThrowFuncName         string // function name where exception was thrown
+	lastThrownException       Value              // remembers the last thrown exception value
+	escapedDirectCallBoundary bool               // true if unwinding skipped a direct-call frame to reach outer handler
+	lastThrowLine             int                // line number where exception was thrown
+	lastThrowColumn           int                // column number where exception was thrown
+	lastThrowFuncName         string             // function name where exception was thrown
+	lastThrowSource           *source.SourceFile // source file the throwing frame came from (nil if unknown)
 
 	// TypedArray prototypes
-	TypedArrayConstructor   Value // Abstract %TypedArray% constructor - all typed arrays inherit from this
-	TypedArrayPrototype     Value // Abstract %TypedArray%.prototype - all typed arrays inherit from this
+	TypedArrayConstructor      Value // Abstract %TypedArray% constructor - all typed arrays inherit from this
+	TypedArrayPrototype        Value // Abstract %TypedArray%.prototype - all typed arrays inherit from this
 	Uint8ArrayPrototype        Value
 	Uint8ClampedArrayPrototype Value
 	Int8ArrayPrototype         Value
-	Int16ArrayPrototype     Value
-	Uint16ArrayPrototype    Value
-	Uint32ArrayPrototype    Value
-	Int32ArrayPrototype     Value
-	Float32ArrayPrototype   Value
-	Float64ArrayPrototype   Value
-	BigInt64ArrayPrototype      Value
-	BigUint64ArrayPrototype     Value
-	ArrayBufferPrototype        Value
-	SharedArrayBufferPrototype  Value
-	DataViewPrototype           Value
+	Int16ArrayPrototype        Value
+	Uint16ArrayPrototype       Value
+	Uint32ArrayPrototype       Value
+	Int32ArrayPrototype        Value
+	Float16ArrayPrototype      Value
+	Float32ArrayPrototype      Value
+	Float64ArrayPrototype      Value
+	BigInt64ArrayPrototype     Value
+	BigUint64ArrayPrototype    Value
+	ArrayBufferPrototype       Value
+	SharedArrayBufferPrototype Value
+	DataViewPrototype          Value
+
+	// Stream prototypes, kept so Go-side constructors (NewHostFedReadableStream,
+	// TransformStream's sides) build objects on this VM's prototypes.
+	ReadableStreamPrototype       *PlainObject
+	ReadableStreamReaderPrototype *PlainObject
+	WritableStreamPrototype       *PlainObject
+	WritableStreamWriterPrototype *PlainObject
 
 	// Flag to disable method binding during Function.prototype.call to prevent infinite recursion
 	disableMethodBinding bool
@@ -313,8 +467,35 @@ type VM struct {
 	// Flag to track if we're in a builtin calling a user function
 	inBuiltinCall bool
 
-	// Flag to prevent infinite recursion when throwing ReferenceError
-	throwingReferenceError bool
+	// constructingIntrinsicError guards against unbounded recursion when a
+	// script has reassigned one of the intrinsic error constructors
+	// (TypeError, RangeError, ReferenceError, SyntaxError, ...) to a value
+	// whose own invocation itself needs the engine to raise that same kind
+	// of error again - e.g. a class constructor called without `new`, or a
+	// revoked Proxy's apply trap, both confirmed live loops (#231). Set for
+	// the duration of any vm.Call that invokes a (possibly-reassigned)
+	// intrinsic error constructor, by every helper below that does one;
+	// while set, those helpers build a plain fallback error object directly
+	// instead of calling out again.
+	//
+	// One flag shared by every error kind, not one per kind: replaces the
+	// narrower, TypeError/RangeError/SyntaxError-less throwingReferenceError
+	// this guard used to be. Every self-recursion actually reproduced so far
+	// is same-kind (TypeError constructing TypeError, both confirmed loops
+	// above), so a per-kind flag would already stop them; sharing is a
+	// deliberate belt-and-suspenders choice against a *hypothetical*
+	// cross-kind loop (e.g. a reassigned TypeError whose construction
+	// legitimately needs a ReferenceError - say, a TDZ access inside a
+	// getter it calls) that hasn't been demonstrated, not a fix for one that
+	// has. The cost: constructing one kind now also suppresses the *normal*,
+	// non-recursive construction of a different kind if the first is somehow
+	// still in flight when the second is needed (e.g. a real ReferenceError
+	// legitimately raised while a TypeError instance is being built loses
+	// its realm-correct constructor and stack, falling back to a bare
+	// prototype-less object) - narrow, currently unexercised by any test,
+	// but real. If that trade-off ever bites, split back into per-kind
+	// flags for the pairs that need to stay independent.
+	constructingIntrinsicError bool
 
 	// Instance-specific initialization callbacks
 	//initCallbacks []VMInitCallback
@@ -332,21 +513,41 @@ type VM struct {
 	// Set during InterpretWithCallerScope, nil otherwise
 	evalCallerRegs []Value
 
+	// Caller closure's upvalues for direct eval (OpGetCallerUpvalue and
+	// OpSetCallerUpvalue). OpDirectEval stages them in pendingEvalUpvalues;
+	// InterpretWithCallerScope moves them here for the eval's duration.
+	evalCallerUpvalues  []*Upvalue
+	pendingEvalUpvalues []*Upvalue
+
 	// Caller's 'this' value for direct eval (Phase 3)
 	// Set during InterpretWithCallerScope, Undefined otherwise
 	evalCallerThis       Value
-	hasEvalCallerThis    bool // True when evalCallerThis is valid (allows passing Undefined as 'this')
+	hasEvalCallerThis    bool  // True when evalCallerThis is valid (allows passing Undefined as 'this')
 	evalCallerHomeObject Value // Caller's [[HomeObject]] for super property access in eval
+	evalCallerNewTarget  Value // Caller's new.target for direct eval code (Undefined otherwise)
 
 	// Globals, open upvalues, etc. would go here later
 	errors []errors.PaseratiError
 
 	// Exception handling state
 	currentException       Value // Current thrown exception
+	hasException           bool  // currentException holds a thrown value (which may itself be null/undefined, #566)
 	unwinding              bool  // True during exception unwinding
 	unwindingCrossedNative bool  // True if we've crossed a native boundary during unwinding
 	helperCallDepth        int   // Track when we're inside helper functions like toPrimitive
 	handlerFound           bool  // True when a catch handler was invoked while in a helper function
+
+	// unhandledRejectionPrefix, when non-empty, overrides handleUncaughtException's
+	// default "Uncaught exception: " prefix for the very next uncaught report only
+	// (cleared as soon as it's consumed). Used by top-level await to preserve the
+	// established "Uncaught (in promise): " wording for a rejection that turns out
+	// to have no enclosing try/catch, while still routing through the normal
+	// throwException/unwindException path so a try/catch that IS present can catch
+	// it (see #102).
+	unhandledRejectionPrefix string
+
+	// rejections tracks rejected promises with no handler yet (#120).
+	rejections rejectionTracker
 
 	// Finally block state (Phase 3)
 	pendingAction   PendingAction // Action to perform after finally blocks complete
@@ -355,9 +556,18 @@ type VM struct {
 	completionStack []Completion  // Stack of deferred break/continue actions
 
 	// Module system (Phase 5)
-	moduleContexts    map[string]*ModuleContext // Cached module contexts by path
-	moduleLoader      ModuleLoader              // Reference to module loader for loading modules
-	currentModulePath string                    // Currently executing module path (for module-scoped globals)
+	// moduleContexts and deferredNamespaces are the current realm's module
+	// state (Realm.ModuleContexts, Realm.deferredNamespaces), switched along
+	// with the heap by WithRealm. deferredNamespaces caches each module's
+	// `import defer` namespace, by module context key.
+	moduleContexts     map[string]*ModuleContext
+	deferredNamespaces map[string]Value
+	// sharedModuleChunkFallbacks counts module chunks that could not be
+	// instantiated per realm (see InstantiateChunk) and run shared.
+	sharedModuleChunkFallbacks int
+	moduleLoader       ModuleLoader // Reference to module loader for loading modules
+	currentModulePath  string       // Currently executing module path (for module-scoped globals)
+	importMetaBaseDir  string       // FS resolver base dir; relative module paths Abs against this
 
 	// Async runtime (Phase 6 - Async/Await)
 	asyncRuntime runtime.AsyncRuntime
@@ -405,12 +615,77 @@ func funcName(fn *FunctionObject) string {
 	return "<anonymous>"
 }
 
+// StrictRegWindowChecks gates checkRegWindowRelease's panic. Off by default:
+// a broad sweep while landing the checker turned up at least one pre-existing,
+// out-of-scope register-accounting mismatch reachable from real code (derived-
+// constructor construction whose return triggers the ECMAScript 10.2.2
+// non-object/uninitialized-this TypeError/ReferenceError while unwinding
+// through an already-popped caller frame - see the linked issue), which
+// over-reclaims but never leaks, so it stayed invisible until this checker
+// went looking. Panicking on that unconditionally would turn ~80 previously-
+// passing Test262 tests into new failures for a bug outside B1/B4's scope.
+// The paserati test suite (tests/scripts_test.go's TestMain) turns this on,
+// so tco_regsize_leak_on_implicit_return.ts and bound_constructor_regsize_leak.ts
+// still catch a real B1 regression immediately instead of only via later
+// exhaustion; ordinary/production/test262 runs stay exactly as before.
+var StrictRegWindowChecks = false
+
+// checkRegWindowRelease asserts that reclaiming `amount` registers for
+// `frame` - i.e. the upcoming vm.regDir.popTo(frame.regSlotBeforePush) - is
+// popping back exactly as far as this frame's own window and no further:
+// vm.regDir's cursor right now must equal frame.regSlotBeforePush advanced
+// by `amount`. This is the exact invariant that #399/#400 violated - a
+// frame-exit path that reclaimed the wrong number of registers (a
+// stale/wrong-function's RegisterSize instead of this frame's actual
+// allocatedRegSize), silently leaking or over-reclaiming until a much
+// later, unrelated call site hit "Register stack overflow" or "Maximum
+// call stack size exceeded" with no clue which return path was actually
+// responsible. Call this immediately before performing the real
+// vm.regDir.popTo(frame.regSlotBeforePush); it never mutates state itself,
+// so it changes no behavior when the invariant holds, and - only when
+// StrictRegWindowChecks is on (see its own comment) - panics immediately,
+// at the guilty call site, when it doesn't.
+//
+// `site` is a short label (opcode/function name) identifying the caller,
+// included in the panic message. B4 (pkg/vm/register_directory.go) already
+// generalized regSlotBeforePush from a flat int to a (block, offset) mark;
+// this check is unchanged in spirit from before that change, just phrased
+// as "does the cursor match the expected mark" instead of "does subtracting
+// amount from nextRegSlot reach the expected int" - popTo itself has no
+// arithmetic left to get wrong, which is exactly the point of the B4
+// redesign, but a caller can still pass the wrong `amount` (this frame's
+// stale RegisterSize instead of its real allocatedRegSize) or call this out
+// of LIFO order, both of which this still catches.
+func (vm *VM) checkRegWindowRelease(frame *CallFrame, amount int, site string) {
+	if !StrictRegWindowChecks {
+		return
+	}
+	before := frame.regWindowStart
+	expected := registerMark{block: before.block, offset: before.offset + amount}
+	cur := vm.regDir.mark()
+	if cur != expected {
+		funcN := "<nil closure>"
+		if frame.closure != nil {
+			funcN = funcName(frame.closure.Fn)
+		}
+		var mismatch string
+		if cur.block > expected.block || (cur.block == expected.block && cur.offset > expected.offset) {
+			mismatch = "more is actually allocated above this window than `amount` accounts for (the caller's size claim is too small - e.g. a stale RegisterSize instead of this frame's real allocatedRegSize)"
+		} else {
+			mismatch = "less is actually allocated above this window than `amount` accounts for (the caller's size claim is too large, or this was called out of LIFO order)"
+		}
+		panic(fmt.Sprintf(
+			"register window imbalance at %s (func=%q): about to pop to window start %+v claiming to reclaim %d registers (implying cursor=%+v), but the cursor is actually %+v - %s",
+			site, funcN, before, amount, expected, cur, mismatch))
+	}
+}
+
 // dumpFrameStack prints a compact snapshot of the current VM frame stack for debugging.
 func dumpFrameStack(vm *VM, context string) {
 	if !debugVM {
 		return
 	}
-	fmt.Printf("[DBG Frames] %s: frameCount=%d nextRegSlot=%d\n", context, vm.frameCount, vm.nextRegSlot)
+	fmt.Printf("[DBG Frames] %s: frameCount=%d regCursor=%+v\n", context, vm.frameCount, vm.regDir.mark())
 	for i := 0; i < vm.frameCount; i++ {
 		fr := &vm.frames[i]
 		name := "<no-fn>"
@@ -431,17 +706,20 @@ func dumpFrameStack(vm *VM, context string) {
 // NewVM creates a new VM instance.
 func NewVM() *VM {
 	vm := &VM{
-		// frameCount and nextRegSlot initialized to 0
-		openUpvalues:            make([]*Upvalue, 0, 16),         // Pre-allocate slightly
-		openUpvalueMap:          make(map[*Value]*Upvalue, 16),   // Map for O(1) lookup
+		// frameCount initialized to 0
+		frames:                  make([]CallFrame, MaxFrames),    // Call stack (never reallocated)
+		regDir:                  newRegisterDirectory(MaxFrames), // Register storage (B4: lazily allocated blocks)
 		propCache:               make(map[int]*PropInlineCache),  // Initialize inline cache
 		cacheStats:              ICacheStats{},                   // Initialize cache statistics
-		emptyRestArray:          NewArray(),                      // Initialize singleton empty array for rest params
 		errors:                  make([]errors.PaseratiError, 0), // Initialize error list
-		moduleContexts:          make(map[string]*ModuleContext), // Initialize module context cache
 		completionStack:         make([]Completion, 0, 4),        // Initialize completion stack
 		globalsFromGlobalObject: make(map[uint16]bool),           // Track globals read from GlobalObject
 	}
+
+	// Create this VM's single canonical set of well-known symbols before
+	// the default realm exists, so realm.InitializeSymbols() (below) has
+	// something to copy instead of minting its own (see its own comment).
+	vm.ensureWellKnownSymbols()
 
 	// Create and initialize the default realm
 	realm := NewRealm(vm, vm.nextRealmID())
@@ -449,6 +727,7 @@ func NewVM() *VM {
 	realm.InitializeSymbols()
 	vm.defaultRealm = realm
 	vm.currentRealm = realm
+	vm.moduleContexts, vm.deferredNamespaces = realm.ModuleContexts, realm.deferredNamespaces
 
 	// Sync realm values to VM's legacy fields for backwards compatibility
 	// This allows existing code that accesses vm.ObjectPrototype to still work
@@ -482,6 +761,74 @@ func (vm *VM) nextRealmID() int {
 	return vm.realmCounter
 }
 
+// ensureWellKnownSymbols creates this VM's single canonical set of
+// well-known symbols (Symbol.iterator, Symbol.replace, ...), if they don't
+// already exist. Per ECMA-262 6.1.5.1, well-known symbols "are shared by
+// all realms" of the same agent - unlike per-realm intrinsics such as
+// %Array.prototype%, a Symbol.replace minted for one Realm must be the
+// exact same Symbol value used by every other Realm of this VM, including
+// ones created later (e.g. by a host's `vm.createContext()`). Idempotent:
+// safe to call from every Realm's InitializeSymbols.
+func (vm *VM) ensureWellKnownSymbols() {
+	if vm.SymbolIterator.Type() == TypeSymbol {
+		return
+	}
+	vm.SymbolIterator = WellKnownSymbols.Iterator
+	vm.SymbolToPrimitive = WellKnownSymbols.ToPrimitive
+	vm.SymbolToStringTag = WellKnownSymbols.ToStringTag
+	vm.SymbolHasInstance = WellKnownSymbols.HasInstance
+	vm.SymbolIsConcatSpreadable = WellKnownSymbols.IsConcatSpreadable
+	vm.SymbolSpecies = WellKnownSymbols.Species
+	vm.SymbolMatch = WellKnownSymbols.Match
+	vm.SymbolMatchAll = WellKnownSymbols.MatchAll
+	vm.SymbolReplace = WellKnownSymbols.Replace
+	vm.SymbolSearch = WellKnownSymbols.Search
+	vm.SymbolSplit = WellKnownSymbols.Split
+	vm.SymbolUnscopables = WellKnownSymbols.Unscopables
+	vm.SymbolAsyncIterator = WellKnownSymbols.AsyncIterator
+	vm.SymbolDispose = WellKnownSymbols.Dispose
+	vm.SymbolAsyncDispose = WellKnownSymbols.AsyncDispose
+}
+
+// WellKnownSymbols holds the well-known symbols, created once per process.
+// ECMA-262 6.1.5.1 shares them across all realms; sharing them across VMs
+// too keeps symbol-keyed shape transitions made by builtin setup identical
+// from one VM to the next, so instances don't each grow a fresh branch of
+// the global shape tree (#605), and nothing has to reassign them per VM.
+var WellKnownSymbols = struct {
+	Iterator           Value
+	ToPrimitive        Value
+	ToStringTag        Value
+	HasInstance        Value
+	IsConcatSpreadable Value
+	Species            Value
+	Match              Value
+	MatchAll           Value
+	Replace            Value
+	Search             Value
+	Split              Value
+	Unscopables        Value
+	AsyncIterator      Value
+	Dispose            Value
+	AsyncDispose       Value
+}{
+	Iterator:           NewSymbol("Symbol.iterator"),
+	ToPrimitive:        NewSymbol("Symbol.toPrimitive"),
+	ToStringTag:        NewSymbol("Symbol.toStringTag"),
+	HasInstance:        NewSymbol("Symbol.hasInstance"),
+	IsConcatSpreadable: NewSymbol("Symbol.isConcatSpreadable"),
+	Species:            NewSymbol("Symbol.species"),
+	Match:              NewSymbol("Symbol.match"),
+	MatchAll:           NewSymbol("Symbol.matchAll"),
+	Replace:            NewSymbol("Symbol.replace"),
+	Search:             NewSymbol("Symbol.search"),
+	Split:              NewSymbol("Symbol.split"),
+	Unscopables:        NewSymbol("Symbol.unscopables"),
+	AsyncIterator:      NewSymbol("Symbol.asyncIterator"),
+	Dispose:            NewSymbol("Symbol.dispose"),
+	AsyncDispose:       NewSymbol("Symbol.asyncDispose"),
+}
+
 // CurrentRealm returns the active realm for the current execution.
 func (vm *VM) CurrentRealm() *Realm {
 	return vm.currentRealm
@@ -510,17 +857,20 @@ func (vm *VM) WithRealm(realm *Realm, fn func()) {
 	prevHeap := vm.heap
 	prevGlobalObject := vm.GlobalObject
 	prevGlobalsFromGO := vm.globalsFromGlobalObject
+	prevModules, prevDeferred := vm.moduleContexts, vm.deferredNamespaces
 
 	vm.currentRealm = realm
 	vm.heap = realm.Heap
 	vm.GlobalObject = realm.GlobalObject
 	vm.globalsFromGlobalObject = realm.globalsFromGlobalObject
+	vm.moduleContexts, vm.deferredNamespaces = realm.ModuleContexts, realm.deferredNamespaces
 	vm.syncPrototypesFromRealm() // Update legacy fields for backwards compatibility
 	defer func() {
 		vm.currentRealm = prev
 		vm.heap = prevHeap
 		vm.GlobalObject = prevGlobalObject
 		vm.globalsFromGlobalObject = prevGlobalsFromGO
+		vm.moduleContexts, vm.deferredNamespaces = prevModules, prevDeferred
 		vm.syncPrototypesFromRealm()
 	}()
 	fn()
@@ -536,17 +886,20 @@ func (vm *VM) WithRealmValue(realm *Realm, fn func() Value) Value {
 	prevHeap := vm.heap
 	prevGlobalObject := vm.GlobalObject
 	prevGlobalsFromGO := vm.globalsFromGlobalObject
+	prevModules, prevDeferred := vm.moduleContexts, vm.deferredNamespaces
 
 	vm.currentRealm = realm
 	vm.heap = realm.Heap
 	vm.GlobalObject = realm.GlobalObject
 	vm.globalsFromGlobalObject = realm.globalsFromGlobalObject
+	vm.moduleContexts, vm.deferredNamespaces = realm.ModuleContexts, realm.deferredNamespaces
 	vm.syncPrototypesFromRealm()
 	defer func() {
 		vm.currentRealm = prev
 		vm.heap = prevHeap
 		vm.GlobalObject = prevGlobalObject
 		vm.globalsFromGlobalObject = prevGlobalsFromGO
+		vm.moduleContexts, vm.deferredNamespaces = prevModules, prevDeferred
 		vm.syncPrototypesFromRealm()
 	}()
 	result := fn()
@@ -564,7 +917,8 @@ func (vm *VM) WithRealmValue(realm *Realm, fn func() Value) Value {
 func (vm *VM) GetFunctionRealm(fn Value) (*Realm, error) {
 	switch fn.Type() {
 	case TypeFunction:
-		if fnObj := fn.AsFunction(); fnObj != nil {
+		if fn.Type() == TypeFunction {
+			fnObj := fn.AsFunction()
 			if fnObj.HomeRealm != nil {
 				return fnObj.HomeRealm, nil
 			}
@@ -576,24 +930,28 @@ func (vm *VM) GetFunctionRealm(fn Value) (*Realm, error) {
 			}
 		}
 	case TypeNativeFunction:
-		if nfn := fn.AsNativeFunction(); nfn != nil {
+		if fn.Type() == TypeNativeFunction {
+			nfn := fn.AsNativeFunction()
 			if nfn.HomeRealm != nil {
 				return nfn.HomeRealm, nil
 			}
 		}
 	case TypeNativeFunctionWithProps:
-		if nfp := fn.AsNativeFunctionWithProps(); nfp != nil {
+		if fn.Type() == TypeNativeFunctionWithProps {
+			nfp := fn.AsNativeFunctionWithProps()
 			if nfp.HomeRealm != nil {
 				return nfp.HomeRealm, nil
 			}
 		}
 	case TypeBoundFunction:
-		if bf := fn.AsBoundFunction(); bf != nil {
+		if fn.Type() == TypeBoundFunction {
+			bf := fn.AsBoundFunction()
 			// Recursively get realm from original function
 			return vm.GetFunctionRealm(bf.OriginalFunction)
 		}
 	case TypeProxy:
-		if proxy := fn.AsProxy(); proxy != nil {
+		if fn.Type() == TypeProxy {
+			proxy := fn.AsProxy()
 			if proxy.Revoked {
 				return nil, fmt.Errorf("cannot get realm of revoked proxy")
 			}
@@ -625,7 +983,7 @@ func (vm *VM) GetPrototypeFromConstructor(constructor Value, intrinsicDefault st
 	}
 
 	// Step 4: If Type(proto) is Object, return proto
-	if proto.IsObject() {
+	if proto.IsObject() || proto.IsCallable() {
 		return proto, nil
 	}
 
@@ -653,6 +1011,20 @@ func (vm *VM) GetPrototypeFromConstructor(constructor Value, intrinsicDefault st
 		return realm.WeakSetPrototype, nil
 	case "%WeakRefPrototype%":
 		return realm.WeakRefPrototype, nil
+	case "%FinalizationRegistryPrototype%":
+		return realm.FinalizationRegistryPrototype, nil
+	case "%Intl.Segmenter.prototype%":
+		return realm.IntlSegmenterPrototype, nil
+	case "%Intl.NumberFormat.prototype%":
+		return realm.IntlNumberFormatPrototype, nil
+	case "%Intl.DateTimeFormat.prototype%":
+		return realm.IntlDateTimeFormatPrototype, nil
+	case "%Intl.Collator.prototype%":
+		return realm.IntlCollatorPrototype, nil
+	case "%Intl.PluralRules.prototype%":
+		return realm.IntlPluralRulesPrototype, nil
+	case "%Intl.ListFormat.prototype%":
+		return realm.IntlListFormatPrototype, nil
 	case "%ErrorPrototype%":
 		return realm.ErrorPrototype, nil
 	case "%TypeErrorPrototype%":
@@ -669,12 +1041,68 @@ func (vm *VM) GetPrototypeFromConstructor(constructor Value, intrinsicDefault st
 		return realm.URIErrorPrototype, nil
 	case "%AggregateErrorPrototype%":
 		return realm.AggregateErrorPrototype, nil
+	case "%SuppressedErrorPrototype%":
+		return realm.SuppressedErrorPrototype, nil
+	case "%DisposableStackPrototype%":
+		return realm.DisposableStackPrototype, nil
+	case "%AsyncDisposableStackPrototype%":
+		return realm.AsyncDisposableStackPrototype, nil
 	case "%RegExpPrototype%":
 		return realm.RegExpPrototype, nil
+	case "%BooleanPrototype%":
+		return realm.BooleanPrototype, nil
+	case "%NumberPrototype%":
+		return realm.NumberPrototype, nil
+	case "%StringPrototype%":
+		return realm.StringPrototype, nil
+	case "%SymbolPrototype%":
+		return realm.SymbolPrototype, nil
+	case "%BigIntPrototype%":
+		return realm.BigIntPrototype, nil
+	case "%IteratorPrototype%":
+		return realm.IteratorPrototype, nil
+	case "%GeneratorFunction.prototype%":
+		return realm.GeneratorFunctionPrototype, nil
+	case "%AsyncGeneratorFunction.prototype%":
+		return realm.AsyncGeneratorFunctionPrototype, nil
+	case "%AsyncFunction.prototype%":
+		return realm.AsyncFunctionPrototype, nil
 	case "%PromisePrototype%":
 		return realm.PromisePrototype, nil
 	case "%DatePrototype%":
 		return realm.DatePrototype, nil
+	case "%TypedArrayPrototype%":
+		return realm.TypedArrayPrototype, nil
+	case "%Uint8Array.prototype%":
+		return realm.Uint8ArrayPrototype, nil
+	case "%Uint8ClampedArray.prototype%":
+		return realm.Uint8ClampedArrayPrototype, nil
+	case "%Int8Array.prototype%":
+		return realm.Int8ArrayPrototype, nil
+	case "%Int16Array.prototype%":
+		return realm.Int16ArrayPrototype, nil
+	case "%Uint16Array.prototype%":
+		return realm.Uint16ArrayPrototype, nil
+	case "%Uint32Array.prototype%":
+		return realm.Uint32ArrayPrototype, nil
+	case "%Int32Array.prototype%":
+		return realm.Int32ArrayPrototype, nil
+	case "%Float16Array.prototype%":
+		return realm.Float16ArrayPrototype, nil
+	case "%Float32Array.prototype%":
+		return realm.Float32ArrayPrototype, nil
+	case "%Float64Array.prototype%":
+		return realm.Float64ArrayPrototype, nil
+	case "%BigInt64Array.prototype%":
+		return realm.BigInt64ArrayPrototype, nil
+	case "%BigUint64Array.prototype%":
+		return realm.BigUint64ArrayPrototype, nil
+	case "%DataView.prototype%":
+		return realm.DataViewPrototype, nil
+	case "%ArrayBuffer.prototype%":
+		return realm.ArrayBufferPrototype, nil
+	case "%SharedArrayBuffer.prototype%":
+		return realm.SharedArrayBufferPrototype, nil
 	default:
 		// Fallback to ObjectPrototype
 		return realm.ObjectPrototype, nil
@@ -703,6 +1131,13 @@ func (vm *VM) syncPrototypesFromRealm() {
 	vm.WeakMapPrototype = r.WeakMapPrototype
 	vm.WeakSetPrototype = r.WeakSetPrototype
 	vm.WeakRefPrototype = r.WeakRefPrototype
+	vm.FinalizationRegistryPrototype = r.FinalizationRegistryPrototype
+	vm.IntlSegmenterPrototype = r.IntlSegmenterPrototype
+	vm.IntlNumberFormatPrototype = r.IntlNumberFormatPrototype
+	vm.IntlDateTimeFormatPrototype = r.IntlDateTimeFormatPrototype
+	vm.IntlCollatorPrototype = r.IntlCollatorPrototype
+	vm.IntlPluralRulesPrototype = r.IntlPluralRulesPrototype
+	vm.IntlListFormatPrototype = r.IntlListFormatPrototype
 	vm.PromisePrototype = r.PromisePrototype
 	vm.SymbolPrototype = r.SymbolPrototype
 	vm.DatePrototype = r.DatePrototype
@@ -726,6 +1161,7 @@ func (vm *VM) syncPrototypesFromRealm() {
 	vm.GeneratorPrototype = r.GeneratorPrototype
 	vm.GeneratorFunctionPrototype = r.GeneratorFunctionPrototype
 	vm.AsyncGeneratorPrototype = r.AsyncGeneratorPrototype
+	vm.AsyncIteratorPrototype = r.AsyncIteratorPrototype
 	vm.AsyncGeneratorFunctionPrototype = r.AsyncGeneratorFunctionPrototype
 	vm.AsyncFunctionPrototype = r.AsyncFunctionPrototype
 
@@ -738,6 +1174,7 @@ func (vm *VM) syncPrototypesFromRealm() {
 	vm.Uint16ArrayPrototype = r.Uint16ArrayPrototype
 	vm.Uint32ArrayPrototype = r.Uint32ArrayPrototype
 	vm.Int32ArrayPrototype = r.Int32ArrayPrototype
+	vm.Float16ArrayPrototype = r.Float16ArrayPrototype
 	vm.Float32ArrayPrototype = r.Float32ArrayPrototype
 	vm.Float64ArrayPrototype = r.Float64ArrayPrototype
 	vm.BigInt64ArrayPrototype = r.BigInt64ArrayPrototype
@@ -761,6 +1198,7 @@ func (vm *VM) syncPrototypesFromRealm() {
 	vm.SymbolUnscopables = r.SymbolUnscopables
 	vm.SymbolAsyncIterator = r.SymbolAsyncIterator
 	vm.SymbolDispose = r.SymbolDispose
+	vm.SymbolAsyncDispose = r.SymbolAsyncDispose
 
 	// Constructors
 	vm.ErrorConstructor = r.ErrorConstructor
@@ -769,6 +1207,7 @@ func (vm *VM) syncPrototypesFromRealm() {
 	vm.ArrayConstructor = r.ArrayConstructor
 	vm.ObjectConstructor = r.ObjectConstructor
 	vm.FunctionConstructor = r.FunctionConstructor
+	vm.PromiseConstructor = r.PromiseConstructor
 
 	// Intrinsics
 	vm.ThrowTypeErrorFunc = r.ThrowTypeErrorFunc
@@ -797,6 +1236,13 @@ func (vm *VM) SyncPrototypesToRealm() {
 	r.WeakMapPrototype = vm.WeakMapPrototype
 	r.WeakSetPrototype = vm.WeakSetPrototype
 	r.WeakRefPrototype = vm.WeakRefPrototype
+	r.FinalizationRegistryPrototype = vm.FinalizationRegistryPrototype
+	r.IntlSegmenterPrototype = vm.IntlSegmenterPrototype
+	r.IntlNumberFormatPrototype = vm.IntlNumberFormatPrototype
+	r.IntlDateTimeFormatPrototype = vm.IntlDateTimeFormatPrototype
+	r.IntlCollatorPrototype = vm.IntlCollatorPrototype
+	r.IntlPluralRulesPrototype = vm.IntlPluralRulesPrototype
+	r.IntlListFormatPrototype = vm.IntlListFormatPrototype
 	r.PromisePrototype = vm.PromisePrototype
 	r.SymbolPrototype = vm.SymbolPrototype
 	r.DatePrototype = vm.DatePrototype
@@ -820,6 +1266,7 @@ func (vm *VM) SyncPrototypesToRealm() {
 	r.GeneratorPrototype = vm.GeneratorPrototype
 	r.GeneratorFunctionPrototype = vm.GeneratorFunctionPrototype
 	r.AsyncGeneratorPrototype = vm.AsyncGeneratorPrototype
+	r.AsyncIteratorPrototype = vm.AsyncIteratorPrototype
 	r.AsyncGeneratorFunctionPrototype = vm.AsyncGeneratorFunctionPrototype
 	r.AsyncFunctionPrototype = vm.AsyncFunctionPrototype
 
@@ -832,6 +1279,7 @@ func (vm *VM) SyncPrototypesToRealm() {
 	r.Uint16ArrayPrototype = vm.Uint16ArrayPrototype
 	r.Uint32ArrayPrototype = vm.Uint32ArrayPrototype
 	r.Int32ArrayPrototype = vm.Int32ArrayPrototype
+	r.Float16ArrayPrototype = vm.Float16ArrayPrototype
 	r.Float32ArrayPrototype = vm.Float32ArrayPrototype
 	r.Float64ArrayPrototype = vm.Float64ArrayPrototype
 	r.BigInt64ArrayPrototype = vm.BigInt64ArrayPrototype
@@ -855,6 +1303,7 @@ func (vm *VM) SyncPrototypesToRealm() {
 	r.SymbolUnscopables = vm.SymbolUnscopables
 	r.SymbolAsyncIterator = vm.SymbolAsyncIterator
 	r.SymbolDispose = vm.SymbolDispose
+	r.SymbolAsyncDispose = vm.SymbolAsyncDispose
 
 	// Constructors
 	r.ErrorConstructor = vm.ErrorConstructor
@@ -863,6 +1312,7 @@ func (vm *VM) SyncPrototypesToRealm() {
 	r.ArrayConstructor = vm.ArrayConstructor
 	r.ObjectConstructor = vm.ObjectConstructor
 	r.FunctionConstructor = vm.FunctionConstructor
+	r.PromiseConstructor = vm.PromiseConstructor
 
 	// Intrinsics
 	r.ThrowTypeErrorFunc = vm.ThrowTypeErrorFunc
@@ -894,6 +1344,104 @@ func (vm *VM) IsOriginalEval(v Value) bool {
 // SetCurrentModulePath sets the current module path for module-specific features like import.meta
 func (vm *VM) SetCurrentModulePath(modulePath string) {
 	vm.currentModulePath = modulePath
+}
+
+func (vm *VM) moduleFromPath() string {
+	if vm.currentModulePath == "" {
+		return "."
+	}
+	return vm.currentModulePath
+}
+
+// moduleContextKey maps an import specifier, as written at the current import
+// site, to the key its ModuleContext lives under: the loader's canonical
+// resolved path. Keying by the raw specifier text conflated distinct files
+// imported by the same relative spelling from different directories (#183).
+// The loader record comes back too so callers need not resolve twice. When
+// there is no loader or resolution fails the raw specifier is returned and
+// the caller surfaces the failure through its own load path.
+func (vm *VM) moduleContextKey(modulePath string) (string, ModuleRecord) {
+	// Bytecode carries resolved paths already; those hit directly.
+	if ctx, exists := vm.moduleContexts[modulePath]; exists && ctx != nil {
+		return modulePath, ctx.record
+	}
+	if vm.moduleLoader == nil {
+		return modulePath, nil
+	}
+	rec, err := vm.moduleLoader.LoadModule(modulePath, vm.moduleFromPath())
+	if err != nil || rec == nil {
+		return modulePath, nil
+	}
+	if resolved := rec.GetResolvedPath(); resolved != "" {
+		return resolved, rec
+	}
+	return modulePath, rec
+}
+
+// RegisterExecutingModule pre-registers a module context for a module that the driver
+// is about to execute directly (the entry module: it never goes through executeModule's
+// own load-and-run path, since the driver already has its compiled chunk in hand).
+//
+// Without this, a dependency that imports or re-exports something back from the entry
+// module's own path -- a circular reference -- finds no cached context for it in
+// executeModule and triggers a completely independent reload+recompile+re-run of the
+// same source, duplicating the entry module's top-level side effects. Registering it
+// here with `executing: true` lets executeModule's alias check (see below) recognize
+// the entry module as already in flight and skip the duplicate run, exactly as it
+// already does for ordinary (non-entry) circular imports reached by their own path.
+//
+// Call FinishExecutingModule once the module has finished running.
+func (vm *VM) RegisterExecutingModule(resolvedPath string, chunk *Chunk) {
+	if resolvedPath == "" {
+		return
+	}
+	vm.moduleContexts[resolvedPath] = &ModuleContext{
+		chunk:        chunk,
+		exports:      make(map[string]Value),
+		executing:    true,
+		resolvedPath: resolvedPath,
+	}
+}
+
+// FinishExecutingModule marks a module registered via RegisterExecutingModule as fully
+// executed and records its final exported values, so later reads of this module's
+// exports resolve to the real, final values.
+func (vm *VM) FinishExecutingModule(resolvedPath string, exports map[string]Value) {
+	moduleCtx, exists := vm.moduleContexts[resolvedPath]
+	if !exists {
+		return
+	}
+	moduleCtx.executing = false
+	moduleCtx.executed = true
+	for name, value := range exports {
+		moduleCtx.exports[name] = value
+	}
+}
+
+// findExecutingModuleContext scans registered module contexts for one that is
+// currently in flight (executing, not yet finished) whose resolved path matches --
+// after path cleaning, since a dependency may reference it via a differently-spelled
+// but equivalent relative specifier than the one it was registered under (see
+// RegisterExecutingModule). Used to recognize a circular reference back into a module
+// that is still mid-evaluation without asking the module loader to resolve it, which
+// would risk compiling an independent, divergent copy of that module's bindings.
+func (vm *VM) findExecutingModuleContext(modulePath string) *ModuleContext {
+	cleaned := filepath.Clean(modulePath)
+	for _, ctx := range vm.moduleContexts {
+		if ctx == nil || !ctx.executing || ctx.resolvedPath == "" {
+			continue
+		}
+		if ctx.resolvedPath == modulePath || filepath.Clean(ctx.resolvedPath) == cleaned {
+			return ctx
+		}
+	}
+	return nil
+}
+
+// SetImportMetaBaseDir sets the directory used to absolutize relative filesystem
+// module paths when building import.meta.url (DirFS resolved paths are not OS-absolute).
+func (vm *VM) SetImportMetaBaseDir(baseDir string) {
+	vm.importMetaBaseDir = baseDir
 }
 
 // GetGlobal retrieves a global variable by name
@@ -929,6 +1477,15 @@ func (vm *VM) SyncHeapToGlobalObject() {
 
 	// Sync all named heap variables to GlobalObject
 	for name, idx := range nameToIndex {
+		// A module-scope class's heap slot is keyed as "modulePath\x00Name"
+		// rather than its plain name, to keep same-named classes in unrelated
+		// modules from aliasing the same slot (#103). That key is an internal
+		// heap-allocator detail, never a real property name - skip it here so
+		// it can't leak onto globalThis as an enumerable property.
+		if strings.Contains(name, "\x00") {
+			continue
+		}
+
 		// Get the value from heap
 		val, ok := vm.heap.Get(idx)
 		if !ok {
@@ -968,7 +1525,16 @@ func (vm *VM) SetBuiltinGlobals(globals map[string]Value, indexMap map[string]in
 		"undefined": true,
 	}
 
-	for name, value := range globals {
+	// Define them in a fixed order. Ranging over the map directly gives every
+	// VM its own random insertion order, and so its own chain of shapes in
+	// the process-wide transition tree that is never shared or freed (#605).
+	names := make([]string, 0, len(globals))
+	for name := range globals {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		value := globals[name]
 		if nonWritableGlobals[name] {
 			// Define non-writable, non-enumerable, non-configurable globals
 			w, e, c := false, false, false
@@ -1007,25 +1573,19 @@ func (vm *VM) Reset() {
 	for i := 0; i < vm.frameCount; i++ {
 		vm.frames[i].closure = nil
 		vm.frames[i].registers = nil
+		vm.frames[i].openUpvalues = nil
 		vm.frames[i].thisValue = Undefined
 		vm.frames[i].newTargetValue = Undefined
 	}
 
-	// Clear register stack values to release references to objects
-	// This prevents memory leaks from retaining large objects/arrays/closures
-	for i := 0; i < vm.nextRegSlot; i++ {
-		vm.registerStack[i] = Undefined
-	}
+	// Clear register values to release references to objects (prevents memory
+	// leaks from retaining large objects/arrays/closures) and return the
+	// directory's cursor to the start.
+	vm.regDir.reset()
 
 	vm.frameCount = 0
-	vm.nextRegSlot = 0
-	vm.openUpvalues = vm.openUpvalues[:0] // Clear slice while keeping capacity
-	// Clear the map while keeping the allocation
-	for k := range vm.openUpvalueMap {
-		delete(vm.openUpvalueMap, k)
-	}
 	vm.errors = vm.errors[:0] // Clear errors slice
-	vm.callDepth = 0                      // Reset call depth counter
+	vm.callDepth = 0          // Reset call depth counter
 	// Clear inline cache (with lock to prevent concurrent access)
 	vm.propCacheMutex.Lock()
 	for k := range vm.propCache {
@@ -1055,6 +1615,20 @@ func (vm *VM) Cancel() {
 	vm.cancelled.Store(true)
 }
 
+// errCancelled is what CheckCancelled returns once Cancel has been called.
+var errCancelled = stderrors.New("VM execution cancelled")
+
+// CheckCancelled returns an error once Cancel has been called. Native
+// builtins that loop over caller-controlled sizes poll it so a cancellation
+// takes effect inside the builtin, not only at the next instruction (#621).
+// Cheap enough to call per element.
+func (vm *VM) CheckCancelled() error {
+	if vm.cancelled.Load() {
+		return errCancelled
+	}
+	return nil
+}
+
 // Interpret starts executing the given chunk of bytecode.
 // It sets up a new top-level frame for the chunk's execution
 // on top of the existing VM state.
@@ -1067,8 +1641,8 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 	vm.errors = vm.errors[:0]
 
 	// --- Sanity Check: Ensure enough stack space BEFORE pushing frame ---
-	// We need space for the new frame in frames array and registers in registerStack.
-	if vm.frameCount >= MaxFrames {
+	// We need space for the new frame in the frames array and its register window in the register directory.
+	if vm.frameCount >= len(vm.frames) {
 		// Cannot add another frame.
 		placeholderToken := errors.Position{Line: 0, Column: 0} // TODO: Better position?
 		runtimeErr := &errors.RuntimeError{
@@ -1098,17 +1672,31 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 		RegisterSize: scriptRegSize,
 	}
 	mainClosureObj := &ClosureObject{Fn: mainFuncObj, Upvalues: []*Upvalue{}}
+	// Direct eval code sees its caller's new.target (see CallFrame.newTarget).
+	mainClosureObj.CapturedNewTarget = vm.evalCallerNewTarget
 
-	// Check if enough space in the global register stack for this new frame
-	if vm.nextRegSlot+scriptRegSize > len(vm.registerStack) {
-		placeholderToken := errors.Position{Line: 0, Column: 0} // TODO: Better position?
-		runtimeErr := &errors.RuntimeError{
-			Position: placeholderToken,
-			Msg:      fmt.Sprintf("Register stack overflow (needed %d, available %d)", scriptRegSize, len(vm.registerStack)-vm.nextRegSlot),
-		}
-		vm.errors = append(vm.errors, runtimeErr)
-		return Undefined, vm.errors
+	// With no live frames there are no live register windows either, so a
+	// top-level run always starts from the bottom of the register stack. This
+	// reclaims what an uncaught exception left behind: unwindException pops
+	// frames without giving back their windows (see reclaimUnwoundRegisters,
+	// which only runs when a handler is found), so a script that died on a
+	// throw used to leak its whole window into every later run on this VM.
+	// Popped frames have had their upvalues closed, so nothing still aliases
+	// those slots.
+	if vm.frameCount == 0 {
+		vm.regDir.popTo(registerMark{block: 0, offset: 0})
 	}
+
+	// Remembered so the InterpretRuntimeError handling below can restore
+	// frameCount/the register cursor exactly, the same way
+	// executeUserFunctionSafe's frameCountAtEntry + truncateFramesTo does for
+	// its own native boundary, rather than assuming unwindException left
+	// exactly one frame (ours) to pop: some run() exit paths return
+	// InterpretRuntimeError while frames above ours are still live (e.g.
+	// OpDirectEval's reassigned-eval fallback), and a single-frame pop would
+	// silently under-restore then.
+	entryFrameCount := vm.frameCount
+	entryMark := vm.regDir.mark()
 
 	// --- Push the new frame ---
 	frame := &vm.frames[vm.frameCount] // Get pointer to the frame slot
@@ -1116,8 +1704,20 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 	// IMPORTANT: Initialize ALL fields to avoid stale values from previous frame usage
 	frame.closure = mainClosureObj
 	frame.ip = 0
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+scriptRegSize]
+	regWindow, windowStart, pushMark, ok := vm.regDir.push(scriptRegSize)
+	if !ok {
+		placeholderToken := errors.Position{Line: 0, Column: 0} // TODO: Better position?
+		runtimeErr := &errors.RuntimeError{
+			Position: placeholderToken,
+			Msg:      fmt.Sprintf("Register stack overflow (needed %d)", scriptRegSize),
+		}
+		vm.errors = append(vm.errors, runtimeErr)
+		return Undefined, vm.errors
+	}
+	frame.registers = regWindow
 	frame.allocatedRegSize = scriptRegSize // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark     // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart     // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 	// For nested Interpret calls (eval), initialize registers to Undefined to avoid
 	// stale values from previous executions affecting the result
@@ -1127,11 +1727,14 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 		}
 	}
 
-	frame.targetRegister = 0               // Result of script isn't stored in caller's reg
+	frame.targetRegister = 0 // Result of script isn't stored in caller's reg
 	// Check if we have a caller's 'this' value from direct eval
 	if vm.hasEvalCallerThis {
 		// Direct eval: inherit 'this' from caller
 		frame.thisValue = vm.evalCallerThis
+	} else if chunk.IsModule {
+		// A module's top-level this is undefined.
+		frame.thisValue = Undefined
 	} else {
 		// Normal script: align with JS semantics: top-level this is global object in non-strict script
 		// Use globalThis if available, otherwise undefined
@@ -1150,10 +1753,15 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 	}
 	frame.isConstructorCall = false
 	frame.newTargetValue = Undefined
+	frame.openUpvalues = nil // frame slot is reused; start with no open upvalues
 	// IMPORTANT: Set isDirectCall=true for NESTED Interpret() calls (eval) so they return immediately
 	// This ensures eval()'s script execution returns its completion value back to the native function
 	// For top-level scripts (frameCount==0 before pushing), keep isDirectCall=false to allow normal completion
 	frame.isDirectCall = (vm.frameCount > 0)
+	// Captured for the InterpretRuntimeError handling below, once run() has
+	// returned and frame.isDirectCall may no longer be trustworthy to read
+	// (the slot could in principle have been reused by then).
+	isNestedInterpretCall := frame.isDirectCall
 	frame.isSentinelFrame = false
 	frame.argCount = 0
 	frame.args = nil
@@ -1172,7 +1780,7 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 		frame.spillSlots = nil
 	}
 
-	vm.nextRegSlot += scriptRegSize
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Mark var declaration globals as non-configurable (DontDelete) per ECMAScript spec
@@ -1184,6 +1792,7 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 			_ = vm.heap.SetConfigurable(int(idx), false) // After resize, this should succeed
 		}
 	}
+	vm.reflectScriptVars(chunk)
 
 	// Run the VM
 	// fmt.Printf("// [VM] Interpret: About to call vm.run() for chunk '%s' (stack depth: %d)\n", mainFuncObj.Name, len(vm.executionContextStack))
@@ -1202,8 +1811,93 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 	// }
 
 	if resultStatus == InterpretRuntimeError {
-		// An error occurred, return the potentially partial value and the collected errors
-		// fmt.Printf("// [VM] Interpret: Returning runtime error with %d errors\n", len(vm.errors))
+		// isNestedInterpretCall is true exactly when this was a *nested*
+		// Interpret() call (frameCount > 0 before we pushed our frame above -
+		// e.g. indirect/direct eval, or any other host embedding eval'ing
+		// into an already-running VM) - see where it's captured from
+		// frame.isDirectCall above. vm.unwinding still true in that case
+		// means the exception never reached a handler at all: it ran into
+		// the top-level script frame we just pushed, which unwindException
+		// treats as a native call boundary (frame.isDirectCall ||
+		// frame.isSentinelFrame - the same mechanism executeUserFunctionSafe/
+		// vm.Call rely on to receive a catchable exception as a Go error
+		// rather than have it print as uncaught) and stops there without
+		// popping the frame or touching vm.errors - throwException only
+		// calls handleUncaughtException (which populates vm.errors, and
+		// leaves vm.unwinding=true itself, deliberately, "to signal
+		// termination") when NO frame stopped the unwind at all, i.e. a
+		// genuinely uncaught exception at frameCount==0. That top-level,
+		// non-nested case (isNestedInterpretCall==false here) must keep
+		// using vm.errors as before - it's already been populated, and
+		// re-entering this branch for it would misreport a real uncaught
+		// exception as a catchable one and, on a persistent VM, resume
+		// executing past a script that has already been fully torn down.
+		//
+		// For the nested case, a runtime exception used to return here with
+		// vm.errors empty (throwException doesn't populate it - only
+		// runtimeError/handleUncaughtException do, and neither ran) and the
+		// VM's exception state (unwinding/currentException/
+		// unwindingCrossedNative) left dangling: the caller saw an
+		// error-free result despite InterpretRuntimeError, and the stray
+		// state then corrupted whatever ran next on this VM. (A parse/
+		// compile error never reaches this point at all -
+		// IndirectEvalCode/DirectEvalCode/EvalCode return it before ever
+		// calling Interpret, which is why only genuine runtime exceptions
+		// from eval'd code showed this bug.)
+		//
+		// Take ownership of the exception here, the same way a native
+		// boundary caller does: extract it, clear the VM's unwind state, and
+		// restore frameCount/the register directory's cursor to exactly what
+		// they were before we pushed - the same truncateFramesTo(frameCountAtEntry)
+		// idiom executeUserFunctionSafe uses for its own native boundary,
+		// rather than assuming unwindException left exactly our one frame to
+		// pop: some run() exit paths return InterpretRuntimeError while
+		// frames above ours are still live (e.g. OpDirectEval's
+		// reassigned-eval fallback), and popping only one frame would
+		// under-restore then. truncateFramesTo closes upvalues for every
+		// frame it drops but doesn't touch the register directory's cursor
+		// (its other callers' pushed frames aren't carved from it), so
+		// that part is ours to do here.
+		// Report the exception via a fresh local slice rather than
+		// vm.errors: the caller's own execution keeps running after we
+		// return (this is a *nested* Interpret call), and nothing clears
+		// vm.errors again before the outer script eventually completes, so
+		// appending to it here would leak a stale error into an otherwise
+		// successful run.
+		if isNestedInterpretCall && vm.unwinding {
+			exc := vm.currentException
+			vm.unwinding = false
+			vm.clearException()
+			vm.truncateFramesTo(entryFrameCount)
+			vm.regDir.popTo(entryMark)
+			runtimeErr := errors.NewRuntimeError(
+				errors.Position{Line: vm.lastThrowLine, Column: vm.lastThrowColumn},
+				"Uncaught "+vm.formatExceptionDisplay(exc),
+			).CausedBy(exceptionError{exception: exc})
+			return finalValue, []errors.PaseratiError{runtimeErr}
+		}
+		// Top-level uncaught exception (#594). handleUncaughtException has
+		// already turned it into vm.errors, but left the unwind in flight:
+		// vm.unwinding/currentException/handlerFound still set and the dead
+		// script frame still on the stack. The next run on this instance
+		// would see "unwinding" at its first check and bail out (returning
+		// undefined or the stale exception), so tear it all down here, the
+		// same way a native boundary does after taking ownership of an
+		// exception. Return a copy of the errors: vm.errors is truncated by
+		// the next Interpret and must not alias what the caller holds.
+		if !isNestedInterpretCall {
+			errs := append([]errors.PaseratiError(nil), vm.errors...)
+			vm.unwinding = false
+			vm.handlerFound = false
+			vm.clearException()
+			vm.truncateFramesTo(entryFrameCount)
+			vm.regDir.popTo(entryMark)
+			vm.pendingAction = ActionNone
+			vm.pendingValue = Undefined
+			vm.finallyDepth = 0
+			vm.callDepth = 0
+			return finalValue, errs
+		}
 		return finalValue, vm.errors
 	} else {
 		// Execution finished without runtime error (InterpretOK)
@@ -1223,8 +1917,16 @@ func (vm *VM) Interpret(chunk *Chunk) (Value, []errors.PaseratiError) {
 // callerThis is the 'this' value from the caller's execution context.
 // callerHomeObject is the [[HomeObject]] for super property access.
 func (vm *VM) InterpretWithCallerScope(chunk *Chunk, callerRegs []Value, callerThis Value, callerHomeObject Value) (Value, []errors.PaseratiError) {
-	// Store the caller registers for access by eval code
+	// Save the enclosing eval's caller state (if this is a nested eval) and
+	// restore it afterwards, so eval code running after a nested eval still
+	// reaches its own caller's scope.
+	savedRegs, savedUpvalues := vm.evalCallerRegs, vm.evalCallerUpvalues
+	savedThis, savedHasThis, savedHome := vm.evalCallerThis, vm.hasEvalCallerThis, vm.evalCallerHomeObject
+
+	// Store the caller registers and upvalues for access by eval code
 	vm.evalCallerRegs = callerRegs
+	vm.evalCallerUpvalues = vm.pendingEvalUpvalues
+	vm.pendingEvalUpvalues = nil
 
 	// Store the caller's 'this' value so it's inherited by the eval code
 	vm.evalCallerThis = callerThis
@@ -1236,30 +1938,106 @@ func (vm *VM) InterpretWithCallerScope(chunk *Chunk, callerRegs []Value, callerT
 	// Execute the chunk normally
 	result, errs := vm.Interpret(chunk)
 
-	// Clear the caller state after execution
-	vm.evalCallerRegs = nil
-	vm.evalCallerThis = Undefined
-	vm.hasEvalCallerThis = false
-	vm.evalCallerHomeObject = Undefined
+	vm.evalCallerRegs, vm.evalCallerUpvalues = savedRegs, savedUpvalues
+	vm.evalCallerThis, vm.hasEvalCallerThis, vm.evalCallerHomeObject = savedThis, savedHasThis, savedHome
 
 	return result, errs
 }
 
-// run is the main execution loop.
-// It now returns the InterpretResult status AND the final script Value.
-func (vm *VM) run() (InterpretResult, Value) {
-	// Panic recovery - log panics when debugging
-	defer func() {
-		if r := recover(); r != nil {
-			if debugVM {
-				fmt.Printf("[PANIC] Recovered panic in VM.run(): %v\n", r)
-				debug.PrintStack()
+// handleRunPanic turns a panic recovered from the interpreter loop into a
+// collected runtime error and returns its status.
+func (vm *VM) handleRunPanic(r any) (status InterpretResult) {
+	if debugVM {
+		fmt.Printf("[PANIC] Recovered panic in VM.run(): %v\n", r)
+		debug.PrintStack()
+	}
+	stack := debug.Stack()
+	fmt.Fprintf(os.Stderr, "[VM PANIC] recovered: %v\n%s", r, stack)
+	// #276: a panic shaped like "index out of range [N] with length M"
+	// here almost always means the CURRENT frame's register window
+	// (length M, always exactly its function's RegisterSize - see
+	// the allocation sites in call.go/async.go/vm.go, none of which
+	// ever pad or shrink it) is too small for the bytecode actually
+	// executing against it - i.e. a compiler register-count
+	// under-count for that specific function, not a VM bookkeeping
+	// bug. Dump the offending frame's identity so a future
+	// recurrence is immediately actionable instead of requiring a
+	// fresh multi-hour investigation like #276's own.
+	if vm.frameCount > 0 {
+		pf := &vm.frames[vm.frameCount-1]
+		fnName := "<unknown>"
+		var regSize, allocSize int
+		var isGen, isAsync bool
+		if pf.closure != nil && pf.closure.Fn != nil {
+			fnName = pf.closure.Fn.Name
+			regSize = pf.closure.Fn.RegisterSize
+			isGen = pf.closure.Fn.IsGenerator
+			isAsync = pf.closure.Fn.IsAsync
+		}
+		allocSize = pf.allocatedRegSize
+		fmt.Fprintf(os.Stderr,
+			"[VM PANIC] frame#%d func=%q RegisterSize=%d allocatedRegSize=%d ip=%d isGenerator=%v isAsync=%v generatorObj=%v promiseObj=%v\n",
+			vm.frameCount-1, fnName, regSize, allocSize, pf.ip, isGen, isAsync, pf.generatorObj != nil, pf.promiseObj != nil)
+		if pf.closure != nil && pf.closure.Fn != nil && pf.closure.Fn.Chunk != nil {
+			fmt.Fprintf(os.Stderr, "[VM PANIC] chunk disassembly:\n%s\n", pf.closure.Fn.Chunk.DisassembleChunk(fnName))
+		}
+	}
+	// vm.runtimeError() reads current frame/chunk state to attach a
+	// source position; if the panic itself corrupted that state,
+	// runtimeError could panic in turn. Guard against that so a
+	// crash reporting a crash can never escape as a second panic.
+	func() {
+		defer func() {
+			if r2 := recover(); r2 != nil {
+				fmt.Fprintf(os.Stderr, "[VM PANIC] runtimeError itself panicked while reporting the above: %v\n", r2)
+				vm.errors = append(vm.errors, &errors.RuntimeError{
+					Msg:      fmt.Sprintf("Internal VM Error: panic during execution: %v", r),
+					Internal: true,
+				})
+				status = InterpretRuntimeError
+			}
+		}()
+		status = vm.runtimeError("Internal VM Error: panic during execution: %v", r)
+		if n := len(vm.errors); n > 0 {
+			if re, ok := vm.errors[n-1].(*errors.RuntimeError); ok {
+				re.Internal = true
 			}
 		}
 	}()
+	return status
+}
 
+// run executes bytecode until the frame it was entered on returns or a
+// sentinel/direct-call boundary is hit. It is only the panic-recovery shell
+// around runLoop: the recover defer lives in this tiny function, where Go can
+// open-code it, rather than in runLoop's huge body, where it was a heap-style
+// defer costing a few dozen ns on every native->JS callback (array
+// map/filter/reduce, sort comparators, ...).
+func (vm *VM) run() (status InterpretResult, resultValue Value) {
+	// Panic recovery: convert a panic anywhere in the interpreter loop into
+	// a normal runtime error instead of silently reporting InterpretOK.
+	// Named returns matter here - InterpretOK is the zero value of
+	// InterpretResult, so a bare `defer func() { recover() }()` with
+	// unnamed returns used to make a crashing script indistinguishable
+	// from one that ran to completion (see paserati#44): no error, no
+	// stack, exit 0. debugVM only gates the *tracing* dump below; the
+	// panic itself is always surfaced on stderr and turned into a
+	// collected runtime error so callers (and exit codes, and test
+	// harnesses) see it.
+	defer func() {
+		if r := recover(); r != nil {
+			status = vm.handleRunPanic(r)
+			resultValue = Undefined
+		}
+	}()
+	return vm.runLoop()
+}
+
+// runLoop is the main execution loop.
+// It returns the InterpretResult status AND the final script Value.
+func (vm *VM) runLoop() (status InterpretResult, resultValue Value) {
 	// --- Caching frame variables ---
-	if vm.frameCount == 0 {
+	if vm.frameCount == 0 || vm.unwindingCrossedNative {
 		return InterpretOK, Undefined // Nothing to run
 	}
 	frame := &vm.frames[vm.frameCount-1]
@@ -1325,6 +2103,13 @@ startExecution:
 			}
 		}
 
+		// Defensive backstop, unreachable today: the fall-off-end handler
+		// directly above absorbs every ip >= len(code), either popping the
+		// frame or returning, and nothing between the two touches ip or code.
+		// Kept so that if that handler's coverage ever narrows, an out-of-range
+		// ip fails loudly here instead of indexing code[ip]. Note it does not
+		// currently convert a compiler bug into a graceful error — such a bug
+		// would be swallowed above as an implicit `return undefined`.
 		if ip >= len(code) {
 			frame.ip = ip
 			status := vm.runtimeError("IP %d beyond code length %d", ip, len(code))
@@ -1445,8 +2230,9 @@ startExecution:
 			registers[reg] = Uninitialized // TDZ marker for let/const
 
 		case OpCheckUninitialized:
-			// TDZ check: throws ReferenceError if register contains uninitialized value
-			// Self-rewrites to OpNop on success for performance (check only runs once)
+			// TDZ check: throws ReferenceError if register contains uninitialized value.
+			// It must run every time: the same site can see an initialized binding on
+			// one execution and an uninitialized one on the next (switch cases).
 			reg := code[ip]
 			ip++
 			if registers[reg].typ == TypeUninitialized {
@@ -1465,8 +2251,6 @@ startExecution:
 				}
 				return InterpretRuntimeError, Undefined
 			}
-			// Self-rewrite to OpNop: opcode is at ip-2 (we advanced ip past opcode and operand)
-			code[ip-2] = byte(OpNop)
 
 		case OpCloseUpvalue:
 			// Close any open upvalue pointing to the specified register.
@@ -1475,20 +2259,60 @@ startExecution:
 			reg := code[ip]
 			ip++
 			targetPtr := &registers[reg]
-			// Use map for O(1) lookup instead of linear search
-			if upvalue, exists := vm.openUpvalueMap[targetPtr]; exists {
-				// Close this upvalue
-				upvalue.Closed = *upvalue.Location
-				upvalue.Location = nil
-				delete(vm.openUpvalueMap, targetPtr)
-				// Remove from slice by filtering
-				newOpenUpvalues := vm.openUpvalues[:0]
-				for _, uv := range vm.openUpvalues {
-					if uv.Location != nil {
-						newOpenUpvalues = append(newOpenUpvalues, uv)
+			// Walk this frame's open-upvalue list, close the one pointing at the
+			// target register (if any), and unlink it. The list is short (one entry
+			// per still-open per-iteration binding).
+			var prev *Upvalue
+			for uv := frame.openUpvalues; uv != nil; uv = uv.next {
+				if uv.Location == targetPtr {
+					uv.Closed = *uv.Location
+					uv.Location = nil
+					if prev == nil {
+						frame.openUpvalues = uv.next
+					} else {
+						prev.next = uv.next
 					}
+					uv.next = nil
+					break
 				}
-				vm.openUpvalues = newOpenUpvalues
+				prev = uv
+			}
+
+		case OpCloseUpvalueSpill, OpCloseUpvalueSpill16:
+			// Spill-slot counterpart to OpCloseUpvalue (#132): a per-iteration
+			// binding that lives in a spill slot instead of a register - e.g. a
+			// class declared inside a loop body, whose name binding is always
+			// spill-based (#128) - needs the same "close on iteration boundary"
+			// treatment so each iteration's closures capture their own value
+			// instead of all sharing the loop's final one.
+			var spillIdx int
+			if OpCode(code[ip-1]) == OpCloseUpvalueSpill16 {
+				spillIdx = int(code[ip])<<8 | int(code[ip+1])
+				ip += 2
+			} else {
+				spillIdx = int(code[ip])
+				ip++
+			}
+			if spillIdx >= len(frame.spillSlots) {
+				frame.ip = ip
+				status := vm.runtimeError("Invalid spill slot index %d for upvalue close.", spillIdx)
+				return status, Undefined
+			}
+			targetPtr := &frame.spillSlots[spillIdx]
+			var prevSpill *Upvalue
+			for uv := frame.openUpvalues; uv != nil; uv = uv.next {
+				if uv.Location == targetPtr {
+					uv.Closed = *uv.Location
+					uv.Location = nil
+					if prevSpill == nil {
+						frame.openUpvalues = uv.next
+					} else {
+						prevSpill.next = uv.next
+					}
+					uv.next = nil
+					break
+				}
+				prevSpill = uv
 			}
 
 		case OpIteratorCleanupAbrupt:
@@ -1501,45 +2325,23 @@ startExecution:
 			// - Step 9: If Type(innerResult.[[value]]) is not Object, throw TypeError
 			iteratorReg := code[ip]
 			ip++
-			iterator := registers[iteratorReg]
-			if iterator.IsObject() {
-				// Try to get the "return" method using GetProperty (prototype chain lookup)
-				// This is necessary because generator's return method is on GeneratorPrototype
-				returnMethod, getErr := vm.GetProperty(iterator, "return")
-				// If return method exists and is callable, call it
-				if getErr == nil && returnMethod.IsCallable() {
-					innerResult, callErr := vm.Call(returnMethod, iterator, nil)
+			vm.iteratorCloseAbrupt(registers[iteratorReg], false)
 
-					// Check pending action to determine how to handle errors
-					if vm.pendingAction == ActionThrow {
-						// Step 7: completion is throw, suppress inner errors
-						if callErr != nil {
-							vm.currentException = Null
-							vm.unwinding = false
-						}
-					} else if vm.pendingAction == ActionReturn {
-						// Return completion - check step 8 and 9
-						if callErr != nil {
-							// Step 8: return() threw - extract exception and propagate
-							vm.pendingAction = ActionThrow
-							if excErr, ok := callErr.(exceptionError); ok {
-								vm.pendingValue = excErr.exception
-							} else {
-								vm.pendingValue = vm.currentException
-							}
-							vm.currentException = Null
-							vm.unwinding = false
-						} else if !innerResult.IsObject() && !innerResult.IsCallable() {
-							// Step 9: return value is not an Object, throw TypeError
-							vm.pendingAction = ActionThrow
-							typeErr := vm.NewTypeError("Iterator result is not an object")
-							if excErr, ok := typeErr.(ExceptionError); ok {
-								vm.pendingValue = excErr.GetExceptionValue()
-							}
-						}
-					}
-				}
-			}
+		case OpAsyncIteratorCleanupAbrupt:
+			// IteratorReg ResultReg FlagReg: OpIteratorCleanupAbrupt for a
+			// for-await loop. AsyncIteratorClose awaits return()'s result, so
+			// instead of dropping it this leaves it in ResultReg with FlagReg
+			// true; the compiler emits the OpAwait (and, for a return
+			// completion, the object check) and then OpHandlePending. For a
+			// throw completion the value is a promise that fulfills whichever
+			// way return()'s result settles, since that throw wins.
+			iteratorReg := code[ip]
+			resultReg := code[ip+1]
+			flagReg := code[ip+2]
+			ip += 3
+			awaitVal, needAwait := vm.iteratorCloseAbrupt(registers[iteratorReg], true)
+			registers[resultReg] = awaitVal
+			registers[flagReg] = BooleanValue(needAwait)
 
 		case OpIteratorCleanupAbruptIfNotDone:
 			// Call iterator.return() but ONLY if done is false.
@@ -1558,9 +2360,43 @@ startExecution:
 			if !done.IsTruthy() {
 				iterator := registers[iteratorReg]
 				if iterator.IsObject() {
+					// See the matching comment in OpIteratorCleanupAbrupt: snapshot our
+					// own completion type before touching the iterator at all, since
+					// both the property read (a throwing "return" accessor) and the
+					// vm.Call below run arbitrary nested bytecode that can wipe out
+					// vm.pendingAction/pendingValue via the unrelated finallyDepth
+					// interaction described there.
+					savedPendingAction := vm.pendingAction
+					savedPendingValue := vm.pendingValue
+
 					returnMethod, getErr := vm.GetProperty(iterator, "return")
-					if getErr == nil && returnMethod.IsCallable() {
+					if savedPendingAction == ActionThrow && vm.pendingAction != ActionThrow {
+						vm.pendingAction = ActionThrow
+						vm.pendingValue = savedPendingValue
+					}
+					if getErr != nil {
+						// See the matching comment in OpIteratorCleanupAbrupt: GetMethod
+						// itself threw - suppress it if our own completion is already a
+						// throw, otherwise propagate it as the new completion.
+						if vm.pendingAction == ActionThrow {
+							vm.clearException()
+							vm.unwinding = false
+						} else {
+							vm.pendingAction = ActionThrow
+							if excErr, ok := getErr.(exceptionError); ok {
+								vm.pendingValue = excErr.exception
+							} else {
+								vm.pendingValue = vm.currentException
+							}
+							vm.clearException()
+							vm.unwinding = false
+						}
+					} else if returnMethod.IsCallable() {
 						innerResult, callErr := vm.Call(returnMethod, iterator, nil)
+						if savedPendingAction == ActionThrow && vm.pendingAction != ActionThrow {
+							vm.pendingAction = ActionThrow
+							vm.pendingValue = savedPendingValue
+						}
 
 						// Check pending action to determine how to handle errors
 						if vm.pendingAction == ActionThrow {
@@ -1568,7 +2404,7 @@ startExecution:
 							// (just ignore callErr and result)
 							// Clear any exception that was set by the return() call
 							if callErr != nil {
-								vm.currentException = Null
+								vm.clearException()
 								vm.unwinding = false
 							}
 						} else {
@@ -1675,7 +2511,7 @@ startExecution:
 			iterReg := code[ip+1]
 			nextReg := code[ip+2]
 			ip += 3
-			registers[destReg] = BooleanValue(resolveFastIterState(registers[iterReg], registers[nextReg]) != nil)
+			registers[destReg] = BooleanValue(vm.fastIterEligible(registers[iterReg], registers[nextReg]))
 
 		case OpFastIterNext:
 			// Fast for-of step: advance the built-in iterator state - no
@@ -1700,6 +2536,40 @@ startExecution:
 			registers[valueReg] = v
 			registers[doneReg] = BooleanValue(done)
 
+		case OpArrayDestructFastCheck:
+			// Emitted once per array-destructuring site, on the source value.
+			// True only when the source is a plain array whose Symbol.iterator is
+			// still the canonical array iterator: then default iteration is exactly
+			// an index walk (Arr.Get(0..len-1)), so the elements can be read
+			// directly with OpArrayRawGetInt - no iterator object, no next() calls,
+			// no {value, done} result allocations. Any override (instance or on
+			// Array.prototype) fails the identity check and takes the generic path.
+			destReg := code[ip]
+			srcReg := code[ip+1]
+			ip += 2
+			registers[destReg] = BooleanValue(vm.isFastDestructureArray(registers[srcReg]))
+
+		case OpArrayRawGetInt:
+			// Fast destructuring element read: the i-th element of the source
+			// array, or undefined when i is past the end (matching the iterator,
+			// which yields done with value undefined). Guarded by a preceding
+			// OpArrayDestructFastCheck, so the source is known to be a plain array.
+			destReg := code[ip]
+			srcReg := code[ip+1]
+			idx := int(uint16(code[ip+2])<<8 | uint16(code[ip+3]))
+			ip += 4
+			src := registers[srcReg]
+			if src.typ == TypeArray {
+				arr := src.AsArray()
+				if idx < arr.Length() {
+					registers[destReg] = arr.Get(idx)
+				} else {
+					registers[destReg] = Undefined
+				}
+			} else {
+				registers[destReg] = Undefined
+			}
+
 		case OpTypeof:
 			destReg := code[ip]
 			srcReg := code[ip+1]
@@ -1720,14 +2590,45 @@ startExecution:
 
 			identifierName := AsString(constants[nameIdx])
 
-			// Try to resolve the identifier - check heap for global variables
-			// Use the heap's nameToIndex map if available
-			if heapIdx, exists := vm.heap.nameToIndex[identifierName]; exists {
-				val, _ := vm.heap.Get(heapIdx)
+			// Try to resolve the identifier - check heap for global variables.
+			// A name can appear in nameToIndex merely because some OTHER reference
+			// to it earlier in this same compile unit caused a heap slot to be
+			// allocated for it (GetOrAssignGlobalIndex) - that slot may never have
+			// actually been Set. Use the value-returning form of Get and only treat
+			// the identifier as heap-resolved when a value was really written there;
+			// otherwise fall through to the GlobalObject check below, same as
+			// OpGetGlobal (see #246 - this previously made bare Object.prototype
+			// methods report "undefined" whenever anything else in the script also
+			// referenced them by name).
+			heapIdx, nameExists := vm.heap.nameToIndex[identifierName]
+			heapVal, heapValExists := Undefined, false
+			if nameExists {
+				heapVal, heapValExists = vm.heap.Get(heapIdx)
+			}
+			if heapValExists {
+				val := heapVal
+				// A let/const/class binding still in its temporal dead zone throws
+				// on typeof like on any other read (spec: typeof evaluates the
+				// reference first). The name may carry a module prefix, see the
+				// compiler's moduleGlobalKey; report the bare name (#192).
+				if val.typ == TypeUninitialized {
+					frame.ip = ip
+					bare := identifierName
+					if i := strings.LastIndexByte(bare, 0); i >= 0 {
+						bare = bare[i+1:]
+					}
+					vm.ThrowReferenceError(fmt.Sprintf("Cannot access '%s' before initialization", bare))
+					if vm.unwinding {
+						return InterpretRuntimeError, Undefined
+					}
+					goto reloadFrame
+				}
 				typeofStr := getTypeofString(val)
 				registers[destReg] = String(typeofStr)
-			} else if vm.GlobalObject != nil && vm.GlobalObject.HasOwn(identifierName) {
-				// Also check GlobalObject for properties set via Object.defineProperty(this, ...)
+			} else if vm.GlobalObject != nil && vm.GlobalObject.Has(identifierName) {
+				// Also check GlobalObject for properties set via Object.defineProperty(this, ...),
+				// or inherited from its prototype chain (e.g. bare Object.prototype methods like
+				// hasOwnProperty, toString, valueOf - see #246).
 				frame.ip = ip
 				vm.helperCallDepth++
 				propVal, err := vm.GetProperty(NewValueFromPlainObject(vm.GlobalObject), identifierName)
@@ -1777,12 +2678,34 @@ startExecution:
 			if primVal.IsBigInt() {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot convert a BigInt value to a number")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 			// ECMAScript: ToNumber(symbol) throws a TypeError
 			if primVal.Type() == TypeSymbol {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 			registers[destReg] = Number(primVal.ToFloat())
@@ -1816,6 +2739,17 @@ startExecution:
 			if primVal.Type() == TypeSymbol {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 			// BigInt is preserved as-is, everything else converts to Number
@@ -1865,6 +2799,17 @@ startExecution:
 			if primVal.Type() == TypeSymbol {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 			isDec := opcode == OpDecPre || opcode == OpDecPost
@@ -1909,29 +2854,56 @@ startExecution:
 			if leftVal.IsSymbol() || rightVal.IsSymbol() {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot convert a Symbol value to a string")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
-			// For objects, call ToPrimitive with "string" hint to invoke toString()
+			// For objects, call ToPrimitive with "string" hint to invoke toString().
+			// frame.ip is published first so a throwing toString/valueOf can find
+			// this frame's handler table, and helperCallDepth is raised so that a
+			// handler in *this* frame reports itself via vm.handlerFound rather
+			// than silently swallowing the throw (see exceptionPending).
 			if leftVal.IsObject() || leftVal.IsCallable() {
+				frame.ip = ip
+				vm.helperCallDepth++
 				leftVal = vm.toPrimitive(leftVal, "string")
+				vm.helperCallDepth--
 				if vm.unwinding {
-					frame.ip = ip
-					return InterpretRuntimeError, vm.currentException
+					return InterpretRuntimeError, Undefined
+				}
+				if vm.handlerFound {
+					vm.handlerFound = false
+					goto reloadFrame
 				}
 			}
 			if rightVal.IsObject() || rightVal.IsCallable() {
+				frame.ip = ip
+				vm.helperCallDepth++
 				rightVal = vm.toPrimitive(rightVal, "string")
+				vm.helperCallDepth--
 				if vm.unwinding {
-					frame.ip = ip
-					return InterpretRuntimeError, vm.currentException
+					return InterpretRuntimeError, Undefined
+				}
+				if vm.handlerFound {
+					vm.handlerFound = false
+					goto reloadFrame
 				}
 			}
 
 			// Now convert primitives to strings
 			leftStr := leftVal.ToString()
 			rightStr := rightVal.ToString()
-			registers[destReg] = String(leftStr + rightStr)
+			registers[destReg] = String(wtf8.Concat(leftStr, rightStr))
 
 		case OpAdd, OpSubtract, OpMultiply, OpDivide,
 			OpEqual, OpNotEqual, OpStrictEqual, OpStrictNotEqual,
@@ -1944,21 +2916,102 @@ startExecution:
 			leftVal := registers[leftReg]
 			rightVal := registers[rightReg]
 
+			// Fast path: skip ToPrimitive/BigInt/Symbol bookkeeping entirely when
+			// both operands are already plain numbers - the overwhelmingly common
+			// case for arithmetic and loop comparisons. ToPrimitive(number) is a
+			// no-op per spec, so this computes exactly what the general path below
+			// would, just without the frame.ip/helperCallDepth bookkeeping and the
+			// unwinding/handlerFound checks that only matter when ToPrimitive can
+			// invoke user code (valueOf/toString/Symbol.toPrimitive on an object).
+			// The tags are read directly rather than via ToFloat(), which is too
+			// large to inline. JS NaN semantics need no special casing: Go float
+			// comparisons yield false when either operand is NaN (so the != case
+			// correctly makes NaN !== NaN true), and division by zero yields
+			// ±Inf/NaN per IEEE 754, matching ECMAScript.
+			if lt, rt := leftVal.typ, rightVal.typ; (lt == TypeFloatNumber || lt == TypeIntegerNumber) && (rt == TypeFloatNumber || rt == TypeIntegerNumber) {
+				var l, r float64
+				if lt == TypeFloatNumber {
+					l = leftVal.AsFloat()
+				} else {
+					l = float64(leftVal.AsInteger())
+				}
+				if rt == TypeFloatNumber {
+					r = rightVal.AsFloat()
+				} else {
+					r = float64(rightVal.AsInteger())
+				}
+				// Each arm continues the dispatch loop directly; the default
+				// falls out of the switch into the general path below.
+				switch opcode {
+				case OpAdd:
+					registers[destReg] = Number(l + r)
+					continue
+				case OpSubtract:
+					registers[destReg] = Number(l - r)
+					continue
+				case OpMultiply:
+					registers[destReg] = Number(l * r)
+					continue
+				case OpDivide:
+					registers[destReg] = Number(l / r)
+					continue
+				case OpRemainder:
+					// Integer fast path: math.Mod is a software frexp/ldexp
+					// loop (~7% of the recursion benchmark's profile via
+					// `i % k` patterns). Go's truncated int64 remainder has
+					// the dividend's sign, exactly matching JS %, so it is
+					// safe when: both operands are integral (the float64(li)==l
+					// round-trip below proves that), the divisor is nonzero
+					// (0 divisor => NaN), and the result is not a signed zero
+					// (JS requires -0 for a negative or -0 dividend with zero
+					// remainder; the int path would lose the sign). The ±2^53
+					// range test guards the conversion itself: Go leaves an
+					// out-of-range float64->int64 result implementation-defined
+					// (arm64 saturates, amd64 yields MinInt64), so the operands
+					// must be in range before int64(l) is even evaluated.
+					const maxExactInt = float64(1 << 53)
+					if l >= -maxExactInt && l <= maxExactInt && r >= -maxExactInt && r <= maxExactInt {
+						li, ri := int64(l), int64(r)
+						if float64(li) == l && float64(ri) == r && ri != 0 {
+							if rem := li % ri; rem != 0 || !math.Signbit(l) {
+								registers[destReg] = Number(float64(rem))
+								continue
+							}
+						}
+					}
+					registers[destReg] = Number(math.Mod(l, r))
+					continue
+				case OpEqual, OpStrictEqual:
+					registers[destReg] = BooleanValue(l == r)
+					continue
+				case OpNotEqual, OpStrictNotEqual:
+					registers[destReg] = BooleanValue(l != r)
+					continue
+				case OpLess:
+					registers[destReg] = BooleanValue(l < r)
+					continue
+				case OpGreater:
+					registers[destReg] = BooleanValue(l > r)
+					continue
+				case OpLessEqual:
+					registers[destReg] = BooleanValue(l <= r)
+					continue
+				case OpGreaterEqual:
+					registers[destReg] = BooleanValue(l >= r)
+					continue
+				default:
+					// Every opcode in the enclosing case list has an arm above,
+					// so this is unreachable today. It exists so that adding an
+					// opcode to that list without a fast-path arm degrades to the
+					// general path below instead of continuing with destReg never
+					// written — a silently stale register is a far worse failure
+					// than the slower path.
+				}
+			}
+
 			// Type checking specific to operation groups
 			switch opcode {
 			case OpAdd:
-				// Fast path: both operands already numbers. Skips two non-inlinable
-				// vm.toPrimitive calls (each with helperCallDepth/unwinding/handler
-				// bookkeeping) plus the string/BigInt/Symbol branches. Semantically
-				// identical to the slow path: toPrimitive is the identity for
-				// numbers, and the numeric branch computes
-				// Number(lhs.ToFloat() + rhs.ToFloat()).
-				if lt, rt := leftVal.typ, rightVal.typ; (lt == TypeIntegerNumber || lt == TypeFloatNumber) &&
-					(rt == TypeIntegerNumber || rt == TypeFloatNumber) {
-					registers[destReg] = Number(leftVal.ToFloat() + rightVal.ToFloat())
-					continue
-				}
-
 				// JS semantics: ToPrimitive on both first (for string check),
 				// then if either is String → concatenate ToString(lhs)+ToString(rhs);
 				// else ToNumeric on both; if both BigInt → BigInt add; else Number add.
@@ -1994,7 +3047,7 @@ startExecution:
 					// Check for Symbol - cannot convert Symbol to string
 					if leftPrim.IsSymbol() {
 						vm.ThrowTypeError("Cannot convert a Symbol value to a string")
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -2008,7 +3061,7 @@ startExecution:
 					}
 					if rightPrim.IsSymbol() {
 						vm.ThrowTypeError("Cannot convert a Symbol value to a string")
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -2020,7 +3073,7 @@ startExecution:
 						ip = frame.ip
 						continue
 					}
-					registers[destReg] = String(leftPrim.ToString() + rightPrim.ToString())
+					registers[destReg] = String(wtf8.Concat(leftPrim.ToString(), rightPrim.ToString()))
 				} else if leftPrim.IsBigInt() && rightPrim.IsBigInt() {
 					// Both are BigInt: do BigInt addition
 					result := new(big.Int).Add(leftPrim.AsBigInt(), rightPrim.AsBigInt())
@@ -2028,7 +3081,7 @@ startExecution:
 				} else if leftPrim.IsBigInt() || rightPrim.IsBigInt() {
 					// One is BigInt, the other is not: error (cannot mix BigInt with non-BigInt)
 					vm.ThrowTypeError("Cannot mix BigInt and other types, use explicit conversions")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2044,7 +3097,7 @@ startExecution:
 					// ToNumeric(Symbol) throws TypeError - check left first, then right
 					if leftPrim.IsSymbol() {
 						vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -2058,7 +3111,7 @@ startExecution:
 					}
 					if rightPrim.IsSymbol() {
 						vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -2075,24 +3128,6 @@ startExecution:
 					registers[destReg] = Number(leftNum + rightNum)
 				}
 			case OpSubtract, OpMultiply, OpDivide:
-				// Fast path: both operands already numbers. Skips two non-inlinable
-				// vm.toPrimitive calls plus the Symbol/BigInt branches. Identical to
-				// the slow path's numeric case (toPrimitive is the identity for
-				// numbers, neither is Symbol/BigInt).
-				if lt, rt := leftVal.typ, rightVal.typ; (lt == TypeIntegerNumber || lt == TypeFloatNumber) &&
-					(rt == TypeIntegerNumber || rt == TypeFloatNumber) {
-					ln, rn := leftVal.ToFloat(), rightVal.ToFloat()
-					switch opcode {
-					case OpSubtract:
-						registers[destReg] = Number(ln - rn)
-					case OpMultiply:
-						registers[destReg] = Number(ln * rn)
-					case OpDivide:
-						registers[destReg] = Number(ln / rn)
-					}
-					continue
-				}
-
 				// Apply ToPrimitive and type coercion like JavaScript
 				// ECMAScript order: ToNumeric(lhs) then ToNumeric(rhs)
 				// ToNumeric calls ToPrimitive internally, and ToNumber(Symbol) throws
@@ -2114,7 +3149,7 @@ startExecution:
 				// This must happen BEFORE we call ToPrimitive on right operand
 				if leftPrim.IsSymbol() {
 					vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2142,7 +3177,7 @@ startExecution:
 				// Check if right is Symbol - ToNumeric(Symbol) throws TypeError
 				if rightPrim.IsSymbol() {
 					vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2175,7 +3210,7 @@ startExecution:
 					case OpDivide:
 						if rightBig.Sign() == 0 {
 							vm.ThrowRangeError("Division by zero")
-							if vm.frameCount == 0 {
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
 								return InterpretRuntimeError, vm.currentException
 							}
 							frame = &vm.frames[vm.frameCount-1]
@@ -2195,7 +3230,7 @@ startExecution:
 				} else if leftIsBigInt || rightIsBigInt {
 					// Cannot mix BigInt and non-BigInt
 					vm.ThrowTypeError("Cannot mix BigInt and other types, use explicit conversions")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2221,13 +3256,6 @@ startExecution:
 					}
 				}
 			case OpRemainder:
-				// Fast path: both operands already numbers (see OpSubtract above).
-				if lt, rt := leftVal.typ, rightVal.typ; (lt == TypeIntegerNumber || lt == TypeFloatNumber) &&
-					(rt == TypeIntegerNumber || rt == TypeFloatNumber) {
-					registers[destReg] = Number(math.Mod(leftVal.ToFloat(), rightVal.ToFloat()))
-					continue
-				}
-
 				// Apply ToPrimitive and type coercion
 				// ECMAScript order: ToNumeric(lhs) then ToNumeric(rhs)
 				frame.ip = ip
@@ -2247,7 +3275,7 @@ startExecution:
 				// Check if left is Symbol - ToNumeric(Symbol) throws TypeError
 				if leftPrim.IsSymbol() {
 					vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2275,7 +3303,7 @@ startExecution:
 				// Check if right is Symbol - ToNumeric(Symbol) throws TypeError
 				if rightPrim.IsSymbol() {
 					vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2299,7 +3327,7 @@ startExecution:
 					rightBig := rightPrim.AsBigInt()
 					if rightBig.Sign() == 0 {
 						vm.ThrowRangeError("Division by zero")
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -2317,7 +3345,7 @@ startExecution:
 				} else if leftIsBigInt || rightIsBigInt {
 					// Cannot mix BigInt and non-BigInt
 					vm.ThrowTypeError("Cannot mix BigInt and other types, use explicit conversions")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2421,29 +3449,33 @@ startExecution:
 					leftPrim := leftVal
 					rightPrim := rightVal
 
-					// Need to call toPrimitive for objects AND functions (callables)
+					// Need to call toPrimitive for objects AND functions (callables).
+					// A throw from valueOf/toString may be caught by a handler in
+					// any frame, including a caller's, so use the helper-call idiom
+					// (handlerFound) rather than comparing this frame's ip.
+					frame.ip = ip
 					if leftVal.IsObject() || leftVal.IsCallable() {
+						vm.helperCallDepth++
 						leftPrim = vm.toPrimitive(leftVal, "number")
-						// Check if toPrimitive threw an exception (either still unwinding, or handler was found and IP changed)
+						vm.helperCallDepth--
 						if vm.unwinding {
 							return InterpretRuntimeError, Undefined
 						}
-						// Check if exception handler was found - frame.ip would have changed
-						if frame.ip != ipBeforeOp {
-							ip = frame.ip
-							continue
+						if vm.handlerFound {
+							vm.handlerFound = false
+							goto reloadFrame
 						}
 					}
 					if rightVal.IsObject() || rightVal.IsCallable() {
+						vm.helperCallDepth++
 						rightPrim = vm.toPrimitive(rightVal, "number")
-						// Check if toPrimitive threw an exception
+						vm.helperCallDepth--
 						if vm.unwinding {
 							return InterpretRuntimeError, Undefined
 						}
-						// Check if exception handler was found
-						if frame.ip != ipBeforeOp {
-							ip = frame.ip
-							continue
+						if vm.handlerFound {
+							vm.handlerFound = false
+							goto reloadFrame
 						}
 					}
 
@@ -2466,20 +3498,18 @@ startExecution:
 						l := leftPrim.ToFloat()
 						r := rightPrim.ToFloat()
 
-						// Per ECMAScript spec, if either operand is NaN, comparison returns false
-						if math.IsNaN(l) || math.IsNaN(r) {
-							result = false
-						} else {
-							switch opcode {
-							case OpGreater:
-								result = l > r
-							case OpLess:
-								result = l < r
-							case OpLessEqual:
-								result = l <= r
-							case OpGreaterEqual:
-								result = l >= r
-							}
+						// Per ECMAScript, a NaN operand makes every relational
+						// comparison false - which is exactly Go's float semantics,
+						// so no explicit IsNaN guard is needed.
+						switch opcode {
+						case OpGreater:
+							result = l > r
+						case OpLess:
+							result = l < r
+						case OpLessEqual:
+							result = l <= r
+						case OpGreaterEqual:
+							result = l >= r
 						}
 					}
 				}
@@ -2492,6 +3522,13 @@ startExecution:
 			propReg := code[ip+1]
 			objReg := code[ip+2]
 			ip += 3
+			// Sync frame IP up front: several paths below (the Proxy 'has'
+			// trap in particular) call into user JS and re-throw whatever
+			// exception comes back. unwindException looks for a handler at
+			// frame.ip, so it must reflect this instruction - not whatever
+			// stale value was left over from the last throw site that
+			// happened to set it - or a real surrounding try/catch is missed.
+			frame.ip = ip
 
 			propVal := registers[propReg]
 			objVal := registers[objReg]
@@ -2501,10 +3538,11 @@ startExecution:
 			if objType != TypeObject && objType != TypeDictObject && objType != TypeArray &&
 				objType != TypeFunction && objType != TypeNativeFunctionWithProps && objType != TypeProxy &&
 				objType != TypeClosure && objType != TypeNativeFunction && objType != TypeBoundFunction &&
-				objType != TypeSet && objType != TypeMap && objType != TypeArguments && objType != TypePromise {
+				objType != TypeSet && objType != TypeMap && objType != TypeArguments && objType != TypePromise &&
+				objType != TypeRegExp && objType != TypeTypedArray && !isPlainSideTableKind(objType) {
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot use 'in' operator to search for '%s' in %s", propVal.ToString(), objVal.Type().String()))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -2517,9 +3555,42 @@ startExecution:
 				continue
 			}
 
+			// HasProperty on an ordinary object delegates to its parent's
+			// [[HasProperty]]; once the plain chain reaches a Proxy without
+			// finding the key, the proxy (and its has trap) decides.
+			if objType == TypeObject {
+				var inKey PropertyKey
+				if propVal.Type() == TypeSymbol {
+					inKey = NewSymbolKey(propVal)
+				} else {
+					inKey = keyFromString(propVal.ToString())
+				}
+				if pv := plainChainProxyFor(objVal.AsPlainObject(), inKey); pv.Type() == TypeProxy {
+					objVal = pv
+					objType = TypeProxy
+				}
+			}
+
 			// Check if property exists in object or its prototype chain
 			var hasProperty bool
-			if propVal.Type() == TypeSymbol {
+			if objType == TypeArguments {
+				// Own property through the arguments object's own model, else
+				// its [[Prototype]] chain (paserati#535).
+				if propVal.Type() == TypeSymbol {
+					hasProperty = vm.ArgumentsHasProperty(objVal, NewSymbolKey(propVal))
+				} else {
+					hasProperty = vm.ArgumentsHasProperty(objVal, keyFromString(propVal.ToString()))
+				}
+			} else if isPlainSideTableKind(objType) {
+				// Buffers, DataView, the weak kinds, generators: own side-table
+				// property, else the [[Prototype]] chain. These used to throw
+				// "Cannot use 'in' operator" (paserati#529).
+				if propVal.Type() == TypeSymbol {
+					hasProperty = vm.sideTableHasProperty(objVal, NewSymbolKey(propVal))
+				} else {
+					hasProperty = vm.sideTableHasProperty(objVal, keyFromString(propVal.ToString()))
+				}
+			} else if propVal.Type() == TypeSymbol {
 				// Symbol key: walk prototype chain for symbol
 				switch objVal.Type() {
 				case TypeObject:
@@ -2531,6 +3602,12 @@ startExecution:
 						}
 						pv := cur.GetPrototype()
 						if !pv.IsObject() {
+							break
+						}
+						if pv.Type() != TypeObject {
+							// A prototype that is not a plain object (a Proxy, an
+							// array, ...) answers through the general walk.
+							hasProperty = vm.hasPropertyByKeyFromPrototypeChain(pv, NewSymbolKey(propVal))
 							break
 						}
 						cur = pv.AsPlainObject()
@@ -2590,11 +3667,57 @@ startExecution:
 						}
 					}
 				case TypePromise:
-					// Walk Promise prototype chain for symbol properties
+					// Own side-table symbol property first (same table a
+					// plain assignment/Object.defineProperty writes into -
+					// see the non-symbol TypePromise case below), then walk
+					// the Promise.prototype chain for symbol properties.
+					promiseObj := objVal.AsPromise()
+					if promiseObj.Properties != nil && promiseObj.Properties.HasOwnByKey(NewSymbolKey(propVal)) {
+						hasProperty = true
+						break
+					}
 					proto := vm.PromisePrototype
 					if proto.IsObject() {
 						for cur := proto.AsPlainObject(); cur != nil; {
 							if _, ok := cur.GetOwnByKey(NewSymbolKey(propVal)); ok {
+								hasProperty = true
+								break
+							}
+							pv := cur.GetPrototype()
+							if !pv.IsObject() {
+								break
+							}
+							cur = pv.AsPlainObject()
+						}
+					}
+				case TypeRegExp:
+					// Own side-table symbol property first, then walk the
+					// prototype chain starting from this instance's own
+					// [[Prototype]] (a subclass's RegExp.prototype, set via
+					// RegExpObject.prototype - "Per-instance [[Prototype]]
+					// override for subclassing" per its field comment - or
+					// vm.RegExpPrototype itself when unset). RegExp.prototype
+					// carries @@match/@@matchAll/@@replace/@@search/@@split
+					// (pkg/builtins/regexp_init.go), so `Symbol.match in /x/`
+					// must find them the same way Node does.
+					symKey := NewSymbolKey(propVal)
+					regexObj := objVal.AsRegExpObject()
+					if regexObj != nil && regexObj.Properties != nil {
+						if _, ok := regexObj.Properties.GetOwnByKey(symKey); ok {
+							hasProperty = true
+							break
+						}
+					}
+					proto := Undefined
+					if regexObj != nil {
+						proto = regexObj.GetPrototype()
+					}
+					if !proto.IsObject() {
+						proto = vm.RegExpPrototype
+					}
+					if proto.IsObject() {
+						for cur := proto.AsPlainObject(); cur != nil; {
+							if _, ok := cur.GetOwnByKey(symKey); ok {
 								hasProperty = true
 								break
 							}
@@ -2616,18 +3739,8 @@ startExecution:
 						}
 					}
 					// Walk Function.prototype chain
-					if vm.FunctionPrototype.IsObject() {
-						for cur := vm.FunctionPrototype.AsPlainObject(); cur != nil; {
-							if _, ok := cur.GetOwnByKey(symKey); ok {
-								hasProperty = true
-								break
-							}
-							pv := cur.GetPrototype()
-							if !pv.IsObject() {
-								break
-							}
-							cur = pv.AsPlainObject()
-						}
+					if vm.callableInheritedHas(objVal, symKey) {
+						hasProperty = true
 					}
 				case TypeClosure:
 					// Check closure's own properties first (shadows Fn.Properties)
@@ -2647,19 +3760,155 @@ startExecution:
 						}
 					}
 					// Walk Function.prototype chain
-					if vm.FunctionPrototype.IsObject() {
-						for cur := vm.FunctionPrototype.AsPlainObject(); cur != nil; {
-							if _, ok := cur.GetOwnByKey(symKey); ok {
-								hasProperty = true
-								break
-							}
-							pv := cur.GetPrototype()
-							if !pv.IsObject() {
-								break
-							}
-							cur = pv.AsPlainObject()
+					if vm.callableInheritedHas(objVal, symKey) {
+						hasProperty = true
+					}
+				case TypeBoundFunction, TypeNativeFunction, TypeNativeFunctionWithProps:
+					// Same shape as TypeFunction/TypeClosure above: all three
+					// carry their own lazily-allocated Properties side table
+					// (pkg/vm/function.go - BoundFunctionObject,
+					// NativeFunctionObject, NativeFunctionObjectWithProps all
+					// have a Properties *PlainObject field), so a symbol-keyed
+					// bracket assignment (bound[sym] = v, Array[sym] = v) is
+					// findable the same way a Function's is - own table
+					// first, then walk Function.prototype for an inherited
+					// symbol property (e.g. Symbol.hasInstance).
+					//
+					// Before this case existed, these three fell to the
+					// default below and always answered false here even
+					// though Reflect.has (pkg/builtins/reflect_has.go) and
+					// the own table itself already agreed the property was
+					// there - the same "in disagrees with Reflect.has"
+					// pattern fixed for Promise (see the TypePromise case's
+					// history) and for RegExp/Map/Set's own cases above.
+					symKey := NewSymbolKey(propVal)
+					if props := OwnPropertiesTable(objVal); props != nil {
+						if _, ok := props.GetOwnByKey(symKey); ok {
+							hasProperty = true
+							break
 						}
 					}
+					if vm.callableInheritedHas(objVal, symKey) {
+						hasProperty = true
+					}
+				case TypeProxy:
+					// Mirrors the non-symbol TypeProxy case just below
+					// exactly (revoked check, 'has' trap invocation with
+					// the invariant-validation steps, no-trap fallback to
+					// target.[[HasProperty]]) - only the propertyKey passed
+					// to the trap and used for the own-property lookups
+					// differs (the raw Symbol Value instead of a string).
+					// Before this case existed, ANY symbol-keyed `in` check
+					// on a Proxy fell to the default below and answered
+					// false unconditionally - regardless of a `has` trap or
+					// what the target actually has - even though
+					// Reflect.has (proxyReflectHas, pkg/builtins/
+					// reflect_has.go) already handled this correctly.
+					proxy := objVal.AsProxy()
+					if proxy.Revoked {
+						vm.ThrowTypeError("Cannot perform 'in' on a revoked Proxy")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
+					}
+
+					if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+						if !hasTrap.IsCallable() {
+							vm.ThrowTypeError("'has' on proxy: trap is not a function")
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, Undefined
+						}
+
+						// Call handler.has(target, propertyKey) - propertyKey
+						// is the raw Symbol value itself, matching
+						// proxyReflectHas's own trap args for a symbol key.
+						trapArgs := []Value{proxy.target, propVal}
+						result, err := vm.Call(hasTrap, proxy.handler, trapArgs)
+						if err != nil {
+							if ee, ok := err.(ExceptionError); ok {
+								vm.throwException(ee.GetExceptionValue())
+							} else {
+								vm.runtimeError("%s", err.Error())
+							}
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, Undefined
+						}
+						hasProperty = !result.IsFalsey()
+
+						// ECMAScript 10.5.7 step 11: invariant validation
+						// when the trap returns false.
+						if !hasProperty {
+							target := proxy.target
+							if target.Type() == TypeObject {
+								targetObj := target.AsPlainObject()
+								symKey := NewSymbolKey(propVal)
+								if _, _, _, c, found := targetObj.GetOwnDescriptorByKey(symKey); found && !c {
+									vm.ThrowTypeError("'has' on proxy: trap returned false for a property which exists in the proxy target as non-configurable")
+									if !vm.unwinding {
+										frame = &vm.frames[vm.frameCount-1]
+										closure = frame.closure
+										function = closure.Fn
+										code = function.Chunk.Code
+										constants = function.Chunk.Constants
+										registers = frame.registers
+										ip = frame.ip
+										continue
+									}
+									return InterpretRuntimeError, Undefined
+								}
+								if !targetObj.IsExtensible() {
+									if _, found := targetObj.GetOwnByKey(symKey); found {
+										vm.ThrowTypeError("'has' on proxy: trap returned false for a property but the proxy target is not extensible")
+										if !vm.unwinding {
+											frame = &vm.frames[vm.frameCount-1]
+											closure = frame.closure
+											function = closure.Fn
+											code = function.Chunk.Code
+											constants = function.Chunk.Constants
+											registers = frame.registers
+											ip = frame.ip
+											continue
+										}
+										return InterpretRuntimeError, Undefined
+									}
+								}
+							}
+						}
+					} else {
+						// No has trap, fallback to target.[[HasProperty]]
+						hasProperty = vm.proxyHasSymbolPropertyFallback(proxy.target, propVal)
+					}
+				case TypeTypedArray:
+					// Own symbol properties live on the side table now
+					// (paserati#528); then the prototype chain (e.g.
+					// Symbol.iterator in buf).
+					hasProperty = vm.sideTableHasProperty(objVal, NewSymbolKey(propVal))
 				default:
 					hasProperty = false
 				}
@@ -2670,14 +3919,47 @@ startExecution:
 					proxy := objVal.AsProxy()
 					if proxy.Revoked {
 						vm.ThrowTypeError("Cannot perform 'in' on a revoked Proxy")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 
-					// Check if handler has a 'has' trap (per spec: GetMethod treats null/undefined as absent)
-					if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+					// Check if handler has a 'has' trap. proxyGetTrap (not a
+					// bare proxy.handler.AsPlainObject().GetOwn("has")) for
+					// two reasons found while adding the symbol-key sibling
+					// of this exact case (see task_125640b9's PR body):
+					// GetMethod semantics (10.5.7 step 4) mean an INHERITED
+					// "has" trap counts too, not just an own one; and a
+					// handler that happens to be a TypeDictObject (a TS
+					// enum/module namespace value) must not panic
+					// AsPlainObject(). Both bugs were real here before this
+					// fix - confirmed via `"x" in new Proxy({}, Object.create({has(){return true}}))`
+					// (false instead of true) and `"x" in new Proxy({}, someEnum)`
+					// (a process-crashing panic, not a catchable exception).
+					if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 						// Validate trap is callable
 						if !hasTrap.IsCallable() {
 							vm.ThrowTypeError("'has' on proxy: trap is not a function")
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, Undefined
 						}
 
@@ -2690,6 +3972,17 @@ startExecution:
 							} else {
 								vm.runtimeError("%s", err.Error())
 							}
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, Undefined
 						}
 						// Convert result to boolean (truthy check)
@@ -2698,16 +3991,39 @@ startExecution:
 						// ECMAScript 10.5.7 step 11: Invariant validation when trap returns false
 						if !hasProperty {
 							target := proxy.target
-							if targetObj := target.AsPlainObject(); targetObj != nil {
+							if target.Type() == TypeObject {
+								targetObj := target.AsPlainObject()
 								// Check if target has a non-configurable own property
 								if _, _, _, c, found := targetObj.GetOwnDescriptor(propKey); found && !c {
 									vm.ThrowTypeError("'has' on proxy: trap returned false for property '" + propKey + "' which exists in the proxy target as non-configurable")
+									if !vm.unwinding {
+										// Exception was caught by a handler, reload frame and continue
+										frame = &vm.frames[vm.frameCount-1]
+										closure = frame.closure
+										function = closure.Fn
+										code = function.Chunk.Code
+										constants = function.Chunk.Constants
+										registers = frame.registers
+										ip = frame.ip
+										continue
+									}
 									return InterpretRuntimeError, Undefined
 								}
 								// Check if target is not extensible and has the property
 								if !targetObj.IsExtensible() {
 									if _, found := targetObj.GetOwn(propKey); found {
 										vm.ThrowTypeError("'has' on proxy: trap returned false for property '" + propKey + "' but the proxy target is not extensible")
+										if !vm.unwinding {
+											// Exception was caught by a handler, reload frame and continue
+											frame = &vm.frames[vm.frameCount-1]
+											closure = frame.closure
+											function = closure.Fn
+											code = function.Chunk.Code
+											constants = function.Chunk.Constants
+											registers = frame.registers
+											ip = frame.ip
+											continue
+										}
 										return InterpretRuntimeError, Undefined
 									}
 								}
@@ -2719,8 +4035,7 @@ startExecution:
 					}
 				case TypeObject:
 					plainObj := objVal.AsPlainObject()
-					// Use prototype-aware Has() method first
-					hasProperty = plainObj.Has(propKey)
+					hasProperty = vm.PlainObjectHasProperty(plainObj, propKey)
 					// Special handling for global object: also check heap variables (var declarations)
 					// But ONLY if the property doesn't exist on the object itself
 					// This handles the case where var x is declared but not yet assigned
@@ -2739,10 +4054,25 @@ startExecution:
 				case TypeArray:
 					// For arrays, check if the property is a valid index or known property
 					arrayObj := objVal.AsArray()
-					if index, err := strconv.Atoi(propKey); err == nil && index >= 0 {
-						// Check if index is within bounds
-						hasProperty = index < arrayObj.Length()
-					} else if _, ok := arrayObj.GetOwn(propKey); ok {
+					if index, ok := tryParseArrayIndex(propKey); ok {
+						// A numerically-in-range index is NOT necessarily an
+						// own property: `.length` can be inflated by an
+						// unrelated defineProperty call at a different,
+						// possibly huge, index (paserati#176/#178) without
+						// this index itself ever being set. Check real
+						// presence (dense value, or an own accessor/sparse
+						// data property at this exact index) instead of
+						// `index < arrayObj.Length()` - and, per `in`
+						// being HasProperty (not HasOwnProperty), an index
+						// that isn't an own property still needs the
+						// prototype-chain walk below rather than reporting
+						// absent outright (e.g. Array.prototype[5] = ...).
+						if ArrayHasOwnIndex(arrayObj, index) {
+							hasProperty = true
+						} else {
+							hasProperty = vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(objVal), keyFromString(propKey))
+						}
+					} else if ArrayHasOwnNamedProperty(arrayObj, propKey) {
 						hasProperty = true
 					} else if propKey == "length" {
 						hasProperty = true
@@ -2750,40 +4080,98 @@ startExecution:
 						hasProperty = vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(objVal), keyFromString(propKey))
 					}
 				case TypeFunction:
-					// Functions are objects and can have properties
+					// Functions are objects and can have properties. "name"/
+					// "length"/"prototype" are own intrinsics synthesized
+					// lazily rather than stored in Properties - see
+					// HasOwnFunctionIntrinsic (which correctly excludes
+					// "prototype" for an arrow function, unlike a bare
+					// `propKey == "prototype"` check would). Reflect.has
+					// (pkg/builtins/reflect_has.go) already handled these;
+					// `in` did not, so `"name" in function(){}` was false
+					// while Reflect.has(function(){}, "name") was true.
 					fn := objVal.AsFunction()
-					if fn.Properties != nil && fn.Properties.Has(propKey) {
+					if HasOwnFunctionIntrinsic(objVal, propKey) {
+						hasProperty = true
+					} else if fn.Properties != nil && fn.Properties.Has(propKey) {
 						hasProperty = true
 					} else {
 						// Check FunctionPrototype for inherited properties (call, apply, bind)
-						hasProperty = vm.hasFunctionPrototypeProperty(propKey)
+						hasProperty = vm.callableInheritedHas(objVal, keyFromString(propKey))
 					}
 				case TypeNativeFunctionWithProps:
-					// Native functions with properties (like Number, String, etc.)
+					// Native functions with properties (like Number, String, etc.).
+					// Same "name"/"length" own-intrinsic gap as TypeFunction
+					// above - see its comment. Unlike TypeFunction/
+					// TypeClosure, "prototype" here is never a synthesized
+					// intrinsic (HasOwnFunctionIntrinsic correctly says so) -
+					// a native constructor's own "prototype" (Array, Object,
+					// Map, ...) is a REAL entry in nf.Properties instead, so
+					// the fn.Properties.Has(propKey) check below already
+					// covers it.
 					nf := objVal.AsNativeFunctionWithProps()
-					if nf.Properties != nil && nf.Properties.Has(propKey) {
+					if HasOwnFunctionIntrinsic(objVal, propKey) {
+						hasProperty = true
+					} else if nf.Properties != nil && nf.Properties.Has(propKey) {
 						hasProperty = true
 					} else {
 						// Check FunctionPrototype for inherited properties (call, apply, bind)
-						hasProperty = vm.hasFunctionPrototypeProperty(propKey)
+						hasProperty = vm.callableInheritedHas(objVal, keyFromString(propKey))
 					}
 				case TypeClosure:
-					// Closures can have their own properties (in cl.Properties) or inherit from FunctionObject
+					// Closures can have their own properties (in cl.Properties) or inherit from FunctionObject.
+					// Same "name"/"length"/"prototype" own-intrinsic gap as
+					// TypeFunction above - see its comment.
 					cl := objVal.AsClosure()
-					if cl.Properties != nil && cl.Properties.Has(propKey) {
+					if HasOwnFunctionIntrinsic(objVal, propKey) {
+						hasProperty = true
+					} else if cl.Properties != nil && cl.Properties.Has(propKey) {
 						hasProperty = true
 					} else if cl.Fn != nil && cl.Fn.Properties != nil && cl.Fn.Properties.Has(propKey) {
 						hasProperty = true
 					} else {
 						// Check FunctionPrototype for inherited properties (call, apply, bind)
-						hasProperty = vm.hasFunctionPrototypeProperty(propKey)
+						hasProperty = vm.callableInheritedHas(objVal, keyFromString(propKey))
 					}
 				case TypeNativeFunction:
-					// Native functions don't have custom properties but inherit from FunctionPrototype
-					hasProperty = vm.hasFunctionPrototypeProperty(propKey)
+					// A plain native function CAN have custom own properties -
+					// set via bracket-notation assignment, or (as of a recent
+					// fix to Object.defineProperty's target-type gate) via
+					// Object.defineProperty - stored in nf.Properties exactly
+					// like TypeBoundFunction below. This case used to claim
+					// "native functions don't have custom properties" and
+					// skip straight to FunctionPrototype, so `"x" in nf` was
+					// false right after `nf.x = 1`/`Object.defineProperty(nf,
+					// "x", ...)` even though Reflect.has(nf, "x") (and the
+					// table itself) already agreed it existed - the same
+					// "in disagrees with Reflect.has" gap already fixed here
+					// for TypeFunction/TypeNativeFunctionWithProps/TypeClosure/
+					// TypeBoundFunction above. Also carries the same
+					// "name"/"length" own intrinsics as any other callable
+					// (see TypeFunction's comment above) before falling back
+					// to FunctionPrototype.
+					nf := objVal.AsNativeFunction()
+					if HasOwnFunctionIntrinsic(objVal, propKey) {
+						hasProperty = true
+					} else if nf.Properties != nil && nf.Properties.Has(propKey) {
+						hasProperty = true
+					} else {
+						hasProperty = vm.callableInheritedHas(objVal, keyFromString(propKey))
+					}
 				case TypeBoundFunction:
-					// Bound functions inherit from FunctionPrototype
-					hasProperty = vm.hasFunctionPrototypeProperty(propKey)
+					// Bound functions can have their own properties (in
+					// bf.Properties, e.g. from direct assignment or
+					// Object.assign - paserati#254) before falling back to
+					// FunctionPrototype. This own-properties check was
+					// missing entirely, so for-in's per-key re-verification
+					// ("is this key still present?") always failed for a
+					// bound function and silently dropped every key that
+					// OpGetOwnKeys had just found.
+					bf := objVal.AsBoundFunction()
+					if bf.Properties != nil && bf.Properties.Has(propKey) {
+						hasProperty = true
+					} else {
+						hasProperty = vm.callableInheritedHas(objVal, keyFromString(propKey))
+					}
 				case TypeSet:
 					// Set: check own property "size", then prototype chain
 					if propKey == "size" {
@@ -2815,10 +4203,86 @@ startExecution:
 						hasProperty = vm.ObjectPrototype.AsPlainObject().Has(propKey)
 					}
 				case TypePromise:
-					// Promise objects: check Promise.prototype chain
-					// Promises don't have user-accessible own properties, only internal state
-					if vm.PromisePrototype.IsObject() {
+					// Promise: a plain property CAN be assigned directly onto
+					// one (e.g. a subclass constructor doing `this.foo = 1`
+					// after super() - see op_setprop.go's TypePromise case,
+					// which writes into the same side table as Map/Set) even
+					// though a Promise exposes no *intrinsic* own state of its
+					// own - check that side table before falling back to
+					// Promise.prototype. This own-properties check was
+					// missing entirely (the stale comment here claimed
+					// Promises "don't have user-accessible own properties" -
+					// they do, once anything is assigned), so `in` answered
+					// false for an own property Reflect.has already found,
+					// and for-in's per-key re-verification (see
+					// TypeBoundFunction's comment above) silently dropped
+					// every such key that OpGetOwnKeys had just found.
+					if promiseObj := objVal.AsPromise(); promiseObj.Properties != nil && promiseObj.Properties.HasOwn(propKey) {
+						hasProperty = true
+					} else if vm.PromisePrototype.IsObject() {
 						hasProperty = vm.PromisePrototype.AsPlainObject().Has(propKey)
+					}
+				case TypeRegExp:
+					// RegExp: "lastIndex" is a real own property that lives on
+					// the RegExpObject itself (writable, non-configurable - see
+					// reflectDeleteProperty's TypeRegExp case), not in the
+					// side table. Then the side table (user-assigned own
+					// properties, the same one Object.freeze/seal use), then
+					// this instance's own [[Prototype]] chain - a subclass's
+					// RegExp.prototype (RegExpObject.prototype, set "for
+					// subclassing" per its field comment) when overridden, or
+					// vm.RegExpPrototype itself otherwise - for inherited
+					// methods (test/exec) and accessors (source/flags/
+					// global/...).
+					regexObj := objVal.AsRegExpObject()
+					if propKey == "lastIndex" {
+						hasProperty = true
+					} else if regexObj != nil && regexObj.Properties != nil && regexObj.Properties.HasOwn(propKey) {
+						hasProperty = true
+					} else {
+						proto := Undefined
+						if regexObj != nil {
+							proto = regexObj.GetPrototype()
+						}
+						if !proto.IsObject() {
+							proto = vm.RegExpPrototype
+						}
+						if proto.IsObject() {
+							hasProperty = proto.AsPlainObject().Has(propKey)
+						}
+					}
+				case TypeTypedArray:
+					// TypedArray (Uint8Array/Buffer/...) is an ordinary
+					// property-bearing object as far as `in` is concerned -
+					// own properties, own intrinsics (length/byteLength/
+					// byteOffset/buffer/BYTES_PER_ELEMENT), in-bounds
+					// indices, then the prototype chain, matching
+					// getPropertyWithReceiver's TypeTypedArray read path
+					// (pkg/vm/vm_init.go). Before this case existed,
+					// TypedArray was excluded from the object-type check
+					// above and `in` threw unconditionally for it - crashing
+					// real, unmodified Express (`res.send`) the moment its
+					// `etag` dependency did `'ctime' in buffer` as an
+					// ordinary duck-type check (paserati#502).
+					ta := objVal.AsTypedArray()
+					if ta != nil {
+						// A canonical numeric key is answered by
+						// IsValidIntegerIndex alone - never the prototype
+						// chain (10.4.5.2) - so an index past the end (or on
+						// a detached / shrunk buffer), "-0" or "1.5" is
+						// absent even if a prototype has that key. length,
+						// byteLength, byteOffset, buffer and
+						// BYTES_PER_ELEMENT are found on the prototype like
+						// any other inherited property; they used to be
+						// hardcoded as present even with a replaced
+						// [[Prototype]].
+						if propKey == "-0" {
+							hasProperty = false
+						} else if f, err := strconv.ParseFloat(propKey, 64); err == nil && NumberValue(f).ToString() == propKey {
+							hasProperty = f >= 0 && f == float64(int(f)) && int(f) < ta.GetLength()
+						} else {
+							hasProperty = vm.sideTableHasProperty(objVal, keyFromString(propKey))
+						}
 					}
 				default:
 					// Non-object RHS - shouldn't reach here due to check above
@@ -2842,7 +4306,7 @@ startExecution:
 			if !constructorVal.IsObject() && !constructorVal.IsCallable() {
 				frame.ip = ip
 				vm.ThrowTypeError("Right-hand side of 'instanceof' is not an object")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -2857,16 +4321,20 @@ startExecution:
 
 			// 2-4. Check for Symbol.hasInstance method
 			var hasInstanceHandler Value = Undefined
-			if constructorVal.IsObject() {
+			if constructorVal.IsObject() || constructorVal.IsCallable() {
 				// Try to get @@hasInstance from the constructor
 				// Per spec: GetMethod may throw an error (e.g., from getter)
 				frame.ip = ip
+				// handlerFound reports a throw caught during *this* lookup; a
+				// stale value (left by an earlier native throw that a catch
+				// already handled) would skip writing the result below.
+				vm.handlerFound = false
 				vm.helperCallDepth++
 				ok, status, _ := vm.opGetPropSymbol(frame, ip, &constructorVal, vm.SymbolHasInstance, &hasInstanceHandler)
 				vm.helperCallDepth--
 				if status == InterpretRuntimeError {
 					// The getter threw an error - propagate it
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2890,7 +4358,7 @@ startExecution:
 					ip = frame.ip
 					continue
 				}
-				if ok {
+				if ok && !(vm.FunctionProtoHasInstance.typ != TypeUndefined && hasInstanceHandler.Is(vm.FunctionProtoHasInstance)) {
 					if hasInstanceHandler.IsCallable() {
 						// Call the handler: instOfHandler.call(C, O)
 						result, err := vm.Call(hasInstanceHandler, constructorVal, []Value{objVal})
@@ -2898,7 +4366,7 @@ startExecution:
 							if ee, ok := err.(ExceptionError); ok {
 								vm.throwException(ee.GetExceptionValue())
 							}
-							if vm.frameCount == 0 {
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
 								return InterpretRuntimeError, vm.currentException
 							}
 							frame = &vm.frames[vm.frameCount-1]
@@ -2921,7 +4389,7 @@ startExecution:
 			if !constructorVal.IsCallable() {
 				frame.ip = ip
 				vm.ThrowTypeError("Right-hand side of 'instanceof' is not callable")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -2962,9 +4430,17 @@ startExecution:
 			// Check if objVal has a prototype chain to walk (is an object)
 			// Per ECMAScript 7.3.21 OrdinaryHasInstance step 3:
 			// If Type(O) is not Object, return false.
-			if objVal.IsObject() || objVal.Type() == TypeArray || objVal.Type() == TypeRegExp ||
-				objVal.Type() == TypeMap || objVal.Type() == TypeSet || objVal.Type() == TypeArguments ||
-				objVal.Type() == TypeFunction || objVal.Type() == TypeClosure || objVal.Type() == TypePromise {
+			//
+			// IsObject() is the contiguous [TypeObject, TypeProxy] range check,
+			// so the Array/RegExp/Map/Set/Arguments/Promise arms this replaces
+			// were already redundant; what the enumeration actually left out
+			// were four of the six callable kinds - TypeNativeFunction,
+			// TypeNativeFunctionWithProps, TypeAsyncNativeFunction and
+			// TypeBoundFunction. Functions are objects, so
+			// `Map.prototype.get instanceof Function` and `Map instanceof
+			// Function` answered false purely because the operand never
+			// reached the walk below. IsFunction() covers exactly those six.
+			if objVal.IsObject() || objVal.IsFunction() {
 				// Per ECMAScript 7.3.21 OrdinaryHasInstance step 5:
 				// If Type(P) is not Object, throw a TypeError exception
 				// (This only applies when O is an object)
@@ -2972,7 +4448,7 @@ startExecution:
 				if !constructorPrototype.IsObject() && !constructorPrototype.IsCallable() {
 					frame.ip = ip
 					vm.ThrowTypeError("Function has non-object prototype in instanceof check")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -2984,114 +4460,48 @@ startExecution:
 					ip = frame.ip
 					continue
 				}
-				var current Value
+				// [[Prototype]] of the operand, honoring any per-instance override
+				// from subclassing a native constructor. vm.prototypeOf is the single
+				// place that knows every object kind's intrinsic prototype; a local
+				// type switch here previously omitted ArrayBuffer/SharedArrayBuffer/
+				// DataView/TypedArray/WeakMap/WeakSet and answered false for them.
+				current := vm.prototypeOf(objVal)
 
-				// Get the initial prototype based on type
-				// For built-in types, use the VM's prototype values
-				switch objVal.Type() {
-				case TypeObject:
-					current = objVal.AsPlainObject().GetPrototype()
-				case TypeDictObject:
-					current = objVal.AsDictObject().GetPrototype()
-				case TypeArray:
-					if p := objVal.AsArray().prototype; p.IsObject() {
-						current = p
-					} else {
-						current = vm.ArrayPrototype
-					}
-				case TypeRegExp:
-					current = vm.RegExpPrototype
-				case TypeMap:
-					if p := objVal.AsMap().prototype; p.IsObject() {
-						current = p
-					} else {
-						current = vm.MapPrototype
-					}
-				case TypeSet:
-					if p := objVal.AsSet().prototype; p.IsObject() {
-						current = p
-					} else {
-						current = vm.SetPrototype
-					}
-				case TypeWeakRef:
-					if p := objVal.AsWeakRef().GetPrototype(); p.IsObject() {
-						current = p
-					} else {
-						current = vm.WeakRefPrototype
-					}
-				case TypeArguments:
-					current = vm.ObjectPrototype // Arguments objects inherit from Object.prototype
-				case TypePromise:
-					current = vm.PromisePrototype
-				case TypeFunction:
-					current = vm.FunctionPrototype
-				case TypeClosure:
-					current = vm.FunctionPrototype
-				case TypeGenerator:
-					genObj := objVal.AsGenerator()
-					if genObj.Prototype != nil {
-						current = NewValueFromPlainObject(genObj.Prototype)
-					} else {
-						current = vm.GeneratorPrototype
-					}
-				case TypeAsyncGenerator:
-					asyncGenObj := objVal.AsAsyncGenerator()
-					if asyncGenObj.Prototype != nil {
-						current = NewValueFromPlainObject(asyncGenObj.Prototype)
-					} else {
-						current = vm.AsyncGeneratorPrototype
-					}
-				default:
-					current = Undefined
-				}
-
-				// Subclass-of-native instances carry a per-instance [[Prototype]]
-				// override (e.g. `class S extends Int8Array {}`); honor it over the
-				// type-based intrinsic default chosen above.
-				if ov, ok := vm.InstancePrototypeOverride(objVal); ok {
-					current = ov
-				}
-
-				// Walk the prototype chain
-				for current.typ != TypeNull && current.typ != TypeUndefined {
+				// Walk the prototype chain. Each step goes through
+				// vm.prototypeOf, the same helper that produced the first
+				// link, rather than a local per-kind switch: the switch this
+				// replaces stepped a NativeFunctionWithProps via
+				// nfp.Properties.GetPrototype() directly, which reports the
+				// default object prototype for a built-in that never had one
+				// installed and so lost the chain - `Uint8Array instanceof
+				// Function` (Uint8Array -> %TypedArray% -> Function.prototype)
+				// answered false. The bound also guards against a prototype
+				// cycle installed via Object.setPrototypeOf.
+				for i := 0; i < 1000 && current.typ != TypeNull && current.typ != TypeUndefined; i++ {
 					if current.Equals(constructorPrototype) {
 						result = true
 						break
 					}
-					if current.IsObject() {
-						if current.Type() == TypeObject {
-							current = current.AsPlainObject().GetPrototype()
-						} else if current.Type() == TypeDictObject {
-							current = current.AsDictObject().GetPrototype()
-						} else {
-							break
-						}
-					} else if current.Type() == TypeNativeFunctionWithProps {
-						// Handle callable Function.prototype
-						nfp := current.AsNativeFunctionWithProps()
-						current = nfp.Properties.GetPrototype()
-					} else {
+					next := vm.prototypeOf(current)
+					if next.Equals(current) {
 						break
 					}
+					current = next
 				}
 			}
 
 			registers[destReg] = BooleanValue(result)
 
 		case OpJump:
-			offsetHi := code[ip]
-			offsetLo := code[ip+1]
-			ip += 2
-			offset := int16(uint16(offsetHi)<<8 | uint16(offsetLo))
+			offset := readInt32BE(code[ip : ip+4])
+			ip += 4
 			ip += int(offset) // Apply jump relative to IP *after* reading offset bytes
 
 		case OpJumpIfFalse:
 			condReg := code[ip]
-			offsetHi := code[ip+1]
-			offsetLo := code[ip+2]
-			ip += 3
+			offset := readInt32BE(code[ip+1 : ip+5])
+			ip += 5
 			if isFalsey(registers[condReg]) {
-				offset := int16(uint16(offsetHi)<<8 | uint16(offsetLo))
 				ip += int(offset) // Apply jump relative to IP *after* reading offset bytes
 			}
 
@@ -3125,7 +4535,15 @@ startExecution:
 				// - Generators need special return handling (generator objects)
 				// - Async functions need Promise wrapping which is done in prepareCall
 				// Native functions are TypeNativeFunction, not TypeClosure, so they're already excluded
-				if !calleeFunc.IsGenerator && !calleeFunc.IsAsync {
+				// A callee with spilled parameters (paserati#467) falls back
+				// to prepareCall too: this inline path's own arg-copy below
+				// is a fixed, non-shared duplicate of the pre-#467 register-
+				// only logic and was deliberately left that way rather than
+				// taught to spill (see bindPositionalParams, call.go) -
+				// prepareCall already handles it correctly. So does a class
+				// constructor: only prepareCall throws the "cannot be invoked
+				// without 'new'" TypeError (paserati#517).
+				if !calleeFunc.IsGenerator && !calleeFunc.IsAsync && !calleeFunc.NeedsParamSpillSlots() && !calleeFunc.IsClassConstructor {
 					canPerformTCO = true
 				}
 			} else if calleeVal.Type() == TypeFunction {
@@ -3135,7 +4553,7 @@ startExecution:
 				// - Generators need special return handling (generator objects)
 				// - Async functions need Promise wrapping which is done in prepareCall
 				// Native functions are TypeNativeFunction, not TypeFunction, so they're already excluded
-				if !funcToCall.IsGenerator && !funcToCall.IsAsync {
+				if !funcToCall.IsGenerator && !funcToCall.IsAsync && !funcToCall.NeedsParamSpillSlots() && !funcToCall.IsClassConstructor {
 					calleeClosure = &ClosureObject{
 						Fn:       funcToCall,
 						Upvalues: []*Upvalue{},
@@ -3146,12 +4564,15 @@ startExecution:
 			}
 
 			// 3. Check if we can perform TCO
-			var totalNeeded, availableInStack int
+			var canGrowRegisters bool
 			if canPerformTCO {
-				totalNeeded = calleeFunc.RegisterSize
-				availableInStack = len(vm.registerStack) - vm.nextRegSlot + len(registers)
+				if calleeFunc.RegisterSize <= frame.allocatedRegSize {
+					canGrowRegisters = true // No growth needed.
+				} else {
+					canGrowRegisters = vm.regDir.wouldFitExpansion(frame.regWindowStart, calleeFunc.RegisterSize)
+				}
 
-				if totalNeeded <= availableInStack {
+				if canGrowRegisters {
 					// We can perform TCO!
 					if debugCalls {
 						fmt.Printf("[TCO] OpTailCall performing TCO, reusing frame, old func=%s, new func=%s\n",
@@ -3159,19 +4580,26 @@ startExecution:
 					}
 
 					// 4. Close upvalues for current frame BEFORE overwriting (only if needed)
-					if frame.hasOwnUpvalues {
-						vm.closeUpvalues(registers)
-						frame.hasOwnUpvalues = false
+					if frame.openUpvalues != nil {
+						vm.closeFrameUpvalues(frame)
 					}
 
 					// 5. Expand register window if needed (but never shrink)
 					oldRegSize := frame.allocatedRegSize
 					if calleeFunc.RegisterSize > oldRegSize {
-						// Need more registers - expand the slice into registerStack
-						baseOffset := vm.nextRegSlot - oldRegSize
-						frame.registers = vm.registerStack[baseOffset : baseOffset+calleeFunc.RegisterSize]
+						// Need more registers: try to grow in place first (common
+						// case - no copy needed), falling back to relocating the
+						// window to a fresh block. wouldFitExpansion already
+						// confirmed one of these two will succeed.
+						if newWindow, ok := vm.regDir.tryExpand(frame.regWindowStart, oldRegSize, calleeFunc.RegisterSize); ok {
+							frame.registers = newWindow
+						} else if newWindow, newStart, ok := vm.regDir.move(frame.regWindowStart, oldRegSize, calleeFunc.RegisterSize); ok {
+							frame.regWindowStart = newStart
+							frame.registers = newWindow
+						} else {
+							panic("OpTailCall: wouldFitExpansion reported room but move failed - B4 invariant violated")
+						}
 						registers = frame.registers
-						vm.nextRegSlot = baseOffset + calleeFunc.RegisterSize
 						frame.allocatedRegSize = calleeFunc.RegisterSize // Update tracked allocation size
 					}
 					// Note: We do NOT shrink! Bytecode may reference registers beyond RegisterSize
@@ -3181,19 +4609,21 @@ startExecution:
 					frame.ip = 0
 					// Keep targetRegister unchanged (return to same caller location)
 					// Arrow functions use their captured 'this' (lexical this binding)
-				if calleeFunc.IsArrowFunction {
-					frame.thisValue = calleeClosure.CapturedThis
-				} else {
-					// Per ECMAScript spec (OrdinaryCallBindThis):
-					// - In strict mode, 'this' is undefined for regular calls
-					// - In sloppy mode, undefined/null 'this' is coerced to the global object
-					if !calleeFunc.Chunk.IsStrict {
-						frame.thisValue = NewValueFromPlainObject(vm.GlobalObject)
+					if calleeFunc.IsArrowFunction {
+						frame.thisValue = calleeClosure.CapturedThis
 					} else {
-						frame.thisValue = Undefined
+						// Per ECMAScript spec (OrdinaryCallBindThis):
+						// - In strict mode, 'this' is undefined for regular calls
+						// - In sloppy mode, undefined/null 'this' is coerced to the global object
+						if !calleeFunc.Chunk.IsStrict {
+							frame.thisValue = NewValueFromPlainObject(vm.GlobalObject)
+						} else {
+							frame.thisValue = Undefined
+						}
 					}
-				}
+					setTailCallHomeObject(frame, calleeClosure, frame.thisValue)
 					frame.isConstructorCall = false
+					frame.thisCell = nil // see this_cell.go
 					frame.isDirectCall = false
 					frame.isSentinelFrame = false
 					frame.generatorObj = nil
@@ -3225,7 +4655,7 @@ startExecution:
 						extraArgCount := argCount - calleeFunc.Arity
 						var restArray Value
 						if extraArgCount <= 0 {
-							restArray = vm.emptyRestArray
+							restArray = NewArray()
 						} else {
 							restArray = NewArray()
 							restArrayObj := restArray.AsArray()
@@ -3262,12 +4692,18 @@ startExecution:
 			}
 
 			// If we didn't perform TCO, handle as regular call using prepareCall
-			if !canPerformTCO || totalNeeded > availableInStack {
+			if !canPerformTCO || !canGrowRegisters {
 				if debugCalls {
 					fmt.Printf("[TCO FALLBACK] OpTailCall falling back to prepareCall, canPerformTCO=%v\n", canPerformTCO)
 				}
 				callerRegisters := registers
 				callerIP := ip
+				// Like OpCall: the frame's ip must be the resume point before
+				// the call, both for nested vm.run() returns and so an
+				// in-band throw can be detected afterwards.
+				frame.ip = callerIP
+				wasUnwinding := vm.unwinding
+				frameCountBeforeCall := vm.frameCount
 
 				shouldSwitch, err := vm.prepareCall(calleeVal, Undefined, args, destReg, callerRegisters, callerIP)
 
@@ -3284,30 +4720,44 @@ startExecution:
 								excVal = res
 							} else {
 								errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-								errObj.SetOwn("name", NewString("Error"))
-								errObj.SetOwn("message", NewString(err.Error()))
+								errObj.SetOwnNonEnumerable("name", NewString("Error"))
+								errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 								excVal = NewValueFromPlainObject(errObj)
 							}
 						} else {
 							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-							errObj.SetOwn("name", NewString("Error"))
-							errObj.SetOwn("message", NewString(err.Error()))
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 							excVal = NewValueFromPlainObject(errObj)
 						}
 					}
 					vm.throwException(excVal)
 					// After exception unwinding, we need to reload frame state
-					// because frames may have been popped
-					if vm.frameCount > 0 {
-						frame = &vm.frames[vm.frameCount-1]
-						registers = frame.registers
-						closure = frame.closure
-						function = closure.Fn
-						code = function.Chunk.Code
-						constants = function.Chunk.Constants
-						ip = frame.ip
+					// because frames may have been popped. If we've fully unwound
+					// (frameCount==0) or stopped at a native/direct-call boundary
+					// (unwindingCrossedNative), let the native caller handle it
+					// instead of resuming dispatch on stale/boundary frame state.
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
 					}
+					frame = &vm.frames[vm.frameCount-1]
+					registers = frame.registers
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					ip = frame.ip
 					continue
+				}
+
+				if !shouldSwitch {
+					// prepareCall may have thrown in-band (paserati#517).
+					switch vm.resyncAfterInBandThrow(wasUnwinding, frameCountBeforeCall, callerIP) {
+					case inBandThrowExit:
+						return InterpretRuntimeError, vm.currentException
+					case inBandThrowReload:
+						goto reloadFrame
+					}
 				}
 
 				if shouldSwitch {
@@ -3353,7 +4803,9 @@ startExecution:
 				// - Generators need special return handling (generator objects)
 				// - Async functions need Promise wrapping which is done in prepareCall
 				// Native functions are TypeNativeFunction, not TypeClosure, so they're already excluded
-				if !calleeFunc.IsGenerator && !calleeFunc.IsAsync {
+				// A callee with spilled parameters (paserati#467) falls back
+				// to prepareCall too - see the matching comment on OpTailCall.
+				if !calleeFunc.IsGenerator && !calleeFunc.IsAsync && !calleeFunc.NeedsParamSpillSlots() && !calleeFunc.IsClassConstructor {
 					canPerformTCO = true
 				}
 			} else if calleeVal.Type() == TypeFunction {
@@ -3363,7 +4815,7 @@ startExecution:
 				// - Generators need special return handling (generator objects)
 				// - Async functions need Promise wrapping which is done in prepareCall
 				// Native functions are TypeNativeFunction, not TypeFunction, so they're already excluded
-				if !funcToCall.IsGenerator && !funcToCall.IsAsync {
+				if !funcToCall.IsGenerator && !funcToCall.IsAsync && !funcToCall.NeedsParamSpillSlots() && !funcToCall.IsClassConstructor {
 					calleeClosure = &ClosureObject{
 						Fn:       funcToCall,
 						Upvalues: []*Upvalue{},
@@ -3374,29 +4826,39 @@ startExecution:
 			}
 
 			// 3. Check if we can perform TCO (not generator, not native, not async)
-			var totalNeeded, availableInStack int
+			var canGrowRegisters bool
 			if canPerformTCO {
 				// 4. Check if new function can fit in register stack
-				totalNeeded = calleeFunc.RegisterSize
-				availableInStack = len(vm.registerStack) - vm.nextRegSlot + len(registers)
+				if calleeFunc.RegisterSize <= frame.allocatedRegSize {
+					canGrowRegisters = true // No growth needed.
+				} else {
+					canGrowRegisters = vm.regDir.wouldFitExpansion(frame.regWindowStart, calleeFunc.RegisterSize)
+				}
 
-				if totalNeeded <= availableInStack {
+				if canGrowRegisters {
 					// We can perform TCO!
 
 					// 5. Close upvalues for current frame BEFORE overwriting (only if needed)
-					if frame.hasOwnUpvalues {
-						vm.closeUpvalues(registers)
-						frame.hasOwnUpvalues = false
+					if frame.openUpvalues != nil {
+						vm.closeFrameUpvalues(frame)
 					}
 
 					// 6. Expand register window if needed (but never shrink)
 					oldRegSize := frame.allocatedRegSize
 					if calleeFunc.RegisterSize > oldRegSize {
-						// Need more registers - expand the slice into registerStack
-						baseOffset := vm.nextRegSlot - oldRegSize
-						frame.registers = vm.registerStack[baseOffset : baseOffset+calleeFunc.RegisterSize]
+						// Need more registers: try to grow in place first (common
+						// case - no copy needed), falling back to relocating the
+						// window to a fresh block. wouldFitExpansion already
+						// confirmed one of these two will succeed.
+						if newWindow, ok := vm.regDir.tryExpand(frame.regWindowStart, oldRegSize, calleeFunc.RegisterSize); ok {
+							frame.registers = newWindow
+						} else if newWindow, newStart, ok := vm.regDir.move(frame.regWindowStart, oldRegSize, calleeFunc.RegisterSize); ok {
+							frame.regWindowStart = newStart
+							frame.registers = newWindow
+						} else {
+							panic("OpTailCallMethod: wouldFitExpansion reported room but move failed - B4 invariant violated")
+						}
 						registers = frame.registers
-						vm.nextRegSlot = baseOffset + calleeFunc.RegisterSize
 						frame.allocatedRegSize = calleeFunc.RegisterSize // Update tracked allocation size
 					}
 					// Note: We do NOT shrink! Bytecode may reference registers beyond RegisterSize
@@ -3406,12 +4868,14 @@ startExecution:
 					frame.ip = 0
 					// Keep targetRegister unchanged (return to same caller location)
 					// Arrow functions use their captured 'this' (lexical this binding)
-				if calleeFunc.IsArrowFunction {
-					frame.thisValue = calleeClosure.CapturedThis
-				} else {
-					frame.thisValue = thisVal // Method call: preserve 'this'
-				}
+					if calleeFunc.IsArrowFunction {
+						frame.thisValue = calleeClosure.CapturedThis
+					} else {
+						frame.thisValue = thisVal // Method call: preserve 'this'
+					}
+					setTailCallHomeObject(frame, calleeClosure, thisVal)
 					frame.isConstructorCall = false
+					frame.thisCell = nil // see this_cell.go
 					frame.isDirectCall = false
 					frame.isSentinelFrame = false
 					frame.generatorObj = nil
@@ -3443,7 +4907,7 @@ startExecution:
 						extraArgCount := argCount - calleeFunc.Arity
 						var restArray Value
 						if extraArgCount <= 0 {
-							restArray = vm.emptyRestArray
+							restArray = NewArray()
 						} else {
 							restArray = NewArray()
 							restArrayObj := restArray.AsArray()
@@ -3480,13 +4944,15 @@ startExecution:
 			}
 
 			// If we didn't perform TCO (generator, not enough space, etc.), handle inline
-			if !canPerformTCO || totalNeeded > availableInStack {
+			if !canPerformTCO || !canGrowRegisters {
 				// destReg was already saved before ip was advanced
 				callerRegisters := registers
 				callerIP := ip
 
 				callSiteIP := ip - 5 // IP where OpTailCallMethod instruction started (5 bytes)
 				frame.ip = callSiteIP
+				wasUnwinding := vm.unwinding
+				frameCountBeforeCall := vm.frameCount
 
 				shouldSwitch, err := vm.prepareMethodCall(calleeVal, thisVal, args, destReg, callerRegisters, callerIP)
 
@@ -3504,30 +4970,44 @@ startExecution:
 								excVal = res
 							} else {
 								errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-								errObj.SetOwn("name", NewString("Error"))
-								errObj.SetOwn("message", NewString(err.Error()))
+								errObj.SetOwnNonEnumerable("name", NewString("Error"))
+								errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 								excVal = NewValueFromPlainObject(errObj)
 							}
 						} else {
 							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-							errObj.SetOwn("name", NewString("Error"))
-							errObj.SetOwn("message", NewString(err.Error()))
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 							excVal = NewValueFromPlainObject(errObj)
 						}
 					}
 					vm.throwException(excVal)
 					// After exception unwinding, we need to reload frame state
-					// because frames may have been popped
-					if vm.frameCount > 0 {
-						frame = &vm.frames[vm.frameCount-1]
-						registers = frame.registers
-						closure = frame.closure
-						function = closure.Fn
-						code = function.Chunk.Code
-						constants = function.Chunk.Constants
-						ip = frame.ip
+					// because frames may have been popped. If we've fully unwound
+					// (frameCount==0) or stopped at a native/direct-call boundary
+					// (unwindingCrossedNative), let the native caller handle it
+					// instead of resuming dispatch on stale/boundary frame state.
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
 					}
+					frame = &vm.frames[vm.frameCount-1]
+					registers = frame.registers
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					ip = frame.ip
 					continue
+				}
+
+				if !shouldSwitch {
+					// prepareMethodCall may have thrown in-band (paserati#517).
+					switch vm.resyncAfterInBandThrow(wasUnwinding, frameCountBeforeCall, callerIP) {
+					case inBandThrowExit:
+						return InterpretRuntimeError, vm.currentException
+					case inBandThrowReload:
+						goto reloadFrame
+					}
 				}
 
 				if shouldSwitch {
@@ -3619,6 +5099,20 @@ startExecution:
 				// Our frame was popped - we need to exit this VM loop immediately
 				// The exception should be handled by the caller (executeUserFunctionSafe)
 				// Don't update frame variables, just continue to let the main loop handle unwinding
+				//
+				// ...except that `continue` does not exit the loop, it re-enters
+				// the body with frame/code/ip still cached from the frame that
+				// was just popped. With frames left below, the loop's own
+				// unwinding machinery picks it up. With NO frames left - an
+				// uncaught exception, where handleUncaughtException has already
+				// reported it and set frameCount to 0 to stop execution - there
+				// is nothing to pick it up, so the loop decoded the dead frame's
+				// bytecode and eventually ran its OpReturn, taking frameCount to
+				// -1 and panicking on vm.frames[-2] (#156). Return the way the
+				// other post-unwind sites in this loop already do.
+				if vm.frameCount == 0 {
+					return InterpretRuntimeError, vm.currentException
+				}
 				continue
 			}
 
@@ -3656,7 +5150,7 @@ startExecution:
 					fmt.Printf("[DEBUG vm.go] OpCall: Exception thrown but not handled, unwinding=%v, frameCount=%d, crossedNative=%v\n", vm.unwinding, vm.frameCount, vm.unwindingCrossedNative)
 				}
 				// If we hit an isDirectCall boundary, return to let native code handle it
-				if vm.unwindingCrossedNative {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					if debugCalls {
 						fmt.Printf("[DEBUG vm.go] OpCall: Returning InterpretRuntimeError due to crossedNative\n")
 					}
@@ -3676,10 +5170,33 @@ startExecution:
 				continue
 			}
 
+			// An exception was thrown during the call AND a handler claimed it
+			// (handleCatchBlock cleared unwinding and set handlerFound). prepareCall
+			// returned without storing a result, so the only thing left to do is
+			// resume at the handler.
+			//
+			// The frame.ip != frameIPBeforeCall check above cannot cover this: it is
+			// guarded on frameCount being unchanged, and a handler in an *outer*
+			// frame only becomes reachable after unwinding popped frames to get
+			// there. Without this, the loop kept running with code/registers/ip
+			// still cached from the popped frame and delivered garbage to the catch
+			// clause. OpCallMethod has carried the same check for this reason.
+			//
+			// No frameCount/unwindingCrossedNative guard: handleCatchBlock is the
+			// only setter of handlerFound, and it runs against a live frame and
+			// clears unwindingCrossedNative, so neither can hold here.
+			if vm.handlerFound {
+				if debugExceptions {
+					fmt.Printf("[DEBUG vm.go] OpCall: Handler found during native call, reloading frame\n")
+				}
+				vm.handlerFound = false
+				goto reloadFrame
+			}
+
 			// DISABLED: This logic was incorrectly detecting exception handling
 			// The VM main loop should handle exception continuation, not OpCall
 			/*
-				if !shouldSwitch && !wasUnwinding && !vm.unwinding && vm.currentException == Null {
+				if !shouldSwitch && !wasUnwinding && !vm.unwinding && !vm.hasException {
 					fmt.Printf("[DEBUG vm.go] OpCall: Native function call, checking for exception handling\n")
 					// If the frame IP was changed to a handler location, we should continue execution there
 					if frame.ip != originalFrameIP {
@@ -3719,7 +5236,7 @@ startExecution:
 					}
 				}
 				vm.throwException(excVal)
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -3787,7 +5304,7 @@ startExecution:
 				}
 				// Follow the OpThrow pattern: check unwinding state and continue
 				if vm.unwinding {
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					// Reload frame state and continue unwinding
@@ -3810,17 +5327,21 @@ startExecution:
 				ip = frame.ip
 				continue
 			}
-			// Push the value to with stack if it's an object-like value
-			// This includes TypeObject, TypeProxy, TypeDictObject, TypePromise, etc.
-			switch objVal.Type() {
-			case TypeObject, TypeProxy, TypeDictObject, TypePromise:
-				vm.withObjectStack = append(vm.withObjectStack, objVal)
-			}
+			// Always push (primitives wrapped per ToObject) so that
+			// OpPopWithObject stays balanced with this push.
+			// FIXME: lookups only see properties of TypeObject, TypeDictObject,
+			// TypePromise and TypeProxy entries; arrays, functions etc. are
+			// pushed but never match.
+			objVal, _ = vm.ToObject(objVal)
+			vm.pushWithObject(objVal)
 
 		case OpPopWithObject:
-			if len(vm.withObjectStack) > 0 {
-				vm.withObjectStack = vm.withObjectStack[:len(vm.withObjectStack)-1]
-			}
+			vm.truncateFrameWithObjects(len(vm.frameWithObjects()) - 1)
+
+		case OpTruncateWith:
+			keep := int(code[ip])
+			ip++
+			vm.truncateFrameWithObjects(keep)
 
 		case OpGetWithProperty:
 			destReg := code[ip]
@@ -3852,7 +5373,7 @@ startExecution:
 			}
 
 			// Check all with-object sources (current stack + closure captured)
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
@@ -3873,7 +5394,7 @@ startExecution:
 						}
 
 						// Check if handler has a 'has' trap (per spec: GetMethod treats null/undefined as absent)
-						if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+						if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 							if !hasTrap.IsCallable() {
 								frame.ip = ip
 								status := vm.runtimeError("'has' on proxy: trap is not a function")
@@ -3899,12 +5420,30 @@ startExecution:
 								} else {
 									vm.runtimeError("%s", err.Error())
 								}
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
 								return InterpretRuntimeError, Undefined
 							}
 							hasProperty = result.IsTruthy()
 						} else {
-							// No has trap, fallback to target
-							hasProperty = checkNonProxyWithObj(proxy.target)
+							// No has trap, fallback to target.[[HasProperty]] -
+							// proxyHasPropertyFallback (not
+							// checkNonProxyWithObj, which - true to its
+							// name - stops at a TypeObject/TypeDictObject/
+							// TypePromise target and answers false for
+							// anything else, including a further-nested
+							// Proxy) so that inner proxy's own trap or
+							// fallback gets consulted instead of the
+							// with-object being treated as "doesn't have
+							// this property" outright.
+							hasProperty = vm.proxyHasPropertyFallback(proxy.target, propName)
 						}
 					} else {
 						hasProperty = checkNonProxyWithObj(withObj)
@@ -3950,7 +5489,7 @@ startExecution:
 						// For Proxy, use has trap
 						proxy := withObj.AsProxy()
 						if !proxy.Revoked {
-							if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.IsCallable() {
+							if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.IsCallable() {
 								trapArgs := []Value{proxy.target, NewString(propName)}
 								frame.ip = ip
 								vm.helperCallDepth++
@@ -3967,13 +5506,15 @@ startExecution:
 									stillExists = result.IsTruthy()
 								}
 							} else {
-								// No has trap, check target
-								switch proxy.target.Type() {
-								case TypeObject:
-									stillExists = proxy.target.AsPlainObject().Has(propName)
-								case TypeDictObject:
-									stillExists = proxy.target.AsDictObject().Has(propName)
-								}
+								// No has trap, check target.[[HasProperty]] -
+								// proxyHasPropertyFallback (not a hand-rolled
+								// TypeObject/TypeDictObject-only switch) so a target
+								// that is itself a Proxy resolves correctly instead of
+								// being treated as "not present" outright, and so does
+								// every other target kind proxyHasPropertyFallback
+								// already covers (TypeArray, TypeMap, TypeSet,
+								// TypeRegExp, ... - see its own definition).
+								stillExists = vm.proxyHasPropertyFallback(proxy.target, propName)
 							}
 						}
 					}
@@ -3984,6 +5525,15 @@ startExecution:
 							vm.ThrowReferenceError(fmt.Sprintf("%s is not defined", propName))
 							if vm.handlerFound {
 								vm.handlerFound = false
+								goto reloadFrame
+							}
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								registers = frame.registers
+								ip = frame.ip
 								goto reloadFrame
 							}
 							return InterpretRuntimeError, Undefined
@@ -4000,7 +5550,7 @@ startExecution:
 						// For Proxy, use get trap
 						proxy := withObj.AsProxy()
 						if !proxy.Revoked {
-							if getTrap, ok := proxy.handler.AsPlainObject().GetOwn("get"); ok && getTrap.IsCallable() {
+							if getTrap, ok := proxyGetTrap(proxy.handler, "get"); ok && getTrap.IsCallable() {
 								trapArgs := []Value{proxy.target, NewString(propName), withObj}
 								frame.ip = ip
 								vm.helperCallDepth++
@@ -4067,13 +5617,39 @@ startExecution:
 						registers[destReg] = val
 					} else {
 						frame.ip = ip
-						status := vm.runtimeError("%s is not defined", propName)
-						return status, Undefined
+						vm.ThrowReferenceError(fmt.Sprintf("%s is not defined", propName))
+						if vm.handlerFound {
+							vm.handlerFound = false
+							goto reloadFrame
+						}
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							registers = frame.registers
+							ip = frame.ip
+							goto reloadFrame
+						}
+						return InterpretRuntimeError, Undefined
 					}
 				} else {
 					frame.ip = ip
-					status := vm.runtimeError("%s is not defined", propName)
-					return status, Undefined
+					vm.ThrowReferenceError(fmt.Sprintf("%s is not defined", propName))
+					if vm.handlerFound {
+						vm.handlerFound = false
+						goto reloadFrame
+					}
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						registers = frame.registers
+						ip = frame.ip
+						goto reloadFrame
+					}
+					return InterpretRuntimeError, Undefined
 				}
 			}
 
@@ -4097,12 +5673,12 @@ startExecution:
 			// Otherwise, use the innermost with-object (binding captured at start).
 
 			// Check all with-object sources (current stack + closure captured)
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
 
-			hasAnyWithObjects := len(vm.withObjectStack) > 0 || (closure != nil && len(closure.WithObjects) > 0)
+			hasAnyWithObjects := len(withSources[0]) > 0 || (closure != nil && len(closure.WithObjects) > 0)
 
 			if hasAnyWithObjects {
 				// Check if there's a global variable with this name
@@ -4127,7 +5703,7 @@ startExecution:
 								// Use has trap for Proxy
 								proxy := withObj.AsProxy()
 								if !proxy.Revoked {
-									if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.IsCallable() {
+									if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.IsCallable() {
 										trapArgs := []Value{proxy.target, NewString(propName)}
 										frame.ip = ip
 										vm.helperCallDepth++
@@ -4144,13 +5720,15 @@ startExecution:
 											hasProperty = result.IsTruthy()
 										}
 									} else {
-										// No has trap, check target
-										switch proxy.target.Type() {
-										case TypeObject:
-											hasProperty = proxy.target.AsPlainObject().Has(propName)
-										case TypeDictObject:
-											hasProperty = proxy.target.AsDictObject().Has(propName)
-										}
+										// No has trap, check target.[[HasProperty]] -
+										// proxyHasPropertyFallback (not a hand-rolled
+										// TypeObject/TypeDictObject-only switch) so a target
+										// that is itself a Proxy resolves correctly instead of
+										// being treated as "not present" outright, and so does
+										// every other target kind proxyHasPropertyFallback
+										// already covers (TypeArray, TypeMap, TypeSet,
+										// TypeRegExp, ... - see its own definition).
+										hasProperty = vm.proxyHasPropertyFallback(proxy.target, propName)
 									}
 								}
 							}
@@ -4183,7 +5761,7 @@ startExecution:
 									case TypeProxy:
 										proxy := withObj.AsProxy()
 										if !proxy.Revoked {
-											if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.IsCallable() {
+											if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.IsCallable() {
 												trapArgs := []Value{proxy.target, NewString(propName)}
 												frame.ip = ip
 												vm.helperCallDepth++
@@ -4243,8 +5821,8 @@ startExecution:
 					// (This is the pure with-property case where binding is captured at start)
 					// Try current stack first, then closure captured
 					var innermostWithObj Value
-					if len(vm.withObjectStack) > 0 {
-						innermostWithObj = vm.withObjectStack[len(vm.withObjectStack)-1]
+					if own := vm.frameWithObjects(); len(own) > 0 {
+						innermostWithObj = own[len(own)-1]
 					} else if closure != nil && len(closure.WithObjects) > 0 {
 						innermostWithObj = closure.WithObjects[len(closure.WithObjects)-1]
 					}
@@ -4278,7 +5856,7 @@ startExecution:
 			propName := nameVal.AsString()
 
 			// Check all with-object sources (current stack + closure captured)
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
@@ -4300,7 +5878,7 @@ startExecution:
 						}
 
 						// Check if handler has a 'has' trap (per spec: GetMethod treats null/undefined as absent)
-						if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+						if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 							if !hasTrap.IsCallable() {
 								frame.ip = ip
 								status := vm.runtimeError("'has' on proxy: trap is not a function")
@@ -4327,20 +5905,26 @@ startExecution:
 								} else {
 									vm.runtimeError("%s", err.Error())
 								}
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
 								return InterpretRuntimeError, Undefined
 							}
 							hasProperty = result.IsTruthy()
 						} else {
-							// No has trap, fallback to target
-							target := proxy.target
-							switch target.Type() {
-							case TypeObject:
-								hasProperty = target.AsPlainObject().Has(propName)
-							case TypeDictObject:
-								hasProperty = target.AsDictObject().Has(propName)
-							default:
-								hasProperty = false
-							}
+							// No has trap, fallback to target.[[HasProperty]] -
+							// proxyHasPropertyFallback (not a
+							// TypeObject/TypeDictObject-only switch) so a
+							// target that is itself a Proxy resolves
+							// correctly instead of being treated as "not
+							// present" outright.
+							hasProperty = vm.proxyHasPropertyFallback(proxy.target, propName)
 						}
 
 					case TypeObject:
@@ -4404,6 +5988,15 @@ startExecution:
 								vm.handlerFound = false
 								goto reloadFrame
 							}
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								registers = frame.registers
+								ip = frame.ip
+								goto reloadFrame
+							}
 							return InterpretRuntimeError, Undefined
 						}
 						// Non-strict mode: return undefined
@@ -4456,7 +6049,7 @@ startExecution:
 			value := registers[valueReg]
 
 			// Check all with-object sources (current stack + closure captured)
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
@@ -4478,7 +6071,7 @@ startExecution:
 							return status, Undefined
 						}
 
-						if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+						if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 							if !hasTrap.IsCallable() {
 								frame.ip = ip
 								status := vm.runtimeError("'has' on proxy: trap is not a function")
@@ -4503,15 +6096,29 @@ startExecution:
 								} else {
 									vm.runtimeError("%s", err.Error())
 								}
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
 								return InterpretRuntimeError, Undefined
 							}
 							hasProperty = result.IsTruthy()
 						} else {
-							// No has trap, check target
-							target := proxy.target
-							if target.Type() == TypeObject {
-								hasProperty = target.AsPlainObject().Has(propName)
-							}
+							// No has trap, check target.[[HasProperty]] -
+							// proxyHasPropertyFallback (not a bare
+							// TypeObject-only check) so a target that is itself a
+							// Proxy resolves correctly instead of being treated as
+							// "not present" outright, and so does every other
+							// target kind proxyHasPropertyFallback already covers
+							// (TypeDictObject, TypeArray, TypeMap, TypeSet,
+							// TypeRegExp, ... - see its own definition), not just
+							// TypeObject.
+							hasProperty = vm.proxyHasPropertyFallback(proxy.target, propName)
 						}
 					} else if withObj.Type() == TypeObject {
 						obj := withObj.AsPlainObject()
@@ -4601,7 +6208,7 @@ startExecution:
 					}
 
 					// Check if handler has a 'has' trap (per spec: GetMethod treats null/undefined as absent)
-					if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+					if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 						if !hasTrap.IsCallable() {
 							frame.ip = ip
 							vm.runtimeError("'has' on proxy: trap is not a function")
@@ -4627,10 +6234,18 @@ startExecution:
 						}
 						return result.IsTruthy(), false
 					} else {
-						// No has trap, fallback to target
-						if proxy.target.Type() == TypeObject {
-							return proxy.target.AsPlainObject().Has(propName), false
-						}
+						// No has trap, fallback to target.[[HasProperty]] -
+						// proxyHasPropertyFallback (not a bare `if
+						// target.Type() == TypeObject { ...Has... }`) so a
+						// target that is itself a Proxy (checking that inner
+						// proxy own has trap first) resolves correctly
+						// instead of being treated as "not present" outright,
+						// and so does every other target kind
+						// proxyHasPropertyFallback already covers
+						// (TypeDictObject, TypeArray, TypeMap, TypeSet,
+						// TypeRegExp, ... - see its own definition), not just
+						// TypeObject.
+						return vm.proxyHasPropertyFallback(proxy.target, propName), false
 					}
 				}
 				return false, false
@@ -4640,9 +6255,10 @@ startExecution:
 			bindingIndex := byte(255) // 255 means use local/global fallback
 
 			// First, check current withObjectStack (indices 0-127)
+			frameWiths := vm.frameWithObjects()
 		resolveWithLoopStack:
-			for i := len(vm.withObjectStack) - 1; i >= 0 && i < 128; i-- {
-				withObj := vm.withObjectStack[i]
+			for i := len(frameWiths) - 1; i >= 0 && i < 128; i-- {
+				withObj := frameWiths[i]
 				hasProperty, hadError := checkWithObjProperty(withObj)
 				if hadError {
 					if vm.handlerFound {
@@ -4742,8 +6358,8 @@ startExecution:
 				}
 			} else {
 				// withObjectStack (0-127)
-				if bindingIndex < len(vm.withObjectStack) {
-					withObj = vm.withObjectStack[bindingIndex]
+				if frameWiths := vm.frameWithObjects(); bindingIndex < len(frameWiths) {
+					withObj = frameWiths[bindingIndex]
 					foundWithObj = true
 				}
 			}
@@ -4795,7 +6411,7 @@ startExecution:
 					// For Proxy, call the 'has' trap per SetMutableBinding step 2
 					proxy := withObj.AsProxy()
 					if !proxy.Revoked {
-						hasTrap, hasHasTrap := proxy.handler.AsPlainObject().GetOwn("has")
+						hasTrap, hasHasTrap := proxyGetTrap(proxy.handler, "has")
 						if hasHasTrap && hasTrap.IsCallable() {
 							trapArgs := []Value{proxy.target, NewString(propName)}
 							vm.helperCallDepth++
@@ -4810,12 +6426,22 @@ startExecution:
 							}
 							stillExists = result.IsTruthy()
 						} else {
-							// No has trap, check on target
+							// No has trap, check on target - a TypeProxy
+							// target gets proxyHasPropertyFallback (which
+							// itself recurses into that inner proxy's own
+							// trap or fallback) instead of falling into the
+							// same "default: true" this switch's other
+							// unhandled kinds deliberately keep, so this
+							// step 2 check isn't left assuming a
+							// nested-Proxy binding is unconditionally
+							// "still there" without ever actually asking it.
 							switch proxy.target.Type() {
 							case TypeObject:
 								stillExists = proxy.target.AsPlainObject().Has(propName)
 							case TypeDictObject:
 								stillExists = proxy.target.AsDictObject().Has(propName)
+							case TypeProxy:
+								stillExists = vm.proxyHasPropertyFallback(proxy.target, propName)
 							default:
 								stillExists = true
 							}
@@ -4874,8 +6500,8 @@ startExecution:
 				}
 			} else {
 				// withObjectStack (0-127)
-				if bindingIndex < len(vm.withObjectStack) {
-					withObj = vm.withObjectStack[bindingIndex]
+				if frameWiths := vm.frameWithObjects(); bindingIndex < len(frameWiths) {
+					withObj = frameWiths[bindingIndex]
 					foundWithObj = true
 				}
 			}
@@ -4918,7 +6544,7 @@ startExecution:
 					// For Proxy, call the 'has' trap per GetBindingValue step 2
 					proxy := withObj.AsProxy()
 					if !proxy.Revoked {
-						hasTrap, hasHasTrap := proxy.handler.AsPlainObject().GetOwn("has")
+						hasTrap, hasHasTrap := proxyGetTrap(proxy.handler, "has")
 						if hasHasTrap && hasTrap.IsCallable() {
 							trapArgs := []Value{proxy.target, NewString(propName)}
 							vm.helperCallDepth++
@@ -4933,12 +6559,19 @@ startExecution:
 							}
 							stillExists = result.IsTruthy()
 						} else {
-							// No has trap, check on target
+							// No has trap, check on target - a TypeProxy
+							// target gets proxyHasPropertyFallback (which
+							// itself recurses into that inner proxy's own
+							// trap or fallback) instead of falling into the
+							// same "default: true" this switch's other
+							// unhandled kinds deliberately keep.
 							switch proxy.target.Type() {
 							case TypeObject:
 								stillExists = proxy.target.AsPlainObject().Has(propName)
 							case TypeDictObject:
 								stillExists = proxy.target.AsDictObject().Has(propName)
+							case TypeProxy:
+								stillExists = vm.proxyHasPropertyFallback(proxy.target, propName)
 							default:
 								stillExists = true
 							}
@@ -4953,6 +6586,17 @@ startExecution:
 						if vm.handlerFound {
 							vm.handlerFound = false
 							goto reloadFrame
+						}
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
 						}
 						return InterpretRuntimeError, Undefined
 					}
@@ -5007,7 +6651,7 @@ startExecution:
 
 			// Check all with-object sources (current stack + closure captured)
 			// Use direct property access (GetOwn) which doesn't trigger Proxy traps
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
@@ -5060,9 +6704,38 @@ startExecution:
 				return InterpretRuntimeError, Undefined
 			}
 			if err != nil {
+				// Same class of bug as #384 (OpSpreadCall/OpSpreadCallMethod): a
+				// native callee resolved from a with object (e.g. `with (obj) {
+				// fn.call(...) }`) may recursively throw from JS, returning a Go
+				// error here instead of going through vm.throwException. Route it
+				// through the exception table rather than escaping past any
+				// enclosing try/catch.
 				frame.ip = ip
-				vm.runtimeError("%s", err.Error())
-				return InterpretRuntimeError, Undefined
+				var excVal Value
+				if exceptionErr, ok := err.(ExceptionError); ok {
+					excVal = exceptionErr.GetExceptionValue()
+				} else {
+					if errCtor, ok := vm.GetGlobal("Error"); ok {
+						if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
+							excVal = res
+						} else {
+							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+							excVal = NewValueFromPlainObject(errObj)
+						}
+					} else {
+						errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+						errObj.SetOwnNonEnumerable("name", NewString("Error"))
+						errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+						excVal = NewValueFromPlainObject(errObj)
+					}
+				}
+				vm.throwException(excVal)
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				goto reloadFrame
 			}
 
 			if shouldSwitch {
@@ -5081,7 +6754,7 @@ startExecution:
 			propName := nameVal.AsString()
 
 			// Check all with-object sources (current stack + closure captured)
-			withSources := [][]Value{vm.withObjectStack}
+			withSources := [][]Value{vm.frameWithObjects()}
 			if closure != nil && len(closure.WithObjects) > 0 {
 				withSources = append(withSources, closure.WithObjects)
 			}
@@ -5138,7 +6811,9 @@ startExecution:
 
 			// If returning from the top-level script frame (and it's truly top-level), terminate immediately
 			// Don't do this for nested script frames (e.g., from eval()) which should continue normally
-			if function != nil && function.Name == "<script>" && vm.frameCount == 1 {
+			// (frameCount check first: it's a plain load, while the Name check is a
+			// string compare that would otherwise run on every function return)
+			if vm.frameCount == 1 && function != nil && function.Name == "<script>" {
 				// If currently unwinding, this is an uncaught exception at top level
 				if vm.unwinding {
 					vm.handleUncaughtException()
@@ -5146,44 +6821,29 @@ startExecution:
 				}
 				// Respect any pending exception propagation
 				if vm.pendingAction == ActionThrow {
-					vm.currentException = vm.pendingValue
+					vm.setException(vm.pendingValue)
 					return InterpretRuntimeError, vm.pendingValue
 				}
+				vm.popTopLevelScriptFrame(frame)
 				return InterpretOK, result
 			}
 			// fmt.Printf("// [VM DEBUG] OpReturn: Hit in module '%s', frameCount=%d, result=%s\n", vm.currentModulePath, vm.frameCount, result.ToString())
 
 			// Check if there are finally handlers that should execute
-			handlers := vm.findAllExceptionHandlers(frame.ip)
-			hasFinallyHandler := false
-			for _, handler := range handlers {
-				if handler.IsFinally {
-					hasFinallyHandler = true
-					break
-				}
-			}
-
-			if hasFinallyHandler {
+			if handler := vm.findPendingHandler(frame.ip, false); handler != nil {
 				// Set pending return action and let finally blocks execute
 				vm.pendingAction = ActionReturn
 				vm.pendingValue = result
 
-				// Find the finally handler and jump to it
-				for _, handler := range handlers {
-					if handler.IsFinally {
-						ip = handler.HandlerPC
-						break
-					}
-				}
-				// Continue executing from the finally handler
+				// Jump to the finally handler and continue executing from it
+				ip = handler.HandlerPC
 				continue
 			}
 
 			// No finally handler, proceed with normal return
 			// Close upvalues for the returning frame (only if this function has captured locals)
-			if frame.hasOwnUpvalues {
-				vm.closeUpvalues(frame.registers)
-				frame.hasOwnUpvalues = false
+			if frame.openUpvalues != nil {
+				vm.closeFrameUpvalues(frame)
 			}
 
 			// Check if this is a generator function returning (not yielding)
@@ -5212,10 +6872,13 @@ startExecution:
 			}
 
 			vm.frameCount--
-			vm.nextRegSlot -= returningFrameRegSize // Reclaim register space
+			if StrictRegWindowChecks {
+				vm.checkRegWindowRelease(frame, returningFrameRegSize, "OpReturn")
+			}
+			vm.regDir.popTo(frame.regSlotBeforePush) // Reclaim register space
 
 			if debugVM {
-				fmt.Printf("[DBG OpReturn] After pop: frameCount=%d, nextRegSlot=%d\n", vm.frameCount, vm.nextRegSlot)
+				fmt.Printf("[DBG OpReturn] After pop: frameCount=%d, regCursor=%+v\n", vm.frameCount, vm.regDir.mark())
 			}
 
 			if vm.frameCount == 0 {
@@ -5228,7 +6891,7 @@ startExecution:
 				// Check if there's a pending exception that should be propagated
 				if vm.pendingAction == ActionThrow {
 					// Propagate the uncaught exception
-					vm.currentException = vm.pendingValue
+					vm.setException(vm.pendingValue)
 					return InterpretRuntimeError, vm.pendingValue
 				}
 				// Return the result directly.
@@ -5267,10 +6930,32 @@ startExecution:
 					} else if result.Type() != TypeUndefined {
 						// ECMAScript 10.2.2 step 11c: derived constructor returning non-object, non-undefined
 						vm.ThrowTypeError("Derived constructors may only return object or undefined")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					} else if constructorThisValue.typ == TypeUninitialized {
 						// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					} else {
 						finalResult = constructorThisValue // Derived constructor with super() called, returning undefined
@@ -5309,10 +6994,32 @@ startExecution:
 					} else if result.Type() != TypeUndefined {
 						// ECMAScript 10.2.2 step 11c: derived constructor returning non-object, non-undefined
 						vm.ThrowTypeError("Derived constructors may only return object or undefined")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					} else if constructorThisValue.typ == TypeUninitialized {
 						// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					} else {
 						finalResult = constructorThisValue // Derived constructor with super() called, returning undefined
@@ -5342,7 +7049,7 @@ startExecution:
 					// ECMAScript 10.2.2 step 11c: derived constructor returning non-object, non-undefined
 					vm.ThrowTypeError("Derived constructors may only return object or undefined")
 					if !vm.unwinding {
-						frame = callerFrame
+						frame = &vm.frames[vm.frameCount-1]
 						closure = frame.closure
 						function = closure.Fn
 						code = function.Chunk.Code
@@ -5356,7 +7063,7 @@ startExecution:
 					// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 					vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
 					if !vm.unwinding {
-						frame = callerFrame
+						frame = &vm.frames[vm.frameCount-1]
 						closure = frame.closure
 						function = closure.Fn
 						code = function.Chunk.Code
@@ -5384,7 +7091,7 @@ startExecution:
 			}
 
 			// Restore cached variables for the caller frame
-			frame = callerFrame // Update local frame pointer
+			frame = &vm.frames[vm.frameCount-1] // Update local frame pointer
 			closure = frame.closure
 			function = closure.Fn
 			code = function.Chunk.Code
@@ -5408,11 +7115,12 @@ startExecution:
 
 			// If returning from the top-level script frame (and it's truly top-level), terminate immediately
 			// Don't do this for nested script frames (e.g., from eval()) which should continue normally
-			if function != nil && function.Name == "<script>" && vm.frameCount == 1 {
+			if vm.frameCount == 1 && function != nil && function.Name == "<script>" {
 				if vm.unwinding {
 					vm.handleUncaughtException()
 					return InterpretRuntimeError, vm.currentException
 				}
+				vm.popTopLevelScriptFrame(frame)
 				return InterpretOK, Undefined
 			}
 
@@ -5434,16 +7142,7 @@ startExecution:
 			}
 
 			// Check if there are finally handlers that should execute
-			handlers := vm.findAllExceptionHandlers(frame.ip)
-			hasFinallyHandler := false
-			for _, handler := range handlers {
-				if handler.IsFinally {
-					hasFinallyHandler = true
-					break
-				}
-			}
-
-			if hasFinallyHandler {
+			if vm.findPendingHandler(frame.ip, false) != nil {
 				// Set pending return action and let finally blocks execute
 				vm.pendingAction = ActionReturn
 				vm.pendingValue = Undefined
@@ -5453,22 +7152,19 @@ startExecution:
 
 			// No finally handler, proceed with normal return
 			// Close upvalues for the returning frame (only if this function has captured locals)
-			if frame.hasOwnUpvalues {
-				if debugVM {
-					fmt.Printf("[DBG] About to closeUpvalues for frame with %d registers, openUpvalues=%d\n", len(frame.registers), len(vm.openUpvalues))
-				}
-				vm.closeUpvalues(frame.registers)
-				frame.hasOwnUpvalues = false
-				if debugVM {
-					fmt.Printf("[DBG] closeUpvalues completed\n")
-				}
+			if frame.openUpvalues != nil {
+				vm.closeFrameUpvalues(frame)
 			}
 
 			// Pop the current frame
 			if debugVM {
 				fmt.Printf("[DBG] Popping frame...\n")
 			}
-			returningFrameRegSize := function.RegisterSize
+			// Use allocatedRegSize (not function.RegisterSize) which tracks actual
+			// allocation - may differ from the current function's own RegisterSize
+			// because of TCO expansion by an earlier link in a tail-call chain
+			// (see the matching comment on OpReturn above, and #399/B1).
+			returningFrameRegSize := frame.allocatedRegSize
 			callerTargetRegister := frame.targetRegister
 			isConstructor := frame.isConstructorCall
 			constructorThisValue := frame.thisValue
@@ -5480,10 +7176,13 @@ startExecution:
 			}
 
 			vm.frameCount--
-			vm.nextRegSlot -= returningFrameRegSize
+			if StrictRegWindowChecks {
+				vm.checkRegWindowRelease(frame, returningFrameRegSize, "OpReturnUndefined")
+			}
+			vm.regDir.popTo(frame.regSlotBeforePush)
 
 			if debugVM {
-				fmt.Printf("[DBG OpReturnUndefined] After pop: frameCount=%d, nextRegSlot=%d\n", vm.frameCount, vm.nextRegSlot)
+				fmt.Printf("[DBG OpReturnUndefined] After pop: frameCount=%d, regCursor=%+v\n", vm.frameCount, vm.regDir.mark())
 			}
 
 			if vm.frameCount == 0 {
@@ -5507,6 +7206,17 @@ startExecution:
 					if isDerivedConstructor && constructorThisValue.typ == TypeUninitialized {
 						// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					}
 					finalResult = constructorThisValue
@@ -5541,6 +7251,17 @@ startExecution:
 					if isDerivedConstructor && constructorThisValue.typ == TypeUninitialized {
 						// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, vm.currentException
 					}
 					finalResult = constructorThisValue
@@ -5571,7 +7292,7 @@ startExecution:
 					// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 					vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
 					if !vm.unwinding {
-						frame = callerFrame
+						frame = &vm.frames[vm.frameCount-1]
 						closure = frame.closure
 						function = closure.Fn
 						code = function.Chunk.Code
@@ -5597,7 +7318,7 @@ startExecution:
 			}
 
 			// Restore cached variables for the caller frame
-			frame = callerFrame // Update local frame pointer
+			frame = &vm.frames[vm.frameCount-1] // Update local frame pointer
 			closure = frame.closure
 			function = closure.Fn
 			code = function.Chunk.Code
@@ -5712,45 +7433,61 @@ startExecution:
 
 				// Generator functions have GeneratorFunction.prototype as their [[Prototype]]
 				// Async generator functions have AsyncGeneratorFunction.prototype
+				// Async functions have AsyncFunction.prototype
 				// Regular functions have Function.prototype
 				if cl.Fn.IsGenerator && cl.Fn.IsAsync {
 					if !vm.AsyncGeneratorFunctionPrototype.IsUndefined() {
-						cl.Fn.Prototype = vm.AsyncGeneratorFunctionPrototype
+						cl.SetProto(vm.AsyncGeneratorFunctionPrototype)
 					} else {
-						cl.Fn.Prototype = vm.FunctionPrototype
+						cl.SetProto(vm.FunctionPrototype)
 					}
 				} else if cl.Fn.IsGenerator {
 					if !vm.GeneratorFunctionPrototype.IsUndefined() {
-						cl.Fn.Prototype = vm.GeneratorFunctionPrototype
+						cl.SetProto(vm.GeneratorFunctionPrototype)
 					} else {
-						cl.Fn.Prototype = vm.FunctionPrototype
+						cl.SetProto(vm.FunctionPrototype)
+					}
+				} else if cl.Fn.IsAsync {
+					if !vm.AsyncFunctionPrototype.IsUndefined() {
+						cl.SetProto(vm.AsyncFunctionPrototype)
+					} else {
+						cl.SetProto(vm.FunctionPrototype)
 					}
 				} else {
-					cl.Fn.Prototype = vm.FunctionPrototype
+					cl.SetProto(vm.FunctionPrototype)
 				}
 				// Capture with-object stack if we're inside a with block
 				// This allows closures to resolve identifiers through the with-object
 				// even after the with block has finished executing
-				if len(vm.withObjectStack) > 0 {
-					cl.WithObjects = make([]Value, len(vm.withObjectStack))
-					copy(cl.WithObjects, vm.withObjectStack)
+				if captured := vm.closureWithObjects(closure); len(captured) > 0 {
+					cl.WithObjects = captured
 				}
+				cl.PrivateEnv = vm.currentPrivateEnv(closure)
 				// For arrow functions, capture the current 'this' value (lexical this binding)
 				// and the super constructor for super() calls
 				if cl.Fn.IsArrowFunction {
-					cl.CapturedThis = frame.thisValue
-					// Capture super constructor from enclosing non-arrow function
+					// By value, or via the shared cell while `this` is still
+					// uninitialized (paserati#520).
+					if frame.thisValue.typ != TypeUninitialized {
+						cl.CapturedThis = frame.thisValue
+					} else {
+						frame.captureArrowThis(cl)
+					}
+					// Capture super constructor from enclosing non-arrow function.
+					// An arrow inside an arrow inherits the outer arrow's capture:
+					// the outer arrow's own Fn.Prototype is Function.prototype,
+					// so super() in the inner one called a non-constructor.
 					if frame.closure != nil && frame.closure.Fn != nil {
-						cl.CapturedSuperConstructor = frame.closure.Fn.Prototype
+						if frame.closure.Fn.IsArrowFunction {
+							cl.CapturedSuperConstructor = frame.closure.CapturedSuperConstructor
+						} else {
+							cl.CapturedSuperConstructor = frame.closure.GetProto()
+						}
 					}
 					// Capture new.target from enclosing scope (for lexical new.target binding)
 					// If enclosing frame is itself an arrow function, use its captured new.target
 					// Otherwise use the frame's new.target value if it's a constructor call
-					if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-						cl.CapturedNewTarget = frame.closure.CapturedNewTarget
-					} else if frame.isConstructorCall {
-						cl.CapturedNewTarget = frame.newTargetValue
-					}
+					cl.CapturedNewTarget = frame.newTarget()
 					// Capture [[HomeObject]] from enclosing scope for super property access (super.prop)
 					// If enclosing frame is itself an arrow function, use its captured home object
 					// Otherwise use the frame's homeObject
@@ -5768,13 +7505,11 @@ startExecution:
 						if calleeValue.Type() == TypeUndefined && frame.closure != nil {
 							calleeValue = NewClosure(frame.closure.Fn, frame.closure.Upvalues)
 						}
-						argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-						cl.CapturedArguments = NewArguments(frame.args, calleeValue, argsIsStrict)
+						argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+						cl.CapturedArguments = vm.newArguments(frame.args, calleeValue, argsIsStrict)
 					} else {
-						argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-						cl.CapturedArguments = NewArguments([]Value{}, Undefined, argsIsStrict)
+						argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+						cl.CapturedArguments = vm.newArguments([]Value{}, Undefined, argsIsStrict)
 					}
 				}
 			}
@@ -5870,45 +7605,61 @@ startExecution:
 
 				// Generator functions have GeneratorFunction.prototype as their [[Prototype]]
 				// Async generator functions have AsyncGeneratorFunction.prototype
+				// Async functions have AsyncFunction.prototype
 				// Regular functions have Function.prototype
 				if cl.Fn.IsGenerator && cl.Fn.IsAsync {
 					if !vm.AsyncGeneratorFunctionPrototype.IsUndefined() {
-						cl.Fn.Prototype = vm.AsyncGeneratorFunctionPrototype
+						cl.SetProto(vm.AsyncGeneratorFunctionPrototype)
 					} else {
-						cl.Fn.Prototype = vm.FunctionPrototype
+						cl.SetProto(vm.FunctionPrototype)
 					}
 				} else if cl.Fn.IsGenerator {
 					if !vm.GeneratorFunctionPrototype.IsUndefined() {
-						cl.Fn.Prototype = vm.GeneratorFunctionPrototype
+						cl.SetProto(vm.GeneratorFunctionPrototype)
 					} else {
-						cl.Fn.Prototype = vm.FunctionPrototype
+						cl.SetProto(vm.FunctionPrototype)
+					}
+				} else if cl.Fn.IsAsync {
+					if !vm.AsyncFunctionPrototype.IsUndefined() {
+						cl.SetProto(vm.AsyncFunctionPrototype)
+					} else {
+						cl.SetProto(vm.FunctionPrototype)
 					}
 				} else {
-					cl.Fn.Prototype = vm.FunctionPrototype
+					cl.SetProto(vm.FunctionPrototype)
 				}
 				// Capture with-object stack if we're inside a with block
 				// This allows closures to resolve identifiers through the with-object
 				// even after the with block has finished executing
-				if len(vm.withObjectStack) > 0 {
-					cl.WithObjects = make([]Value, len(vm.withObjectStack))
-					copy(cl.WithObjects, vm.withObjectStack)
+				if captured := vm.closureWithObjects(closure); len(captured) > 0 {
+					cl.WithObjects = captured
 				}
+				cl.PrivateEnv = vm.currentPrivateEnv(closure)
 				// For arrow functions, capture the current 'this' value (lexical this binding)
 				// and the super constructor for super() calls
 				if cl.Fn.IsArrowFunction {
-					cl.CapturedThis = frame.thisValue
-					// Capture super constructor from enclosing non-arrow function
+					// By value, or via the shared cell while `this` is still
+					// uninitialized (paserati#520).
+					if frame.thisValue.typ != TypeUninitialized {
+						cl.CapturedThis = frame.thisValue
+					} else {
+						frame.captureArrowThis(cl)
+					}
+					// Capture super constructor from enclosing non-arrow function.
+					// An arrow inside an arrow inherits the outer arrow's capture:
+					// the outer arrow's own Fn.Prototype is Function.prototype,
+					// so super() in the inner one called a non-constructor.
 					if frame.closure != nil && frame.closure.Fn != nil {
-						cl.CapturedSuperConstructor = frame.closure.Fn.Prototype
+						if frame.closure.Fn.IsArrowFunction {
+							cl.CapturedSuperConstructor = frame.closure.CapturedSuperConstructor
+						} else {
+							cl.CapturedSuperConstructor = frame.closure.GetProto()
+						}
 					}
 					// Capture new.target from enclosing scope (for lexical new.target binding)
 					// If enclosing frame is itself an arrow function, use its captured new.target
 					// Otherwise use the frame's new.target value if it's a constructor call
-					if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-						cl.CapturedNewTarget = frame.closure.CapturedNewTarget
-					} else if frame.isConstructorCall {
-						cl.CapturedNewTarget = frame.newTargetValue
-					}
+					cl.CapturedNewTarget = frame.newTarget()
 					// Capture [[HomeObject]] from enclosing scope for super property access (super.prop)
 					// If enclosing frame is itself an arrow function, use its captured home object
 					// Otherwise use the frame's homeObject
@@ -5926,13 +7677,11 @@ startExecution:
 						if calleeValue.Type() == TypeUndefined && frame.closure != nil {
 							calleeValue = NewClosure(frame.closure.Fn, frame.closure.Upvalues)
 						}
-						argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-						cl.CapturedArguments = NewArguments(frame.args, calleeValue, argsIsStrict)
+						argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+						cl.CapturedArguments = vm.newArguments(frame.args, calleeValue, argsIsStrict)
 					} else {
-						argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-						cl.CapturedArguments = NewArguments([]Value{}, Undefined, argsIsStrict)
+						argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+						cl.CapturedArguments = vm.newArguments([]Value{}, Undefined, argsIsStrict)
 					}
 				}
 			}
@@ -6247,7 +7996,7 @@ startExecution:
 			} else if objVal.Type() == TypeClosure {
 				closure := objVal.AsClosure()
 				if closure.Properties == nil {
-					closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					closure.Properties = newPropertiesTable()
 				}
 				obj = closure.Properties
 			} else {
@@ -6264,18 +8013,24 @@ startExecution:
 				if getterVal.Type() == TypeClosure {
 					closure := getterVal.AsClosure()
 					closure.Fn.HomeObject = objVal
+					closure.Fn.IsMethod = true
+					closure.HomeObject = objVal
 				} else if getterVal.Type() == TypeFunction {
 					funcObj := AsFunction(getterVal)
 					funcObj.HomeObject = objVal
+					funcObj.IsMethod = true
 				}
 			}
 			if hasSetter {
 				if setterVal.Type() == TypeClosure {
 					closure := setterVal.AsClosure()
 					closure.Fn.HomeObject = objVal
+					closure.Fn.IsMethod = true
+					closure.HomeObject = objVal
 				} else if setterVal.Type() == TypeFunction {
 					funcObj := AsFunction(setterVal)
 					funcObj.HomeObject = objVal
+					funcObj.IsMethod = true
 				}
 			}
 
@@ -6320,7 +8075,7 @@ startExecution:
 				} else if objVal.Type() == TypeClosure {
 					closure := objVal.AsClosure()
 					if closure.Properties == nil {
-						closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+						closure.Properties = newPropertiesTable()
 					}
 					obj = closure.Properties
 				} else {
@@ -6344,10 +8099,13 @@ startExecution:
 					if getterVal.Type() == TypeClosure {
 						closure := getterVal.AsClosure()
 						closure.Fn.HomeObject = objVal
+						closure.Fn.IsMethod = true
+						closure.HomeObject = objVal
 						closure.Fn.Name = "get " + funcNameSuffix
 					} else if getterVal.Type() == TypeFunction {
 						funcObj := AsFunction(getterVal)
 						funcObj.HomeObject = objVal
+						funcObj.IsMethod = true
 						funcObj.Name = "get " + funcNameSuffix
 					}
 				}
@@ -6355,10 +8113,13 @@ startExecution:
 					if setterVal.Type() == TypeClosure {
 						closure := setterVal.AsClosure()
 						closure.Fn.HomeObject = objVal
+						closure.Fn.IsMethod = true
+						closure.HomeObject = objVal
 						closure.Fn.Name = "set " + funcNameSuffix
 					} else if setterVal.Type() == TypeFunction {
 						funcObj := AsFunction(setterVal)
 						funcObj.HomeObject = objVal
+						funcObj.IsMethod = true
 						funcObj.Name = "set " + funcNameSuffix
 					}
 				}
@@ -6384,6 +8145,17 @@ startExecution:
 				if propName == "prototype" {
 					frame.ip = ip
 					vm.ThrowTypeError("Classes may not have a static property named 'prototype'")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				obj = objVal.AsFunction().Properties
@@ -6392,11 +8164,22 @@ startExecution:
 				if propName == "prototype" {
 					frame.ip = ip
 					vm.ThrowTypeError("Classes may not have a static property named 'prototype'")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				closure := objVal.AsClosure()
 				if closure.Properties == nil {
-					closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					closure.Properties = newPropertiesTable()
 				}
 				obj = closure.Properties
 			} else {
@@ -6412,10 +8195,13 @@ startExecution:
 				if getterVal.Type() == TypeClosure {
 					closure := getterVal.AsClosure()
 					closure.Fn.HomeObject = objVal
+					closure.Fn.IsMethod = true
+					closure.HomeObject = objVal
 					closure.Fn.Name = "get " + propName
 				} else if getterVal.Type() == TypeFunction {
 					funcObj := AsFunction(getterVal)
 					funcObj.HomeObject = objVal
+					funcObj.IsMethod = true
 					funcObj.Name = "get " + propName
 				}
 			}
@@ -6423,10 +8209,13 @@ startExecution:
 				if setterVal.Type() == TypeClosure {
 					closure := setterVal.AsClosure()
 					closure.Fn.HomeObject = objVal
+					closure.Fn.IsMethod = true
+					closure.HomeObject = objVal
 					closure.Fn.Name = "set " + propName
 				} else if setterVal.Type() == TypeFunction {
 					funcObj := AsFunction(setterVal)
 					funcObj.HomeObject = objVal
+					funcObj.IsMethod = true
 					funcObj.Name = "set " + propName
 				}
 			}
@@ -6452,8 +8241,9 @@ startExecution:
 
 			obj := objVal.AsPlainObject()
 
-			// Only set prototype if the value is an object or null (per ECMAScript spec)
-			if protoVal.Type() == TypeObject || protoVal.Type() == TypeNull {
+			// Only set prototype if the value is an object (any kind, including
+			// functions and arrays) or null (per ECMAScript spec)
+			if protoVal.IsObject() || protoVal.IsCallable() || protoVal.Type() == TypeNull {
 				obj.SetPrototype(protoVal)
 			}
 			// If protoVal is not an object or null, we silently ignore it (per spec)
@@ -6479,7 +8269,7 @@ startExecution:
 			if closureObj.Fn != nil {
 				// Set the closure's internal prototype to the given value
 				// This is used for class inheritance so static methods can access super
-				closureObj.Fn.Prototype = protoVal
+				closureObj.SetProto(protoVal)
 			}
 
 		case OpValidateSuperclass:
@@ -6504,7 +8294,7 @@ startExecution:
 				// Per ECMAScript spec 15.7.14 step 5.f: "if IsConstructor(superclass) is false, throw TypeError"
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Class extends value %s is not a constructor or null", superclassVal.TypeName()))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -6567,7 +8357,7 @@ startExecution:
 					// No prototype property - that's an error for extends
 					frame.ip = ip
 					vm.ThrowTypeError("Class extends value does not have valid prototype property")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -6585,7 +8375,7 @@ startExecution:
 				if protoVal.Type() != TypeNull && !protoVal.IsObject() && !protoVal.IsCallable() {
 					frame.ip = ip
 					vm.ThrowTypeError("Class extends value has non-object prototype property")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -6671,8 +8461,36 @@ startExecution:
 						continue
 					}
 
-					if idx >= len(arr.elements) {
-						registers[destReg] = Undefined // Out of bounds -> undefined
+					if arr.HasAccessors() {
+						if ok, status, value := vm.opGetProp(frame, ip, &baseVal, strconv.Itoa(idx), &registers[destReg]); !ok {
+							if status != InterpretOK {
+								return status, value
+							}
+							goto reloadFrame
+						}
+						continue
+					}
+
+					if idx >= len(arr.elements) || arr.elements[idx].typ == TypeHole {
+						// Not in the dense elements slice - fall back to the
+						// named-property store before defaulting to
+						// Undefined: an index beyond maxDenseArraySetIndex/
+						// maxDenseArrayDefineIndex is stored there instead
+						// of growing .elements (ArrayObject.Set is O(idx)) -
+						// see paserati#176.
+						if v, ok := arr.sparseOrNamed(idx); ok {
+							registers[destReg] = v
+						} else if vm.arrayMissingIndexIsUndefined(arr) {
+							registers[destReg] = Undefined // Out of bounds or hole -> undefined
+						} else {
+							// An index property on the prototype chain shows through.
+							if ok, status, value := vm.opGetProp(frame, ip, &baseVal, strconv.Itoa(idx), &registers[destReg]); !ok {
+								if status != InterpretOK {
+									return status, value
+								}
+								goto reloadFrame
+							}
+						}
 					} else {
 						registers[destReg] = arr.elements[idx]
 					}
@@ -6685,9 +8503,32 @@ startExecution:
 						// Check if the string is a valid array index (numeric)
 						// In JavaScript, obj["0"] should access obj[0] for arrays
 						if idx, isNumeric := vm.parseArrayIndex(key); isNumeric {
+							if arr.HasAccessors() {
+								if ok, status, value := vm.opGetProp(frame, ip, &baseVal, key, &registers[destReg]); !ok {
+									if status != InterpretOK {
+										return status, value
+									}
+									goto reloadFrame
+								}
+								continue
+							}
 							// Convert string index to numeric and access array element
-							if idx < 0 || idx >= len(arr.elements) {
-								registers[destReg] = Undefined
+							if idx < 0 || idx >= len(arr.elements) || arr.elements[idx].typ == TypeHole {
+								// See paserati#176: fall back to the
+								// named-property store (idx < 0 can't be
+								// stored there, but parseArrayIndex never
+								// returns a negative idx, so this is just
+								// the shared bounds check).
+								if v, ok := arr.sparseOrNamed(idx); idx >= 0 && ok {
+									registers[destReg] = v
+								} else if vm.arrayMissingIndexIsUndefined(arr) {
+									registers[destReg] = Undefined
+								} else if ok, status, value := vm.opGetProp(frame, ip, &baseVal, key, &registers[destReg]); !ok {
+									if status != InterpretOK {
+										return status, value
+									}
+									goto reloadFrame
+								}
 							} else {
 								registers[destReg] = arr.elements[idx]
 							}
@@ -6750,64 +8591,45 @@ startExecution:
 					if idx < 0 {
 						registers[destReg] = Undefined // Negative index -> undefined
 					} else {
-						// Use Get() which checks args array and namedProps
-						registers[destReg] = args.Get(idx)
-					}
-				case TypeString:
-					key := AsString(indexVal)
-					switch key {
-					case "length":
-						registers[destReg] = Number(float64(args.Length()))
-					case "callee":
-						if args.IsStrict() {
+						// Goes through argumentsGet (arguments_props.go) so a
+						// defineProperty-installed accessor or deletion is
+						// respected, not just the raw mapped/args slot.
+						v, err := vm.argumentsGet(args, strconv.Itoa(idx))
+						if err != nil {
 							frame.ip = ip
-							status := vm.runtimeError("'callee' is not accessible in strict mode")
-							return status, Undefined
-						}
-						registers[destReg] = args.Callee()
-					default:
-						// Try parsing as array index
-						if idx, ok := tryParseArrayIndex(key); ok {
-							// Use Get() which checks args array and namedProps
-							registers[destReg] = args.Get(idx)
-						} else {
-							// Delegate to Array.prototype for other string properties
-							if vm.ArrayPrototype.Type() == TypeObject {
-								proto := vm.ArrayPrototype.AsPlainObject()
-								if prop, found := proto.GetOwn(key); found {
-									registers[destReg] = prop
-								} else {
-									registers[destReg] = Undefined
-								}
+							if excErr, ok := err.(ExceptionError); ok {
+								vm.throwException(excErr.GetExceptionValue())
 							} else {
-								registers[destReg] = Undefined
+								vm.ThrowTypeError(err.Error())
 							}
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
+								return InterpretRuntimeError, vm.currentException
+							}
+							goto reloadFrame
 						}
+						registers[destReg] = v
 					}
 				case TypeSymbol:
-					// Check own symbol properties first (e.g., arguments[Symbol.toStringTag] = ...)
-					symKey := NewSymbolKey(indexVal)
-					if sym := indexVal.AsSymbolObject(); sym != nil {
-						if val, ok := args.GetSymbolProp(sym); ok {
-							registers[destReg] = val
-							continue
+					frame.ip = ip
+					if ok, status, value := vm.opGetPropSymbol(frame, ip, &baseVal, indexVal, &registers[destReg]); !ok {
+						if status != InterpretOK {
+							return status, value
 						}
-					}
-					// Then check Object.prototype (arguments inherit from Object.prototype)
-					if vm.ObjectPrototype.IsObject() {
-						proto := vm.ObjectPrototype.AsPlainObject()
-						if prop, found := proto.GetOwnByKey(symKey); found {
-							registers[destReg] = prop
-						} else {
-							registers[destReg] = Undefined
-						}
-					} else {
-						registers[destReg] = Undefined
+						goto reloadFrame
 					}
 				default:
+					// Every other key - length, callee, named properties,
+					// booleans, null/undefined - through the same resolution
+					// as `arguments.x` (paserati#535). This used to answer
+					// length/callee from the raw fields and look named keys
+					// up on Array.prototype only.
 					frame.ip = ip
-					status := vm.runtimeError("Arguments index must be a number, string, or symbol, got '%v'", indexVal.Type())
-					return status, Undefined
+					if ok, status, value := vm.argumentsGetProp(frame, ip, false, baseVal, indexVal.ToString(), &registers[destReg]); !ok {
+						if status != InterpretOK {
+							return status, value
+						}
+						goto reloadFrame
+					}
 				}
 
 			case TypeObject, TypeDictObject, TypeRegExp, TypePromise:
@@ -6905,11 +8727,10 @@ startExecution:
 						registers[destReg] = Undefined
 					} else {
 						idx := int(numIdx)
-						runes := []rune(str)
-						if idx < 0 || idx >= len(runes) {
-							registers[destReg] = Undefined // Out of bounds -> undefined
+						if ch, ok := UTF16CharAt(str, idx); ok {
+							registers[destReg] = String(ch) // Return code unit as string
 						} else {
-							registers[destReg] = String(string(runes[idx])) // Return char as string
+							registers[destReg] = Undefined // Out of bounds -> undefined
 						}
 					}
 				} else {
@@ -6944,9 +8765,13 @@ startExecution:
 			case TypeTypedArray:
 				ta := baseVal.AsTypedArray()
 				if IsNumber(indexVal) {
-					// Numeric index - access typed array elements
-					idx := int(AsNumber(indexVal))
-					registers[destReg] = ta.GetElement(idx)
+					// Numeric index - TypedArrayGetElement: undefined unless
+					// a valid integer index (1.5, -0, -1 never read).
+					if n := AsNumber(indexVal); ta.IsValidIntegerIndex(n) {
+						registers[destReg] = ta.GetElement(int(n))
+					} else {
+						registers[destReg] = Undefined
+					}
 				} else {
 					// Non-numeric index (Symbol, string, etc.) - access properties via prototype chain
 					switch indexVal.Type() {
@@ -6975,39 +8800,6 @@ startExecution:
 							goto reloadFrame
 						}
 					}
-				}
-
-			case TypeGenerator, TypeAsyncGenerator:
-				// Generators and async generators support property access via prototype chain (string or symbol keys)
-				switch indexVal.Type() {
-				case TypeString:
-					key := AsString(indexVal)
-					if ok, status, value := vm.opGetProp(frame, ip, &baseVal, key, &registers[destReg]); !ok {
-						if status != InterpretOK {
-							return status, value
-						}
-						goto reloadFrame
-					}
-				case TypeSymbol:
-					if ok, status, value := vm.opGetPropSymbol(frame, ip, &baseVal, indexVal, &registers[destReg]); !ok {
-						if status != InterpretOK {
-							return status, value
-						}
-						goto reloadFrame
-					}
-				case TypeIntegerNumber, TypeFloatNumber:
-					// Convert number to string for property access (JavaScript behavior)
-					key := indexVal.ToString()
-					if ok, status, value := vm.opGetProp(frame, ip, &baseVal, key, &registers[destReg]); !ok {
-						if status != InterpretOK {
-							return status, value
-						}
-						goto reloadFrame
-					}
-				default:
-					frame.ip = ip
-					status := vm.runtimeError("Generator index must be a string or symbol, got '%v'", indexVal.Type())
-					return status, Undefined
 				}
 
 			case TypeFunction, TypeNativeFunction, TypeNativeFunctionWithProps, TypeClosure, TypeBoundFunction, TypeAsyncNativeFunction:
@@ -7097,8 +8889,12 @@ startExecution:
 					}
 				}
 
-			case TypeSharedArrayBuffer, TypeArrayBuffer:
-				// SharedArrayBuffer and ArrayBuffer support property access via prototype chain
+			case TypeSharedArrayBuffer, TypeArrayBuffer, TypeDataView, TypeWeakMap, TypeWeakSet, TypeWeakRef,
+				TypeFinalizationRegistry, TypeGenerator, TypeAsyncGenerator:
+				// Ordinary objects apart from their internal slots: own
+				// side-table properties, then the prototype chain. DataView and
+				// the weak kinds used to fall to the default branch's hard
+				// "Cannot index" runtime error (paserati#529).
 				switch indexVal.Type() {
 				case TypeString:
 					key := AsString(indexVal)
@@ -7143,15 +8939,37 @@ startExecution:
 						excVal = NewValueFromPlainObject(eo)
 					}
 					vm.throwException(excVal)
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 
 				// Check if handler has a get trap (per spec: GetMethod treats null/undefined as absent)
-				getTrap, ok := proxy.handler.AsPlainObject().GetOwn("get")
+				getTrap, ok := proxyGetTrap(proxy.handler, "get")
 				if ok && getTrap.Type() != TypeUndefined && getTrap.Type() != TypeNull {
 					// Validate trap is callable
 					if !getTrap.IsCallable() {
 						vm.ThrowTypeError("'get' on proxy: trap is not a function")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 					// Call the get trap: handler.get(target, propertyKey, receiver)
@@ -7160,22 +8978,67 @@ startExecution:
 					if err != nil {
 						if ee, ok := err.(ExceptionError); ok {
 							vm.throwException(ee.GetExceptionValue())
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, Undefined
 						}
 						vm.ThrowTypeError(err.Error())
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 					// ECMAScript 10.5.8 invariant validation
 					propName := indexVal.ToString()
-					if targetObj := proxy.target.AsPlainObject(); targetObj != nil {
+					if proxy.target.Type() == TypeObject {
+						targetObj := proxy.target.AsPlainObject()
 						if g, _, _, c, isAccessor := targetObj.GetOwnAccessor(propName); isAccessor && !c {
 							if g.Type() == TypeUndefined && !result.IsUndefined() {
 								vm.ThrowTypeError("'get' on proxy: property '" + propName + "' is a non-configurable accessor without a getter, but the trap returned a non-undefined value")
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
 								return InterpretRuntimeError, Undefined
 							}
 						} else if v, w, _, c, found := targetObj.GetOwnDescriptor(propName); found && !c && !w {
 							if !v.StrictlyEquals(result) {
 								vm.ThrowTypeError("'get' on proxy: property '" + propName + "' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value")
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
 								return InterpretRuntimeError, Undefined
 							}
 						}
@@ -7190,8 +9053,18 @@ startExecution:
 						arr := targetBase.AsArray()
 						if IsNumber(indexVal) {
 							idx := int(AsNumber(indexVal))
-							if idx < 0 || idx >= len(arr.elements) {
-								registers[destReg] = Undefined
+							if idx < 0 || idx >= len(arr.elements) || arr.elements[idx].typ == TypeHole {
+								// See paserati#176: fall back to the
+								// named-property store before Undefined.
+								if idx >= 0 {
+									if v, ok := arr.sparseOrNamed(idx); ok {
+										registers[destReg] = v
+									} else {
+										registers[destReg] = Undefined
+									}
+								} else {
+									registers[destReg] = Undefined
+								}
 							} else {
 								registers[destReg] = arr.elements[idx]
 							}
@@ -7213,8 +9086,38 @@ startExecution:
 								}
 							}
 						}
-					case TypeObject, TypeDictObject:
-						// Handle object indexing on target
+					default:
+						// Every other target kind (TypeObject, TypeDictObject,
+						// TypeMap, TypeSet, TypePromise, TypeRegExp,
+						// TypeGenerator, TypeArguments, TypeBoundFunction,
+						// TypeNativeFunction, TypeNativeFunctionWithProps, a
+						// further-nested TypeProxy, ...) - used to be a bare
+						// `registers[destReg] = Undefined` for anything besides
+						// TypeObject/TypeDictObject (which got a delegation to
+						// opGetProp), so e.g. `new Proxy(arguments, {})[0]`
+						// silently read undefined even though the identical
+						// key read via dot notation (opGetProp's own no-trap
+						// fallback, already fixed for this same shape of bug)
+						// worked fine. Delegating to opGetProp here too (an
+						// earlier version of this fix did) would have been
+						// wrong for exactly that TypeArguments case: opGetProp
+						// only ever handles "length"/"callee"/named overflow
+						// properties for a TypeArguments objVal, never a plain
+						// numeric index like "0" - that resolution lives
+						// separately, in OpGetIndex's own direct (non-Proxy)
+						// TypeArguments case a few thousand lines up in this
+						// same function, via vm.argumentsGet. Rather than a
+						// FOURTH copy of that per-kind logic, delegate to
+						// getPropertyWithReceiver (pkg/vm/vm_init.go) instead -
+						// the same helper vm.GetProperty and opGetProp's own
+						// fallback are already built on, and unlike opGetProp
+						// it already handles every one of these kinds
+						// completely (TypeArguments included: length, callee,
+						// and numeric index via argumentsGet - see its own
+						// TypeArguments case for the full rationale). receiver
+						// is baseVal (the proxy itself), matching the
+						// get-trap-call branch above, which passes the same
+						// baseVal as the trap's own receiver argument.
 						var key string
 						switch indexVal.Type() {
 						case TypeString:
@@ -7225,17 +9128,41 @@ startExecution:
 							registers[destReg] = Undefined
 						}
 						if key != "" {
-							if ok, status, value := vm.opGetProp(frame, ip, &targetBase, key, &registers[destReg]); !ok {
-								if status != InterpretOK {
-									return status, value
+							result, err := vm.getPropertyWithReceiver(targetBase, key, baseVal)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+									if !vm.unwinding {
+										// Exception was caught by a handler, reload frame and continue
+										frame = &vm.frames[vm.frameCount-1]
+										closure = frame.closure
+										function = closure.Fn
+										code = function.Chunk.Code
+										constants = function.Chunk.Constants
+										registers = frame.registers
+										ip = frame.ip
+										continue
+									}
+									return InterpretRuntimeError, Undefined
 								}
-								goto reloadFrame
+								vm.ThrowTypeError(err.Error())
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
+								return InterpretRuntimeError, Undefined
 							}
+							registers[destReg] = result
 						} else {
 							registers[destReg] = Undefined
 						}
-					default:
-						registers[destReg] = Undefined
 					}
 				}
 
@@ -7478,55 +9405,51 @@ startExecution:
 						status := vm.runtimeError("Arguments index cannot be negative, got %d", idx)
 						return status, Undefined
 					}
-					// For mapped arguments, write directly to the register
-					if idx < argObj.numMapped && argObj.mappedRegs != nil {
-						argObj.mappedRegs[idx] = valueVal
-					} else if idx < len(argObj.args) {
-						// Within original bounds - update the args array
-						argObj.args[idx] = valueVal
-					} else {
-						// Beyond original length - store as named property (DO NOT extend length)
-						// Per ECMAScript, arguments objects have fixed length based on actual arguments
-						argObj.SetNamedProp(strconv.Itoa(idx), valueVal)
+					// Goes through argumentsSet (arguments_props.go) so a
+					// defineProperty-installed accessor, non-writable
+					// rejection, or write-through-while-mapped is respected
+					// instead of always writing the raw slot.
+					if err := vm.argumentsSet(argObj, strconv.Itoa(idx), valueVal, function.Chunk.IsStrict); err != nil {
+						frame.ip = ip
+						if excErr, ok := err.(ExceptionError); ok {
+							vm.throwException(excErr.GetExceptionValue())
+						} else {
+							vm.ThrowTypeError(err.Error())
+						}
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
 					}
 				} else if indexVal.Type() == TypeSymbol {
-					// Symbol key access on arguments object
+					// Symbol key: ordinary [[Set]] on the arguments object's own
+					// symbol properties (refused when frozen / non-extensible).
 					if sym := indexVal.AsSymbolObject(); sym != nil {
-						argObj.SetSymbolProp(sym, valueVal)
+						if !argObj.SetSymbolChecked(sym, valueVal) && function.Chunk.IsStrict {
+							frame.ip = ip
+							vm.ThrowTypeError("Cannot assign to read only property '" + indexVal.ToString() + "' of object '[object Arguments]'")
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
+								return InterpretRuntimeError, vm.currentException
+							}
+							goto reloadFrame
+						}
 					}
 				} else {
-					// String key access (e.g., arguments["callee"], arguments["length"])
-					key := indexVal.ToString()
-					switch key {
-					case "callee":
-						if argObj.IsStrict() {
-							frame.ip = ip
-							vm.ThrowTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-							if vm.unwinding {
-								return InterpretRuntimeError, Undefined
-							}
-							break
-						}
-						argObj.SetNamedProp("callee", valueVal)
-					case "length":
-						argObj.SetNamedProp("length", valueVal)
-					default:
-						// Check for numeric string index
-						if idx, err := strconv.Atoi(key); err == nil && idx >= 0 {
-							// For mapped arguments, write directly to the register
-							if idx < argObj.numMapped && argObj.mappedRegs != nil {
-								argObj.mappedRegs[idx] = valueVal
-							} else if idx < len(argObj.args) {
-								// Within original bounds - update the args array
-								argObj.args[idx] = valueVal
-							} else {
-								// Beyond original length - store as named property (DO NOT extend length)
-								argObj.SetNamedProp(key, valueVal)
-							}
+					// Any other key - length, callee, named properties - goes
+					// through the same [[Set]] as indices, so redefined
+					// attributes, freeze/preventExtensions and strict callee's
+					// throwing accessor all apply (paserati#535).
+					if err := vm.argumentsSet(argObj, indexVal.ToString(), valueVal, function.Chunk.IsStrict); err != nil {
+						frame.ip = ip
+						if excErr, ok := err.(ExceptionError); ok {
+							vm.throwException(excErr.GetExceptionValue())
 						} else {
-							// Store in overflow named properties
-							argObj.SetNamedProp(key, valueVal)
+							vm.ThrowTypeError(err.Error())
 						}
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
 					}
 				}
 
@@ -7542,7 +9465,7 @@ startExecution:
 					numVal := AsNumber(indexVal)
 					idx = int(numVal)
 					// ECMAScript: array index must be a non-negative integer where ToString(ToUint32(P)) == P
-					isValidArrayIndex = float64(idx) == numVal && idx >= 0
+					isValidArrayIndex = float64(idx) == numVal && idx >= 0 && idx <= 0xFFFFFFFE
 				} else if indexVal.Type() == TypeString {
 					// String indices that represent valid array indices should be treated as array indices
 					// e.g., arr["0"] should be equivalent to arr[0]
@@ -7555,14 +9478,33 @@ startExecution:
 							isValidArrayIndex = true
 						}
 					}
+				} else if indexVal.IsBigInt() {
+					// ToPropertyKey(3n) is "3", an array index (#582).
+					if parsed, err := strconv.Atoi(indexVal.ToString()); err == nil && parsed >= 0 && parsed <= 0xFFFFFFFE {
+						idx = parsed
+						isValidArrayIndex = true
+					}
 				}
 
 				// If not a valid array index, treat as property key
 				if !isValidArrayIndex {
 					// Handle Symbol keys directly
 					if indexVal.Type() == TypeSymbol {
+						frame.ip = ip
 						if ok, status, res := vm.opSetPropSymbol(ip, &registers[baseReg], indexVal, &valueVal); !ok {
-							return status, res
+							// A thrown exception a handler caught leaves
+							// vm.unwinding false - reload the frame and keep
+							// going rather than aborting the whole run (see
+							// OpSetProp's dot-notation dispatch, and the
+							// TypeObject/callable branch below, for the same
+							// pattern). Without this check, e.g. assigning
+							// through a getter-only accessor on a Function's
+							// symbol-keyed property in strict mode threw
+							// uncatchably even from inside a try/catch.
+							if status != InterpretOK && vm.unwinding {
+								return status, res
+							}
+							goto reloadFrame
 						}
 						continue
 					}
@@ -7582,8 +9524,12 @@ startExecution:
 						}
 						// Per ECMAScript ToPropertyKey: if ToPrimitive returns a Symbol, use it directly
 						if primitiveVal.Type() == TypeSymbol {
+							frame.ip = ip
 							if ok, status, res := vm.opSetPropSymbol(ip, &registers[baseReg], primitiveVal, &valueVal); !ok {
-								return status, res
+								if status != InterpretOK && vm.unwinding {
+									return status, res
+								}
+								goto reloadFrame
 							}
 							continue
 						}
@@ -7591,8 +9537,9 @@ startExecution:
 					} else {
 						key = indexVal.ToString()
 					}
+					frame.ip = ip
 					if ok, status, res := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-						if status != InterpretOK {
+						if status != InterpretOK && vm.unwinding {
 							return status, res
 						}
 						goto reloadFrame
@@ -7603,101 +9550,110 @@ startExecution:
 				// idx is now set from either number or string path
 				// and we've verified it's a valid array index (non-negative integer)
 
-				// Check for setter on Array.prototype chain before direct write.
-				// ECMAScript requires invoking inherited setters for array indices,
-				// but integer-indexed accessors on the prototype chain essentially
-				// never exist, so guard the whole walk (a strconv.Itoa + string
-				// concat + chain scan, on every element write) behind a latch that is
-				// only set once such an accessor is actually defined. See
-				// arrayIndexAccessorSeen in object.go.
-				setterFound := false
-				if arrayIndexAccessorSeen && vm.ArrayPrototype.IsObject() {
-					idxKey := strconv.Itoa(idx)
-					setterKey := "s:" + idxKey // PropertyKey hash format for string keys
-					for cur := vm.ArrayPrototype.AsPlainObject(); cur != nil; {
-						// Check directly in the setters map (keyed by PropertyKey.hash())
-						if cur.setters != nil {
-							if s, ok := cur.setters[setterKey]; ok {
-								// Call the setter with this=array (original object)
-								frame.ip = ip
-								_, err := vm.Call(s, baseVal, []Value{valueVal})
-								if err != nil {
-									if ee, ok := err.(ExceptionError); ok {
-										vm.throwException(ee.GetExceptionValue())
-										return InterpretRuntimeError, Undefined
-									}
-									status := vm.runtimeError("%v", err)
-									return status, Undefined
-								}
-								setterFound = true
-								break
-							}
+				// Check for an inherited setter on Array.prototype's chain
+				// before direct write - see ArrayPrototypeSetterFor
+				// (array_props.go), which this and arrayLikeSet
+				// (package builtins) share.
+				frame.ip = ip
+				setterFound, setterErr := vm.ArrayPrototypeSetterFor(baseVal, idx, valueVal)
+				if setterErr != nil {
+					if ee, ok := setterErr.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
 						}
-						// Also check getters-only accessor (has getter but no setter)
-						if cur.getters != nil {
-							if _, ok := cur.getters[setterKey]; ok {
-								// Found accessor with getter but no setter - silently fail in non-strict mode
-								setterFound = true
-								break
-							}
-						}
-						protoVal := cur.GetPrototype()
-						if !protoVal.IsObject() {
-							break
-						}
-						cur = protoVal.AsPlainObject()
+						return InterpretRuntimeError, Undefined
 					}
+					status := vm.runtimeError("%v", setterErr)
+					return status, Undefined
 				}
 				if setterFound {
 					continue
 				}
 
-				// Handle Array Expansion
+				// Check for an accessor defined directly on this index of
+				// this array (via Object.defineProperty - see
+				// ArrayDefineOwnProperty), same guard pattern as the
+				// Array.prototype walk just above: HasAccessors() is a nil
+				// check, so an array that never had one defined pays
+				// nothing extra here.
+				if arr.HasAccessors() {
+					if _, s, _, _, ok := arr.GetOwnAccessor(strconv.Itoa(idx)); ok {
+						if s.Type() != TypeUndefined {
+							frame.ip = ip
+							_, err := vm.Call(s, baseVal, []Value{valueVal})
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+									if !vm.unwinding {
+										// Exception was caught by a handler, reload frame and continue
+										frame = &vm.frames[vm.frameCount-1]
+										closure = frame.closure
+										function = closure.Fn
+										code = function.Chunk.Code
+										constants = function.Chunk.Constants
+										registers = frame.registers
+										ip = frame.ip
+										continue
+									}
+									return InterpretRuntimeError, Undefined
+								}
+								status := vm.runtimeError("%v", err)
+								return status, Undefined
+							}
+						}
+						// Getter-only (no setter): silently ignored, same as
+						// the prototype-chain case above.
+						continue
+					}
+				}
+
+				// Frozen/sealed/non-extensible arrays, non-writable elements
+				// and a non-writable length reject the write: silently in
+				// sloppy code, with a TypeError in strict code (paserati#546).
+				if arr.mayRejectIndexWrite() && !arr.CanSetIndex(idx) {
+					if function.Chunk.IsStrict {
+						frame.ip = ip
+						msg := fmt.Sprintf("Cannot assign to read only property '%d' of object '[object Array]'", idx)
+						if !arr.HasIndex(idx) {
+							msg = fmt.Sprintf("Cannot add property %d, object is not extensible", idx)
+						}
+						vm.ThrowTypeError(msg)
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
+					}
+					continue
+				}
+
+				// Dense elements, or the sparse store for a write far past the
+				// dense end (ArrayObject.Set, paserati#544).
 				if idx < len(arr.elements) {
 					arr.elements[idx] = valueVal
-				} else if idx == len(arr.elements) {
+				} else if idx == len(arr.elements) && arr.sparse == nil {
 					arr.elements = append(arr.elements, valueVal)
-					// Only update length if the new index exceeds current length
 					if len(arr.elements) > arr.length {
 						arr.length = len(arr.elements)
 					}
 				} else {
-					neededCapacity := idx + 1
-
-					// Prevent massive memory allocations from large array indices
-					// JavaScript engines typically use sparse arrays for large indices
-					// For indices beyond our dense array limit, store as a property instead
-					const maxArrayIndex = 16777216 // 2^24 - reasonable limit for dense arrays
-					if neededCapacity > maxArrayIndex {
-						// Store as a property (sparse array behavior)
-						// Convert index to string for property key
-						key := fmt.Sprintf("%d", idx)
-						// Use opSetProp to handle property setting with accessor awareness
-						if ok, status, res := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-							if status != InterpretOK {
-								return status, res
-							}
-							goto reloadFrame
-						}
-						// Don't update array length for out-of-range indices stored as properties
-					} else {
-						if cap(arr.elements) < neededCapacity {
-							newElements := make([]Value, len(arr.elements), neededCapacity)
-							copy(newElements, arr.elements)
-							arr.elements = newElements
-						}
-						for i := len(arr.elements); i < idx; i++ {
-							arr.elements = append(arr.elements, Hole) // Use Hole marker for sparse array gaps
-						}
-						arr.elements = append(arr.elements, valueVal)
-						// Only update length if the new index exceeds current length (preserve sparse array length)
-						if len(arr.elements) > arr.length {
-							arr.length = len(arr.elements)
-						}
-					}
+					arr.Set(idx, valueVal)
 				}
 
-			case TypeObject, TypeDictObject, TypeFunction, TypeClosure, TypeRegExp, TypeNativeFunction, TypeNativeFunctionWithProps, TypeBoundFunction, TypeAsyncNativeFunction: // Functions, closures, RegExps, and native functions can have properties
+			case TypeObject, TypeDictObject, TypeFunction, TypeClosure, TypeRegExp, TypeNativeFunction, TypeNativeFunctionWithProps, TypeBoundFunction, TypeAsyncNativeFunction, TypeMap, TypeSet, TypePromise,
+				TypeArrayBuffer, TypeSharedArrayBuffer, TypeDataView, TypeWeakMap, TypeWeakSet, TypeWeakRef, TypeFinalizationRegistry, TypeGenerator, TypeAsyncGenerator:
+				// Functions, closures, RegExps, native functions, Map/Set/Promise and the
+				// other side-table kinds can have properties. The buffer, DataView, weak
+				// and generator kinds used to hit the default branch's hard
+				// "Cannot set index" runtime error (paserati#529).
 				var key string
 				switch indexVal.Type() {
 				case TypeString:
@@ -7711,8 +9667,17 @@ startExecution:
 						// Skip setting silently (spec-incomplete structure)
 						continue
 					}
+					frame.ip = ip
 					if ok, status, res := vm.opSetPropSymbol(ip, &registers[baseReg], indexVal, &valueVal); !ok {
-						return status, res
+						// Same unwinding check as the callable branch below -
+						// without it, a thrown exception (e.g. strict-mode
+						// assignment through a getter-only symbol-keyed
+						// accessor) aborted the whole run even from inside a
+						// try/catch that should have caught it.
+						if status != InterpretOK && vm.unwinding {
+							return status, res
+						}
+						goto reloadFrame
 					}
 					continue
 				default:
@@ -7734,8 +9699,12 @@ startExecution:
 						}
 						// Per ECMAScript ToPropertyKey: if ToPrimitive returns a Symbol, use it directly
 						if primitiveVal.Type() == TypeSymbol {
+							frame.ip = ip
 							if ok, status, res := vm.opSetPropSymbol(ip, &registers[baseReg], primitiveVal, &valueVal); !ok {
-								return status, res
+								if status != InterpretOK && vm.unwinding {
+									return status, res
+								}
+								goto reloadFrame
 							}
 							continue
 						}
@@ -7751,63 +9720,26 @@ startExecution:
 				if baseVal.Type() == TypeDictObject {
 					dict := AsDictObject(baseVal)
 					dict.SetOwn(key, valueVal)
-				} else if baseVal.Type() == TypeFunction {
-					// For functions, set property on the function's Properties object
-					if status, res := vm.setFunctionProperty(baseVal, key, valueVal, ip); status != InterpretOK {
-						return status, res
-					}
-				} else if baseVal.Type() == TypeNativeFunction || baseVal.Type() == TypeNativeFunctionWithProps || baseVal.Type() == TypeBoundFunction || baseVal.Type() == TypeAsyncNativeFunction {
-					// For native/bound functions, delegate to opSetProp which handles promotion
+				} else if baseVal.IsCallable() {
+					// Every callable flavour routes through opSetProp, which owns
+					// the accessor dispatch, the non-writable name/length/prototype
+					// rules and the properties-table extensibility check.
+					frame.ip = ip
 					if ok, status, res := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-						if status != InterpretOK {
+						// A thrown TypeError that a handler caught leaves
+						// unwinding false: reload the frame and keep going
+						// rather than aborting the whole run.
+						if status != InterpretOK && vm.unwinding {
 							return status, res
 						}
 						goto reloadFrame
 					}
-				} else if baseVal.Type() == TypeClosure {
-					// For closures, set property on the closure's own Properties object
-					closure := baseVal.AsClosure()
-					// Function intrinsic properties "name" and "length" are non-writable per ECMAScript spec
-					// Writes silently fail in non-strict mode
-					if key == "name" || key == "length" {
-						// TODO: In strict mode, this should throw TypeError
-						// For now, silently fail (continue without modifying)
-						continue
-					}
-					if closure.Properties == nil {
-						closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
-					}
-					// Check if prototype already exists and is non-writable
-					// Per ECMAScript, class constructors have prototype: {writable: false, configurable: false}
-					if key == "prototype" {
-						if _, w, _, _, exists := closure.Properties.GetOwnDescriptor("prototype"); exists && !w {
-							// Property exists and is not writable - throw TypeError
-							frame.ip = ip
-							vm.ThrowTypeError("Cannot assign to read only property 'prototype' of function")
-							return InterpretRuntimeError, Undefined
-						}
-					}
-					// Check if this is an accessor property with a setter
-					if _, setter, _, _, ok := closure.Properties.GetOwnAccessor(key); ok && setter.Type() != TypeUndefined {
-						// Call the setter with the value
-						_, err := vm.Call(setter, baseVal, []Value{valueVal})
-						if err != nil {
-							if ee, ok := err.(ExceptionError); ok {
-								vm.throwException(ee.GetExceptionValue())
-								return InterpretRuntimeError, Undefined
-							}
-							frame.ip = ip
-							status := vm.runtimeError("Error calling setter: %v", err)
-							return status, Undefined
-						}
-					} else {
-						closure.Properties.SetOwn(key, valueVal)
-					}
 				} else {
 					// Route through opSetProp which handles extensibility, writable,
 					// prototype chain accessors, and global object sync
+					frame.ip = ip
 					if ok, status, res := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-						if status != InterpretOK {
+						if status != InterpretOK && vm.unwinding {
 							return status, res
 						}
 						goto reloadFrame
@@ -7817,26 +9749,47 @@ startExecution:
 			case TypeTypedArray:
 				ta := baseVal.AsTypedArray()
 				if IsNumber(indexVal) {
-					// Numeric index - set typed array element
-					idx := int(AsNumber(indexVal))
-					ta.SetElement(idx, valueVal)
+					// Numeric index - TypedArraySetElement: ToNumber/ToBigInt
+					// the value first (observable, may throw), then write
+					// only if the index is a valid integer index.
+					frame.ip = ip
+					if !vm.typedArraySetForInterpreter(ta, AsNumber(indexVal), valueVal) {
+						if vm.unwinding {
+							return InterpretRuntimeError, Undefined
+						}
+						goto reloadFrame
+					}
 				} else {
 					// Non-numeric index (Symbol, string, etc.) - set property via prototype chain
 					switch indexVal.Type() {
 					case TypeSymbol:
+						frame.ip = ip
 						if ok, status, value := vm.opSetPropSymbol(ip, &registers[baseReg], indexVal, &valueVal); !ok {
-							return status, value
+							// Same unwinding check as the TypeObject/callable
+							// case above - see its comment.
+							if status != InterpretOK && vm.unwinding {
+								return status, value
+							}
+							goto reloadFrame
 						}
 					case TypeString:
 						key := AsString(indexVal)
+						frame.ip = ip
 						if ok, status, value := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-							return status, value
+							if status != InterpretOK && vm.unwinding {
+								return status, value
+							}
+							goto reloadFrame
 						}
 					default:
 						// Convert to string for property access
 						key := indexVal.ToString()
+						frame.ip = ip
 						if ok, status, value := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-							return status, value
+							if status != InterpretOK && vm.unwinding {
+								return status, value
+							}
+							goto reloadFrame
 						}
 					}
 				}
@@ -7845,19 +9798,52 @@ startExecution:
 				// Proxy objects: route all property setting through the proxy protocol via opSetProp
 				switch indexVal.Type() {
 				case TypeSymbol:
+					frame.ip = ip
 					if ok, status, value := vm.opSetPropSymbol(ip, &registers[baseReg], indexVal, &valueVal); !ok {
-						return status, value
+						if status != InterpretOK && vm.unwinding {
+							return status, value
+						}
+						goto reloadFrame
 					}
 				case TypeString:
 					key := AsString(indexVal)
+					frame.ip = ip
 					if ok, status, value := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
-						return status, value
+						if status != InterpretOK && vm.unwinding {
+							return status, value
+						}
+						goto reloadFrame
 					}
 				default:
 					key := indexVal.ToString()
+					frame.ip = ip
 					if ok, status, value := vm.opSetProp(ip, &registers[baseReg], key, &valueVal); !ok {
+						if status != InterpretOK && vm.unwinding {
+							return status, value
+						}
+						goto reloadFrame
+					}
+				}
+
+			case TypeSymbol, TypeBoolean, TypeBigInt, TypeFloatNumber, TypeIntegerNumber:
+				// A primitive base: PutValue goes through ToObject(base).[[Set]]
+				// with the primitive as receiver - opSetProp already models that
+				// for named properties (inherited setters run, otherwise the
+				// write is dropped or throws in strict code).
+				frame.ip = ip
+				var ok bool
+				var status InterpretResult
+				var value Value
+				if indexVal.Type() == TypeSymbol {
+					ok, status, value = vm.opSetPropSymbol(ip, &registers[baseReg], indexVal, &valueVal)
+				} else {
+					ok, status, value = vm.opSetProp(ip, &registers[baseReg], indexVal.ToString(), &valueVal)
+				}
+				if !ok {
+					if status != InterpretOK && vm.unwinding {
 						return status, value
 					}
+					goto reloadFrame
 				}
 
 			default:
@@ -7886,7 +9872,8 @@ startExecution:
 				// Use UTF-16 code unit count for JavaScript string length
 				length = float64(UTF16Length(str))
 			case TypeObject, TypeDictObject:
-				if po := srcVal.AsPlainObject(); po != nil {
+				if srcVal.Type() == TypeObject {
+					po := srcVal.AsPlainObject()
 					if v, ok := po.GetOwn("length"); ok {
 						length = v.ToFloat()
 						break
@@ -7928,6 +9915,17 @@ startExecution:
 				frame.ip = ip
 				if ee, ok := err.(ExceptionError); ok {
 					vm.throwException(ee.GetExceptionValue())
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				status := vm.runtimeError("Spread error: %s", err.Error())
@@ -7937,6 +9935,29 @@ startExecution:
 			destArray.elements = append(destArray.elements, spreadArgs...)
 
 			// Update array length
+			destArray.length = len(destArray.elements)
+
+		// --- Spread-Literal Element Append ---
+		case OpArrayAppendRaw:
+			destReg := code[ip]
+			valueReg := code[ip+1]
+			ip += 2
+
+			destVal := registers[destReg]
+			if destVal.Type() != TypeArray {
+				frame.ip = ip
+				status := vm.runtimeError("OpArrayAppendRaw: destination must be an array, got '%v'", destVal.Type())
+				return status, Undefined
+			}
+
+			// A plain raw append - unlike OpArraySpread, this never reads
+			// valueReg through the iterator/[[Get]] protocol first, so a
+			// Hole value (an array-literal elision alongside a spread
+			// element in the same literal, e.g. [1,,...xs,,2] - see
+			// compileArrayLiteralWithSpread, paserati#300) survives the
+			// append unchanged instead of being resolved to Undefined.
+			destArray := AsArray(destVal)
+			destArray.elements = append(destArray.elements, registers[valueReg])
 			destArray.length = len(destArray.elements)
 
 		// --- NEW: Object Spread Support ---
@@ -7960,149 +9981,65 @@ startExecution:
 				// Skip - null and undefined contribute no enumerable properties
 				continue
 			}
+			// CopyDataProperties does ToObject(source): a string's indexed
+			// characters are own enumerable properties of its wrapper (#607).
+			if sourceVal.Type() == TypeString {
+				sourceVal = vm.NewStringObject(sourceVal.ToString())
+			}
 
-			// Handle Proxy objects - need to call ownKeys and related traps
+			// Proxy source: CopyDataProperties through its traps (ownKeys,
+			// getOwnPropertyDescriptor, get), symbol keys included.
 			if sourceVal.Type() == TypeProxy {
-				proxy := sourceVal.AsProxy()
-				if proxy.Revoked {
+				if err := vm.copyDataPropertiesFromProxy(destVal, sourceVal, nil); err != nil {
 					frame.ip = ip
-					vm.runtimeError("Cannot spread a revoked Proxy")
+					if ee, ok := err.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+					} else {
+						vm.runtimeError("%v", err)
+					}
+					if !vm.unwinding {
+						continue
+					}
 					return InterpretRuntimeError, Undefined
-				}
-
-				// Check if handler has ownKeys trap
-				ownKeysTrap, hasOwnKeysTrap := proxy.Handler().AsPlainObject().GetOwn("ownKeys")
-				if hasOwnKeysTrap && ownKeysTrap.IsCallable() {
-					// Call ownKeys trap: handler.ownKeys(target)
-					trapArgs := []Value{proxy.Target()}
-					keysResult, err := vm.Call(ownKeysTrap, proxy.Handler(), trapArgs)
-					if err != nil {
-						frame.ip = ip
-						if ee, ok := err.(ExceptionError); ok {
-							vm.throwException(ee.GetExceptionValue())
-						} else {
-							vm.runtimeError("ownKeys trap error: %v", err)
-						}
-						if !vm.unwinding {
-							continue
-						}
-						return InterpretRuntimeError, Undefined
-					}
-
-					// Validate that result is an array
-					if keysResult.Type() != TypeArray {
-						frame.ip = ip
-						vm.runtimeError("ownKeys trap must return an array-like object")
-						return InterpretRuntimeError, Undefined
-					}
-
-					arr := keysResult.AsArray()
-
-					// Get traps from handler
-					getOwnPropDescTrap, hasGetOwnPropDescTrap := proxy.Handler().AsPlainObject().GetOwn("getOwnPropertyDescriptor")
-					getTrap, hasGetTrap := proxy.Handler().AsPlainObject().GetOwn("get")
-
-					// Process each key in order returned by ownKeys
-					for i := 0; i < arr.Length(); i++ {
-						keyVal := arr.Get(i)
-						var keyStr string
-						isSymbolKey := keyVal.Type() == TypeSymbol
-
-						if !isSymbolKey {
-							keyStr = keyVal.ToString()
-						}
-
-						isEnumerable := true // Default to true if no trap
-
-						// Check enumerability via getOwnPropertyDescriptor trap
-						if hasGetOwnPropDescTrap && getOwnPropDescTrap.IsCallable() {
-							trapArgs := []Value{proxy.Target(), keyVal}
-							descriptor, err := vm.Call(getOwnPropDescTrap, proxy.Handler(), trapArgs)
-							if err != nil {
-								frame.ip = ip
-								if ee, ok := err.(ExceptionError); ok {
-									vm.throwException(ee.GetExceptionValue())
-								} else {
-									vm.runtimeError("getOwnPropertyDescriptor trap error: %v", err)
-								}
-								if !vm.unwinding {
-									continue
-								}
-								return InterpretRuntimeError, Undefined
-							}
-
-							// If descriptor is undefined, property doesn't exist
-							if descriptor.Type() == TypeUndefined {
-								continue
-							}
-
-							// Check enumerable flag
-							if descriptor.Type() == TypeObject || descriptor.Type() == TypeDictObject {
-								var enumVal Value
-								var hasEnum bool
-								if descriptor.Type() == TypeObject {
-									enumVal, hasEnum = descriptor.AsPlainObject().GetOwn("enumerable")
-								} else {
-									enumVal, hasEnum = descriptor.AsDictObject().GetOwn("enumerable")
-								}
-								if hasEnum {
-									isEnumerable = !enumVal.IsFalsey()
-								}
-							}
-						}
-
-						if !isEnumerable {
-							continue
-						}
-
-						// Skip symbols for spreading (they're checked but not copied to result)
-						if isSymbolKey {
-							continue
-						}
-
-						// Get the value via get trap or directly from target
-						var value Value
-						if hasGetTrap && getTrap.IsCallable() {
-							trapArgs := []Value{proxy.Target(), keyVal, sourceVal}
-							var err error
-							value, err = vm.Call(getTrap, proxy.Handler(), trapArgs)
-							if err != nil {
-								frame.ip = ip
-								if ee, ok := err.(ExceptionError); ok {
-									vm.throwException(ee.GetExceptionValue())
-								} else {
-									vm.runtimeError("get trap error: %v", err)
-								}
-								if !vm.unwinding {
-									continue
-								}
-								return InterpretRuntimeError, Undefined
-							}
-						} else {
-							// No get trap - fallback to target
-							target := proxy.Target()
-							if target.Type() == TypeObject {
-								value, _ = target.AsPlainObject().GetOwn(keyStr)
-							} else if target.Type() == TypeDictObject {
-								value, _ = target.AsDictObject().GetOwn(keyStr)
-							} else {
-								value = Undefined
-							}
-						}
-
-						// Set the property on destination
-						if destVal.Type() == TypeDictObject {
-							destVal.AsDictObject().SetOwn(keyStr, value)
-						} else {
-							destVal.AsPlainObject().SetOwn(keyStr, value)
-						}
-					}
 				}
 				continue
 			}
 
-			// Only process actual objects (non-Proxy)
-			if sourceVal.Type() != TypeObject && sourceVal.Type() != TypeDictObject {
+			// Exotic kinds whose ordinary own properties live on a side
+			// table (TypedArray, Map/Set/Promise, buffers, DataView, the weak
+			// kinds, generators, callables, RegExp) used to be skipped here
+			// and spread nothing (paserati#528/#529).
+			if sourceVal.Type() == TypeArguments {
+				// CopyDataProperties from an arguments object: own enumerable
+				// keys (indices, named, then symbols) read with [[Get]]
+				// (paserati#535).
+				frame.ip = ip
+				if err := vm.copyArgumentsDataProperties(destVal, sourceVal); err != nil {
+					vm.throwFromCallError(err)
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
+				continue
+			}
+			if st := sourceVal.Type(); st != TypeObject && st != TypeDictObject && st != TypeArray && st != TypeArguments &&
+				(st == TypeTypedArray || ownPropertiesSlot(sourceVal) != nil) {
+				frame.ip = ip
+				if err := vm.copySideTableDataProperties(destVal, sourceVal); err != nil {
+					vm.throwFromCallError(err)
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
+				continue
+			}
+
+			// Only process actual objects (non-Proxy). TypeArray used to be
+			// excluded here too - see the TypeArray case in the switch
+			// below for what that silently dropped.
+			if sourceVal.Type() != TypeObject && sourceVal.Type() != TypeDictObject && sourceVal.Type() != TypeArray {
 				// For other primitive types, they should be converted to objects first
 				// But for now, skip them as they typically have no enumerable properties
 				continue
@@ -8148,6 +10085,15 @@ startExecution:
 									vm.throwException(ee.GetExceptionValue())
 								} else {
 									vm.runtimeError("Error calling getter for property '%s': %v", key, err)
+								}
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
 								}
 								return InterpretRuntimeError, Undefined
 							}
@@ -8199,6 +10145,15 @@ startExecution:
 								} else {
 									vm.runtimeError("Error calling getter for symbol property: %v", err)
 								}
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
 								return InterpretRuntimeError, Undefined
 							}
 							value = res
@@ -8220,6 +10175,225 @@ startExecution:
 									destObj.DefineOwnPropertyByKey(key, value, &w, &e, &c)
 								}
 							}
+						}
+					}
+					// DictObject doesn't support symbol keys, so skip for DictObject destination
+				}
+			case TypeArray:
+				// A TypeArray source used to fall straight into the
+				// `sourceVal.Type() != TypeObject && sourceVal.Type() !=
+				// TypeDictObject` skip above and contribute NOTHING to the
+				// destination - not just missing named/symbol properties
+				// (the gap this case exists to close), but missing even the
+				// array's own indexed elements:
+				//
+				//   const arr = [1, 2, 3]; arr.foo = "bar";
+				//   const s = Symbol("s"); arr[s] = "v";
+				//   ({...arr});
+				//   // before: {} (nothing copied at all)
+				//   // Node:   {0: 1, 1: 2, 2: 3, foo: "bar"} (plus the
+				//   //         symbol, invisible to a plain {} print but
+				//   //         present - see this file's Object.assign
+				//   //         equivalent, pkg/builtins/object_init.go,
+				//   //         which this case is built to match: object
+				//   //         spread and Object.assign both implement
+				//   //         ECMAScript's CopyDataProperties abstract
+				//   //         operation, so they must copy the same set of
+				//   //         properties).
+				//
+				// Mirrors the TypeObject case just above: dense indices,
+				// then sparse indices beyond DenseLength() (paserati#176/
+				// #178 - see arraySparseIndices's own doc comment for why a
+				// naive 0..Length() loop would hang), then named (non-index)
+				// properties - accessor first since DefineAccessorProperty
+				// removes a converted key from `properties` entirely, then
+				// plain data - then symbol-keyed properties, accessor or
+				// plain, via ArrayObject's own symbol storage (see
+				// ArrayDefineOwnSymbolProperty, array_props.go).
+				arr := AsArray(sourceVal)
+				denseLen := arr.DenseLength()
+				for i := 0; i < denseLen; i++ {
+					key := strconv.Itoa(i)
+					if getter, _, enumerable, _, isAccessor := arr.GetOwnAccessor(key); isAccessor {
+						if !enumerable {
+							continue
+						}
+						var value Value
+						if getter.Type() != TypeUndefined {
+							frame.ip = ip
+							res, err := vm.Call(getter, sourceVal, nil)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+								} else {
+									vm.runtimeError("Error calling getter for index '%s': %v", key, err)
+								}
+								if !vm.unwinding {
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
+								return InterpretRuntimeError, Undefined
+							}
+							value = res
+						} else {
+							value = Undefined
+						}
+						if destVal.Type() == TypeDictObject {
+							AsDictObject(destVal).SetOwn(key, value)
+						} else {
+							AsPlainObject(destVal).SetOwn(key, value)
+						}
+						continue
+					}
+					if !arr.HasIndex(i) || !arr.IndexEnumerable(key) {
+						continue // hole - not an own property at all (paserati#300)
+					}
+					value := arr.Get(i)
+					if destVal.Type() == TypeDictObject {
+						AsDictObject(destVal).SetOwn(key, value)
+					} else {
+						AsPlainObject(destVal).SetOwn(key, value)
+					}
+				}
+				for _, idx := range ArraySparseIndices(arr, true) {
+					key := strconv.Itoa(idx)
+					var value Value
+					if getter, _, _, _, isAccessor := arr.GetOwnAccessor(key); isAccessor {
+						if getter.Type() != TypeUndefined {
+							frame.ip = ip
+							res, err := vm.Call(getter, sourceVal, nil)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+								} else {
+									vm.runtimeError("Error calling getter for index '%s': %v", key, err)
+								}
+								if !vm.unwinding {
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
+								return InterpretRuntimeError, Undefined
+							}
+							value = res
+						} else {
+							value = Undefined
+						}
+					} else if v, ok := arr.GetOwn(key); ok {
+						value = v
+					}
+					if destVal.Type() == TypeDictObject {
+						AsDictObject(destVal).SetOwn(key, value)
+					} else {
+						AsPlainObject(destVal).SetOwn(key, value)
+					}
+				}
+				for _, name := range arr.OwnNamedKeys() {
+					// tryParseArrayIndex, not LooksLikeArrayIndex: the latter has
+					// no upper bound, so an out-of-range numeric key like
+					// "4294967295" would look like an index here and get
+					// skipped, while the dense/sparse loops above (which use
+					// tryParseArrayIndex, via arraySparseIndices) would also
+					// reject it as too big to be an index - leaving it matched
+					// by neither loop and silently dropped. Both filters must
+					// use the same predicate so they partition the key space
+					// exactly.
+					if _, isIndex := tryParseArrayIndex(name); isIndex {
+						continue // an index accessor - already handled above
+					}
+					getter, _, enumerable, _, isAccessor := arr.GetOwnAccessor(name)
+					if !isAccessor {
+						// A named data property, e.g. `arr.foo = "bar"`.
+						if value, enumerable, ok := arr.GetNamedPropertyDescriptor(name); ok && enumerable {
+							if destVal.Type() == TypeDictObject {
+								AsDictObject(destVal).SetOwn(name, value)
+							} else {
+								AsPlainObject(destVal).SetOwn(name, value)
+							}
+						}
+						continue
+					}
+					if !enumerable {
+						continue
+					}
+					var value Value
+					if getter.Type() != TypeUndefined {
+						frame.ip = ip
+						res, err := vm.Call(getter, sourceVal, nil)
+						if err != nil {
+							if ee, ok := err.(ExceptionError); ok {
+								vm.throwException(ee.GetExceptionValue())
+							} else {
+								vm.runtimeError("Error calling getter for property '%s': %v", name, err)
+							}
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								registers = frame.registers
+								ip = frame.ip
+								goto reloadFrame
+							}
+							return InterpretRuntimeError, Undefined
+						}
+						value = res
+					} else {
+						value = Undefined
+					}
+					if destVal.Type() == TypeDictObject {
+						AsDictObject(destVal).SetOwn(name, value)
+					} else {
+						AsPlainObject(destVal).SetOwn(name, value)
+					}
+				}
+				for _, sym := range arr.OwnSymbolKeys() {
+					symKey := NewSymbolKey(sym)
+					symObj := sym.AsSymbolObject()
+					if getter, _, enumerable, _, isAccessor := arr.GetOwnSymbolAccessor(symObj); isAccessor {
+						if !enumerable {
+							continue
+						}
+						var value Value
+						if getter.Type() != TypeUndefined {
+							frame.ip = ip
+							res, err := vm.Call(getter, sourceVal, nil)
+							if err != nil {
+								if ee, ok := err.(ExceptionError); ok {
+									vm.throwException(ee.GetExceptionValue())
+								} else {
+									vm.runtimeError("Error calling getter for symbol property: %v", err)
+								}
+								if !vm.unwinding {
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									registers = frame.registers
+									ip = frame.ip
+									goto reloadFrame
+								}
+								return InterpretRuntimeError, Undefined
+							}
+							value = res
+						} else {
+							value = Undefined
+						}
+						if destVal.Type() == TypeObject {
+							destObj := AsPlainObject(destVal)
+							w, e, c := true, true, true
+							destObj.DefineOwnPropertyByKey(symKey, value, &w, &e, &c)
+						}
+					} else if value, desc, ok := arr.GetSymbolPropertyDescriptor(symObj); ok && desc.Enumerable {
+						if destVal.Type() == TypeObject {
+							destObj := AsPlainObject(destVal)
+							w, e, c := true, true, true
+							destObj.DefineOwnPropertyByKey(symKey, value, &w, &e, &c)
 						}
 					}
 					// DictObject doesn't support symbol keys, so skip for DictObject destination
@@ -8294,7 +10468,7 @@ startExecution:
 			// This must happen BEFORE we call ToPrimitive on right operand
 			if leftPrim.IsSymbol() {
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8322,7 +10496,7 @@ startExecution:
 			// Check if right is Symbol - ToNumeric(Symbol) throws TypeError
 			if rightPrim.IsSymbol() {
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8344,7 +10518,7 @@ startExecution:
 				// Both operands must be BigInt for bitwise operations
 				if (leftIsBigInt && !rightIsBigInt) || (!leftIsBigInt && rightIsBigInt) {
 					vm.ThrowTypeError("Cannot mix BigInt and other types")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8360,7 +10534,7 @@ startExecution:
 				// Unsigned right shift (>>>) with BigInt is not allowed
 				if opcode == OpUnsignedShiftRight {
 					vm.ThrowTypeError("BigInt does not support unsigned right shift")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8468,7 +10642,7 @@ startExecution:
 			// This must happen BEFORE we call ToPrimitive on right operand
 			if leftPrim.IsSymbol() {
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8496,7 +10670,7 @@ startExecution:
 			// Check if right is Symbol - ToNumeric(Symbol) throws TypeError
 			if rightPrim.IsSymbol() {
 				vm.ThrowTypeError("Cannot convert a Symbol value to a number")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8520,7 +10694,7 @@ startExecution:
 				// BigInt exponentiation requires non-negative exponent
 				if rightBig.Sign() < 0 {
 					vm.ThrowRangeError("Exponent must be positive")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8535,7 +10709,7 @@ startExecution:
 				// Check if exponent is too large to fit in int
 				if !rightBig.IsInt64() {
 					vm.ThrowRangeError("BigInt exponent too large")
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8553,7 +10727,7 @@ startExecution:
 			} else if leftIsBigInt || rightIsBigInt {
 				// Cannot mix BigInt and non-BigInt
 				vm.ThrowTypeError("Cannot mix BigInt and other types, use explicit conversions")
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8673,7 +10847,7 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private field name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			fieldName := AsString(nameVal)
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
 
 			objVal := registers[objReg]
 
@@ -8687,7 +10861,7 @@ startExecution:
 				if fn.Properties == nil {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot read private member #%s from an object whose class did not declare it", fieldName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8710,7 +10884,7 @@ startExecution:
 				} else {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot read private member #%s from an object whose class did not declare it", fieldName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8722,10 +10896,14 @@ startExecution:
 					ip = frame.ip
 					continue
 				}
+			} else if props := privateElements(objVal, false); props != nil {
+				// Instances of `class S extends Array/Map/Set {}` (see
+				// paserati#478) store private members in this side table.
+				obj = props
 			} else {
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot read private member #%s from an object whose class did not declare it", fieldName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8747,7 +10925,7 @@ startExecution:
 				if !exists || getter.IsUndefined() {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot read private member #%s from an object whose class did not declare it", fieldName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8772,7 +10950,7 @@ startExecution:
 				if !exists {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot read private member #%s from an object whose class did not declare it", fieldName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8800,7 +10978,7 @@ startExecution:
 				// Similar to OpThrow: check if unwinding or if handler was found
 				if vm.unwinding {
 					// No handler found or hit direct call boundary, continue unwinding
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					continue
@@ -8831,7 +11009,7 @@ startExecution:
 				// Similar to OpThrow: check if unwinding or if handler was found
 				if vm.unwinding {
 					// No handler found or hit direct call boundary, continue unwinding
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					continue
@@ -8869,7 +11047,7 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private field name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			fieldName := AsString(nameVal)
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
 
 			objVal := registers[objReg]
 
@@ -8882,7 +11060,7 @@ startExecution:
 				fn := objVal.AsFunction()
 				if fn.Properties == nil {
 					// Create Properties object if it doesn't exist
-					fn.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					fn.Properties = newPropertiesTable()
 				}
 				obj = fn.Properties
 			} else if objVal.Type() == TypeClosure {
@@ -8890,9 +11068,12 @@ startExecution:
 				cl := objVal.AsClosure()
 				if cl.Properties == nil {
 					// Create Properties object if it doesn't exist
-					cl.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					cl.Properties = newPropertiesTable()
 				}
 				obj = cl.Properties
+			} else if props := privateElements(objVal, true); props != nil {
+				// See paserati#478: Array/Map/Set subclass instances.
+				obj = props
 			} else {
 				frame.ip = ip
 				status := vm.runtimeError("Cannot set private field '%s' of %s", fieldName, objVal.TypeName())
@@ -8903,7 +11084,7 @@ startExecution:
 			if obj.IsPrivateMethod(fieldName) {
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot assign to private method '#%s'", fieldName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -8921,7 +11102,7 @@ startExecution:
 				if !exists || setter.IsUndefined() {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read-only private accessor '#%s'", fieldName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8941,18 +11122,18 @@ startExecution:
 					return InterpretRuntimeError, Undefined
 				}
 			} else {
-				// Regular private data field - set it (this also handles initial field creation)
-				// ECMAScript spec PrivateFieldAdd: If O.[[Extensible]] is false, throw a TypeError
-				// This only applies when ADDING a new field, not when updating an existing one
-				if !obj.HasPrivateField(fieldName) && !obj.IsExtensible() {
-					// Extract display name without brand prefix for error message
+				// Regular private data field assignment (PrivateFieldSet):
+				// the field must already exist on this exact object - assignment
+				// never implicitly creates a private field. If it's missing, the
+				// object's class simply never declared this private name on it.
+				if !obj.HasPrivateField(fieldName) {
 					displayName := fieldName
 					if colonIdx := strings.Index(fieldName, ":"); colonIdx >= 0 {
-						displayName = fieldName[colonIdx+1:]
+						displayName = privateDisplayName(fieldName[colonIdx+1:])
 					}
 					frame.ip = ip
-					vm.ThrowTypeError(fmt.Sprintf("Cannot add private field #%s to a non-extensible object", displayName))
-					if vm.frameCount == 0 {
+					vm.ThrowTypeError(fmt.Sprintf("Cannot write private member #%s to an object whose class did not declare it", displayName))
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -8966,6 +11147,102 @@ startExecution:
 				}
 				obj.SetPrivateField(fieldName, registers[valReg])
 			}
+
+		case OpDefinePrivateField:
+			// Private field initialization (PrivateFieldAdd): Rx.#field = Ry
+			// Used only for the initial definition of a private field (class field
+			// initializers). Throws TypeError if the field already exists on the
+			// object (e.g. a base constructor returned a pre-existing instance) or
+			// if the object is non-extensible.
+			objReg := code[ip]
+			valReg := code[ip+1]
+			nameConstIdxHi := code[ip+2]
+			nameConstIdxLo := code[ip+3]
+			nameConstIdx := uint16(nameConstIdxHi)<<8 | uint16(nameConstIdxLo)
+			ip += 4
+
+			if int(nameConstIdx) >= len(constants) {
+				frame.ip = ip
+				status := vm.runtimeError("Invalid constant index %d for private field name.", nameConstIdx)
+				return status, Undefined
+			}
+			nameVal := constants[nameConstIdx]
+			if !IsString(nameVal) {
+				frame.ip = ip
+				status := vm.runtimeError("Internal Error: Private field name constant %d is not a string.", nameConstIdx)
+				return status, Undefined
+			}
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
+
+			objVal := registers[objReg]
+
+			var obj *PlainObject
+			if objVal.Type() == TypeObject {
+				obj = objVal.AsPlainObject()
+			} else if objVal.Type() == TypeFunction {
+				fn := objVal.AsFunction()
+				if fn.Properties == nil {
+					fn.Properties = newPropertiesTable()
+				}
+				obj = fn.Properties
+			} else if objVal.Type() == TypeClosure {
+				cl := objVal.AsClosure()
+				if cl.Properties == nil {
+					cl.Properties = newPropertiesTable()
+				}
+				obj = cl.Properties
+			} else if props := privateElements(objVal, true); props != nil {
+				// Instances of `class S extends Array/Map/Set {}` are the VM's
+				// dedicated ArrayObject/MapObject/SetObject, not PlainObject -
+				// private-member storage for those lives in this side table
+				// instead (see properties_table.go). See paserati#478.
+				obj = props
+			} else {
+				frame.ip = ip
+				status := vm.runtimeError("Cannot add private field '%s' of %s", fieldName, objVal.TypeName())
+				return status, Undefined
+			}
+
+			displayName := fieldName
+			if colonIdx := strings.Index(fieldName, ":"); colonIdx >= 0 {
+				displayName = privateDisplayName(fieldName[colonIdx+1:])
+			}
+
+			// PrivateFieldAdd: throw if the entry already exists on this object.
+			if obj.HasPrivateField(fieldName) || obj.IsPrivateMethod(fieldName) || obj.IsPrivateAccessor(fieldName) {
+				frame.ip = ip
+				vm.ThrowTypeError(fmt.Sprintf("Cannot add private member #%s, already exists on the object", displayName))
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
+			}
+
+			// PrivateFieldAdd: throw if the object is non-extensible.
+			if !obj.IsExtensible() {
+				frame.ip = ip
+				vm.ThrowTypeError(fmt.Sprintf("Cannot add private field #%s to a non-extensible object", displayName))
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
+			}
+
+			obj.SetPrivateField(fieldName, registers[valReg])
 
 		case OpCallPrivateSetter:
 			// Call a private setter - throws TypeError if the setter doesn't exist
@@ -8989,11 +11266,11 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private setter name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			fieldName := AsString(nameVal)
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
 			// Extract the display name (remove brand prefix like "1:fieldName" -> "fieldName")
 			displayName := fieldName
 			if colonIdx := strings.Index(fieldName, ":"); colonIdx >= 0 {
-				displayName = fieldName[colonIdx+1:]
+				displayName = privateDisplayName(fieldName[colonIdx+1:])
 			}
 
 			objVal := registers[objReg]
@@ -9005,19 +11282,22 @@ startExecution:
 			} else if objVal.Type() == TypeFunction {
 				fn := objVal.AsFunction()
 				if fn.Properties == nil {
-					fn.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					fn.Properties = newPropertiesTable()
 				}
 				obj = fn.Properties
 			} else if objVal.Type() == TypeClosure {
 				cl := objVal.AsClosure()
 				if cl.Properties == nil {
-					cl.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					cl.Properties = newPropertiesTable()
 				}
 				obj = cl.Properties
+			} else if props := privateElements(objVal, true); props != nil {
+				// See paserati#478: Array/Map/Set subclass instances.
+				obj = props
 			} else {
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot write private member #%s from an object whose class did not declare it", displayName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9036,7 +11316,7 @@ startExecution:
 				if !exists || setter.IsUndefined() {
 					frame.ip = ip
 					vm.ThrowTypeError(fmt.Sprintf("Cannot write private member #%s from an object whose class did not declare it", displayName))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -9059,7 +11339,7 @@ startExecution:
 				// Object doesn't have this setter - throw TypeError
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot write private member #%s from an object whose class did not declare it", displayName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9093,7 +11373,7 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private method name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			methodName := AsString(nameVal)
+			methodName := vm.resolvePrivateKey(closure, AsString(nameVal))
 
 			objVal := registers[objReg]
 
@@ -9105,20 +11385,47 @@ startExecution:
 				// Static private methods are stored on the constructor's Properties object
 				fn := objVal.AsFunction()
 				if fn.Properties == nil {
-					fn.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					fn.Properties = newPropertiesTable()
 				}
 				obj = fn.Properties
 			} else if objVal.Type() == TypeClosure {
 				// Static private methods on closures (class constructors)
 				closure := objVal.AsClosure()
 				if closure.Properties == nil {
-					closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					closure.Properties = newPropertiesTable()
 				}
 				obj = closure.Properties
+			} else if props := privateElements(objVal, true); props != nil {
+				// See paserati#478: Array/Map/Set subclass instances.
+				obj = props
 			} else {
 				frame.ip = ip
 				status := vm.runtimeError("Cannot set private method '%s' of %s", methodName, objVal.TypeName())
 				return status, Undefined
+			}
+
+			// ECMAScript spec PrivateMethodOrAccessorAdd: throw a TypeError if this
+			// object already has an entry for this private name (e.g. a base
+			// constructor returned a pre-existing instance, and construction runs
+			// a second time).
+			if obj.IsPrivateMethod(methodName) || obj.IsPrivateAccessor(methodName) || obj.HasPrivateField(methodName) {
+				displayName := methodName
+				if colonIdx := strings.Index(methodName, ":"); colonIdx >= 0 {
+					displayName = methodName[colonIdx+1:]
+				}
+				frame.ip = ip
+				vm.ThrowTypeError(fmt.Sprintf("Cannot add private member #%s, already exists on the object", displayName))
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
 			}
 
 			// ECMAScript spec PrivateFieldAdd: If O.[[Extensible]] is false, throw a TypeError
@@ -9131,7 +11438,7 @@ startExecution:
 				}
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot add private method #%s to a non-extensible object", displayName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9168,15 +11475,19 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private field name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			fieldName := AsString(nameVal)
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
 
 			objVal := registers[objReg]
 
-			// Per ECMAScript: #field in obj throws TypeError if obj is not an object
-			if objVal.Type() != TypeObject && objVal.Type() != TypeFunction {
+			// Per ECMAScript: #field in obj throws TypeError if obj is not an object.
+			// Array/Map/Set/etc. subclass instances (paserati#478) are objects too,
+			// even though the VM represents them with a dedicated Go type rather
+			// than TypeObject - OwnPropertiesTable below recognizes exactly the
+			// same set of kinds that can hold a private member.
+			if objVal.Type() != TypeObject && objVal.Type() != TypeFunction && objVal.Type() != TypeClosure && privateElements(objVal, false) == nil {
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot use 'in' operator to search for '#%s' in %s", fieldName, objVal.TypeName()))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9205,6 +11516,8 @@ startExecution:
 				if closure.Properties != nil {
 					obj = closure.Properties
 				}
+			} else {
+				obj = privateElements(objVal, false)
 			}
 
 			// Check for private field, method, or accessor
@@ -9249,7 +11562,7 @@ startExecution:
 				status := vm.runtimeError("Internal Error: Private accessor name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
-			fieldName := AsString(nameVal)
+			fieldName := vm.resolvePrivateKey(closure, AsString(nameVal))
 
 			objVal := registers[objReg]
 			getterVal := registers[getterReg]
@@ -9262,19 +11575,44 @@ startExecution:
 			} else if objVal.Type() == TypeFunction {
 				fn := objVal.AsFunction()
 				if fn.Properties == nil {
-					fn.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					fn.Properties = newPropertiesTable()
 				}
 				obj = fn.Properties
 			} else if objVal.Type() == TypeClosure {
 				closure := objVal.AsClosure()
 				if closure.Properties == nil {
-					closure.Properties = &PlainObject{prototype: Undefined, shape: RootShape}
+					closure.Properties = newPropertiesTable()
 				}
 				obj = closure.Properties
+			} else if props := privateElements(objVal, true); props != nil {
+				// See paserati#478: Array/Map/Set subclass instances.
+				obj = props
 			} else {
 				frame.ip = ip
 				status := vm.runtimeError("Cannot set private accessor '%s' on %s", fieldName, objVal.TypeName())
 				return status, Undefined
+			}
+
+			// ECMAScript spec PrivateMethodOrAccessorAdd: throw a TypeError if this
+			// object already has an entry for this private name.
+			if obj.IsPrivateMethod(fieldName) || obj.IsPrivateAccessor(fieldName) || obj.HasPrivateField(fieldName) {
+				displayName := fieldName
+				if colonIdx := strings.Index(fieldName, ":"); colonIdx >= 0 {
+					displayName = privateDisplayName(fieldName[colonIdx+1:])
+				}
+				frame.ip = ip
+				vm.ThrowTypeError(fmt.Sprintf("Cannot add private member #%s, already exists on the object", displayName))
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
 			}
 
 			// ECMAScript spec PrivateFieldAdd: If O.[[Extensible]] is false, throw a TypeError
@@ -9283,11 +11621,11 @@ startExecution:
 				// Extract display name without brand prefix for error message
 				displayName := fieldName
 				if colonIdx := strings.Index(fieldName, ":"); colonIdx >= 0 {
-					displayName = fieldName[colonIdx+1:]
+					displayName = privateDisplayName(fieldName[colonIdx+1:])
 				}
 				frame.ip = ip
 				vm.ThrowTypeError(fmt.Sprintf("Cannot add private accessor #%s to a non-extensible object", displayName))
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9322,6 +11660,10 @@ startExecution:
 			status, value := vm.handleOpDefineMethodComputed(code, &ip, registers)
 			if status != InterpretOK {
 				return status, value
+			}
+			if vm.handlerFound {
+				vm.handlerFound = false
+				goto reloadFrame
 			}
 
 		case OpDefineMethodComputedEnumerable:
@@ -9467,20 +11809,20 @@ startExecution:
 						} else {
 							// Fallback plain object if calling Error failed
 							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-							errObj.SetOwn("name", NewString("Error"))
-							errObj.SetOwn("message", NewString(err.Error()))
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 							excVal = NewValueFromPlainObject(errObj)
 						}
 					} else {
 						// Fallback if Error is unavailable
 						errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-						errObj.SetOwn("name", NewString("Error"))
-						errObj.SetOwn("message", NewString(err.Error()))
+						errObj.SetOwnNonEnumerable("name", NewString("Error"))
+						errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
 						excVal = NewValueFromPlainObject(errObj)
 					}
 				}
 				vm.throwException(excVal)
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9499,7 +11841,7 @@ startExecution:
 					fmt.Printf("[DEBUG vm.go] OpCallMethod: Exception thrown during call, unwinding=%v, crossedNative=%v\n", vm.unwinding, vm.unwindingCrossedNative)
 				}
 				// If we hit an isDirectCall boundary, return to let native code handle it
-				if vm.unwindingCrossedNative {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				// Reload frame state and continue unwinding
@@ -9531,7 +11873,7 @@ startExecution:
 					fmt.Printf("[DEBUG vm.go] OpCallMethod: Frame was popped (was %d, now %d), exception handled in outer frame\n",
 						frameCountBeforeCall, vm.frameCount)
 				}
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -9621,6 +11963,17 @@ startExecution:
 			if !constructorVal.IsCallable() {
 				frame.ip = callerIP
 				vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -9628,16 +11981,38 @@ startExecution:
 			// Arrow functions, async functions (non-generator), and plain generators cannot be constructors
 			if constructorVal.Type() == TypeFunction {
 				fn := AsFunction(constructorVal)
-				if fn.IsArrowFunction || (fn.IsAsync && !fn.IsGenerator) {
+				if !fn.hasConstruct() {
 					frame.ip = callerIP
-					vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+					vm.ThrowTypeError(fn.notConstructorMessage(constructorVal.TypeName()))
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 			} else if constructorVal.Type() == TypeClosure {
 				cl := AsClosure(constructorVal)
-				if cl.Fn.IsArrowFunction || (cl.Fn.IsAsync && !cl.Fn.IsGenerator) {
+				if !cl.Fn.hasConstruct() {
 					frame.ip = callerIP
-					vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", constructorVal.TypeName()))
+					vm.ThrowTypeError(cl.Fn.notConstructorMessage(constructorVal.TypeName()))
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 			}
@@ -9662,15 +12037,12 @@ startExecution:
 					return InterpretRuntimeError, Undefined
 				}
 
-				// Check for construct trap (handler can be PlainObject or DictObject)
-				var constructTrap Value
-				var hasConstructTrap bool
-				switch proxy.Handler().Type() {
-				case TypeObject:
-					constructTrap, hasConstructTrap = proxy.Handler().AsPlainObject().GetOwn("construct")
-				case TypeDictObject:
-					constructTrap, hasConstructTrap = proxy.Handler().AsDictObject().GetOwn("construct")
-				}
+				// Check for construct trap. GetMethod(handler, "construct")
+				// per spec: an inherited trap counts, not just an own one -
+				// proxyGetTrap (not a bare
+				// proxy.Handler().AsPlainObject().GetOwn("construct")) for
+				// the same reason documented on its own definition.
+				constructTrap, hasConstructTrap := proxyGetTrap(proxy.Handler(), "construct")
 
 				if hasConstructTrap && constructTrap.Type() != TypeUndefined && constructTrap.Type() != TypeNull {
 					// Validate trap is callable
@@ -9719,11 +12091,22 @@ startExecution:
 						} else {
 							vm.runtimeError("%s", err.Error())
 						}
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 
 					// Result must be an object
-					if !result.IsObject() {
+					if !result.IsObject() && !result.IsCallable() {
 						frame.ip = callerIP
 						vm.ThrowTypeError("'construct' on proxy: trap result must be an object")
 						if !vm.unwinding {
@@ -9743,6 +12126,41 @@ startExecution:
 					// Store result in destination register
 					callerRegisters[destReg] = result
 					continue // Continue with next instruction
+				}
+
+				// No construct trap and the target is itself a proxy: its
+				// [[Construct]] (with newTarget = this proxy) does the rest.
+				if proxy.Target().Type() == TypeProxy {
+					args := make([]Value, argCount)
+					for i := 0; i < argCount; i++ {
+						if int(constructorReg+1)+i < len(callerRegisters) {
+							args[i] = callerRegisters[constructorReg+1+byte(i)]
+						} else {
+							args[i] = Undefined
+						}
+					}
+					result, err := vm.ConstructWithNewTarget(proxy.Target(), args, constructorVal)
+					if err != nil {
+						frame.ip = callerIP
+						if ee, ok := err.(ExceptionError); ok {
+							vm.throwException(ee.GetExceptionValue())
+						} else {
+							vm.ThrowTypeError(err.Error())
+						}
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
+					}
+					callerRegisters[destReg] = result
+					continue
 				}
 
 				// No construct trap, delegate to target
@@ -9790,12 +12208,34 @@ startExecution:
 				if constructorFunc.IsArrowFunction {
 					frame.ip = callerIP
 					vm.ThrowTypeError("Arrow functions cannot be used as constructors")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				// Check if it's a generator function - generator functions cannot be constructors
 				if constructorFunc.IsGenerator {
 					frame.ip = callerIP
 					vm.ThrowTypeError("Generator functions cannot be used as constructors")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				// Allow fewer arguments for constructors with optional parameters
@@ -9803,16 +12243,42 @@ startExecution:
 				// JavaScript allows passing more arguments than the function declares - they are
 				// simply ignored or can be accessed via the arguments object
 				// No arity checking needed for extra arguments
-				if vm.frameCount == MaxFrames {
+				if vm.frameCount >= len(vm.frames) {
 					frame.ip = callerIP
-					status := vm.runtimeError("Stack overflow during constructor call.")
-					return status, Undefined
+					// #135: a catchable RangeError, not an internal runtimeError -
+					// deep constructor recursion is a normal (if buggy) JS program
+					// state, not a VM invariant violation, so it must be
+					// try/catch-able like V8/Node's "Maximum call stack size
+					// exceeded".
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
 				}
 				requiredRegs := constructorFunc.RegisterSize
-				if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
+				if !vm.regDir.wouldFit(requiredRegs) {
 					frame.ip = callerIP
-					status := vm.runtimeError("Register stack overflow during constructor call.")
-					return status, Undefined
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
 				}
 
 				// Determine the new.target value for this constructor call
@@ -9874,11 +12340,13 @@ startExecution:
 				newFrame.closure = constructorClosure
 				newFrame.ip = 0
 				newFrame.targetRegister = destReg
-				newFrame.thisValue = newInstance         // Set the new instance as 'this' (or undefined for derived)
-				newFrame.homeObject = instancePrototype  // Set [[HomeObject]] for super property access in constructors
-				newFrame.isConstructorCall = true        // Mark this as a constructor call
-				newFrame.isDirectCall = false            // Not a direct call (normal OpNew)
-				newFrame.isSentinelFrame = false         // Clear sentinel flag when reusing frame
+				newFrame.thisValue = newInstance        // Set the new instance as 'this' (or undefined for derived)
+				newFrame.thisCell = nil                 // see this_cell.go
+				newFrame.homeObject = instancePrototype // Set [[HomeObject]] for super property access in constructors
+				newFrame.isConstructorCall = true       // Mark this as a constructor call
+				newFrame.isDirectCall = false           // Not a direct call (normal OpNew)
+				newFrame.isSentinelFrame = false        // Clear sentinel flag when reusing frame
+				newFrame.openUpvalues = nil
 				newFrame.newTargetValue = newTargetValue // Set new.target (propagated from caller or constructor)
 				newFrame.argCount = argCount             // Store actual argument count for arguments object
 				// Avoid per-call allocation: store a slice view of the caller args for OpGetArguments.
@@ -9897,9 +12365,29 @@ startExecution:
 					}
 				}
 				newFrame.argumentsObject = Undefined // Initialize to Undefined (will be created on first access)
-				newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
+				newWindow, windowStart, pushMark, pushOK := vm.regDir.push(requiredRegs)
+				if !pushOK {
+					// wouldFit already checked this above; only reachable if
+					// something between then and now consumed the space this
+					// was gated on (see wouldFit's own doc comment).
+					frame.ip = callerIP
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
+				}
+				newFrame.registers = newWindow
 				newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
-				vm.nextRegSlot += requiredRegs
+				newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+				newFrame.regWindowStart = windowStart    // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 				// Allocate spill slots if this function needs them (for register overflow)
 				if constructorFunc.Chunk.NumSpillSlots > 0 {
@@ -9908,48 +12396,16 @@ startExecution:
 					newFrame.spillSlots = nil
 				}
 
-				// Copy fixed arguments and handle rest parameters
+				// Copy fixed arguments to registers/spill slots and handle rest
+				// parameters (paserati#467: bindPositionalParams, call.go,
+				// handles a constructor whose parameters overflowed into
+				// spill slots exactly like an ordinary call would).
+				// newFrame.args (set above) is the same argCount-length view
+				// of the caller's contiguous argument registers this loop
+				// used to read positionally.
+				bindPositionalParams(constructorFunc, newFrame.args, newFrame.registers, newFrame.spillSlots)
 
-				// Copy fixed arguments (up to Arity)
-				for i := 0; i < constructorFunc.Arity; i++ {
-					if i < len(newFrame.registers) {
-						if i < argCount && argStartRegInCaller+i < len(callerRegisters) {
-							newFrame.registers[i] = callerRegisters[argStartRegInCaller+i]
-						} else {
-							newFrame.registers[i] = Undefined
-						}
-					} else {
-						vm.nextRegSlot -= requiredRegs
-						frame.ip = callerIP
-						status := vm.runtimeError("Internal Error: Argument register index out of bounds during constructor call setup.")
-						return status, Undefined
-					}
-				}
-
-				// Handle rest parameters for variadic constructors
-				if constructorFunc.Variadic {
-					extraArgCount := argCount - constructorFunc.Arity
-					var restArray Value
-
-					if extraArgCount == 0 {
-						restArray = vm.emptyRestArray
-					} else {
-						restArray = NewArray()
-						restArrayObj := restArray.AsArray()
-						for i := 0; i < extraArgCount; i++ {
-							argIndex := constructorFunc.Arity + i
-							if argIndex < argCount && argStartRegInCaller+argIndex < len(callerRegisters) {
-								restArrayObj.Append(callerRegisters[argStartRegInCaller+argIndex])
-							}
-						}
-					}
-
-					// Store rest array at the appropriate position
-					if constructorFunc.Arity < len(newFrame.registers) {
-						newFrame.registers[constructorFunc.Arity] = restArray
-					}
-				}
-
+				vm.trimFrameStacks()
 				vm.frameCount++
 
 				// Store the new instance in the caller's destination register
@@ -9974,12 +12430,34 @@ startExecution:
 				if funcToCall.IsArrowFunction {
 					frame.ip = callerIP
 					vm.ThrowTypeError("Arrow functions cannot be used as constructors")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				// Check if it's a generator function - generator functions cannot be constructors
 				if funcToCall.IsGenerator {
 					frame.ip = callerIP
 					vm.ThrowTypeError("Generator functions cannot be used as constructors")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				constructorClosure := &ClosureObject{Fn: funcToCall, Upvalues: []*Upvalue{}}
@@ -9990,16 +12468,42 @@ startExecution:
 				// JavaScript allows passing more arguments than the function declares - they are
 				// simply ignored or can be accessed via the arguments object
 				// No arity checking needed for extra arguments
-				if vm.frameCount == MaxFrames {
+				if vm.frameCount >= len(vm.frames) {
 					frame.ip = callerIP
-					status := vm.runtimeError("Stack overflow during constructor call.")
-					return status, Undefined
+					// #135: a catchable RangeError, not an internal runtimeError -
+					// deep constructor recursion is a normal (if buggy) JS program
+					// state, not a VM invariant violation, so it must be
+					// try/catch-able like V8/Node's "Maximum call stack size
+					// exceeded".
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
 				}
 				requiredRegs := constructorFunc.RegisterSize
-				if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
+				if !vm.regDir.wouldFit(requiredRegs) {
 					frame.ip = callerIP
-					status := vm.runtimeError("Register stack overflow during constructor call.")
-					return status, Undefined
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
 				}
 
 				// Determine the new.target value for this constructor call
@@ -10060,11 +12564,13 @@ startExecution:
 				newFrame.closure = constructorClosure
 				newFrame.ip = 0
 				newFrame.targetRegister = destReg
-				newFrame.thisValue = newInstance         // Set the new instance as 'this' (or undefined for derived)
-				newFrame.homeObject = instancePrototype  // Set [[HomeObject]] for super property access in constructors
-				newFrame.isConstructorCall = true        // Mark this as a constructor call
-				newFrame.isDirectCall = false            // Not a direct call (normal OpNew)
-				newFrame.isSentinelFrame = false         // Clear sentinel flag when reusing frame
+				newFrame.thisValue = newInstance        // Set the new instance as 'this' (or undefined for derived)
+				newFrame.thisCell = nil                 // see this_cell.go
+				newFrame.homeObject = instancePrototype // Set [[HomeObject]] for super property access in constructors
+				newFrame.isConstructorCall = true       // Mark this as a constructor call
+				newFrame.isDirectCall = false           // Not a direct call (normal OpNew)
+				newFrame.isSentinelFrame = false        // Clear sentinel flag when reusing frame
+				newFrame.openUpvalues = nil
 				newFrame.newTargetValue = newTargetValue // Set new.target (propagated from caller or constructor)
 				newFrame.argCount = argCount             // Store actual argument count for arguments object
 				// Avoid per-call allocation: store a slice view of the caller args for OpGetArguments.
@@ -10083,9 +12589,29 @@ startExecution:
 					}
 				}
 				newFrame.argumentsObject = Undefined // Initialize to Undefined (will be created on first access)
-				newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
+				newWindow, windowStart, pushMark, pushOK := vm.regDir.push(requiredRegs)
+				if !pushOK {
+					// wouldFit already checked this above; only reachable if
+					// something between then and now consumed the space this
+					// was gated on (see wouldFit's own doc comment).
+					frame.ip = callerIP
+					vm.ThrowRangeError("Maximum call stack size exceeded")
+					if !vm.unwinding {
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					return InterpretRuntimeError, Undefined
+				}
+				newFrame.registers = newWindow
 				newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
-				vm.nextRegSlot += requiredRegs
+				newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+				newFrame.regWindowStart = windowStart    // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 				// Allocate spill slots if this function needs them (for register overflow)
 				if constructorFunc.Chunk.NumSpillSlots > 0 {
@@ -10094,48 +12620,14 @@ startExecution:
 					newFrame.spillSlots = nil
 				}
 
-				// Copy fixed arguments and handle rest parameters
+				// Copy fixed arguments to registers/spill slots and handle rest
+				// parameters (paserati#467: bindPositionalParams, call.go).
+				// newFrame.args (set above) is the same argCount-length view
+				// of the caller's contiguous argument registers this loop
+				// used to read positionally.
+				bindPositionalParams(constructorFunc, newFrame.args, newFrame.registers, newFrame.spillSlots)
 
-				// Copy fixed arguments (up to Arity)
-				for i := 0; i < constructorFunc.Arity; i++ {
-					if i < len(newFrame.registers) {
-						if i < argCount && argStartRegInCaller+i < len(callerRegisters) {
-							newFrame.registers[i] = callerRegisters[argStartRegInCaller+i]
-						} else {
-							newFrame.registers[i] = Undefined
-						}
-					} else {
-						vm.nextRegSlot -= requiredRegs
-						frame.ip = callerIP
-						status := vm.runtimeError("Internal Error: Argument register index out of bounds during constructor call setup.")
-						return status, Undefined
-					}
-				}
-
-				// Handle rest parameters for variadic constructors
-				if constructorFunc.Variadic {
-					extraArgCount := argCount - constructorFunc.Arity
-					var restArray Value
-
-					if extraArgCount == 0 {
-						restArray = vm.emptyRestArray
-					} else {
-						restArray = NewArray()
-						restArrayObj := restArray.AsArray()
-						for i := 0; i < extraArgCount; i++ {
-							argIndex := constructorFunc.Arity + i
-							if argIndex < argCount && argStartRegInCaller+argIndex < len(callerRegisters) {
-								restArrayObj.Append(callerRegisters[argStartRegInCaller+argIndex])
-							}
-						}
-					}
-
-					// Store rest array at the appropriate position
-					if constructorFunc.Arity < len(newFrame.registers) {
-						newFrame.registers[constructorFunc.Arity] = restArray
-					}
-				}
-
+				vm.trimFrameStacks()
 				vm.frameCount++
 
 				// Store the new instance in the caller's destination register
@@ -10157,7 +12649,7 @@ startExecution:
 				if !builtin.IsConstructor {
 					frame.ip = callerIP
 					vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", builtin.Name))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -10207,7 +12699,7 @@ startExecution:
 					// Check if this is an ExceptionError (already has an exception value)
 					if ee, ok := err.(ExceptionError); ok {
 						vm.throwException(ee.GetExceptionValue())
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10237,7 +12729,7 @@ startExecution:
 						errValue = NewValueFromPlainObject(eo)
 					}
 					vm.throwException(errValue)
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -10259,6 +12751,15 @@ startExecution:
 				// Check if VM started unwinding during the native function call
 				// (e.g., ToPrimitive threw an exception but returned nil error)
 				if vm.unwinding {
+					// A native that raised through vm.ThrowTypeError (rather than
+					// returning an ExceptionError) reports "unwinding" by returning
+					// normally. If nothing caught it, handleUncaughtException has
+					// already reported it and zeroed frameCount to stop execution,
+					// so there is no frame for the loop to resume into and
+					// `continue` would decode the dead frame's bytecode (#156).
+					if vm.frameCount == 0 {
+						return InterpretRuntimeError, vm.currentException
+					}
 					continue // Let exception handling take over
 				}
 
@@ -10285,7 +12786,7 @@ startExecution:
 				if !builtinWithProps.IsConstructor {
 					frame.ip = callerIP
 					vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", builtinWithProps.Name))
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -10330,7 +12831,7 @@ startExecution:
 					// Check if this is an ExceptionError (already has an exception value)
 					if ee, ok := err.(ExceptionError); ok {
 						vm.throwException(ee.GetExceptionValue())
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10385,7 +12886,7 @@ startExecution:
 						errValue = NewValueFromPlainObject(eo)
 					}
 					vm.throwException(errValue)
-					if vm.frameCount == 0 {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
 						return InterpretRuntimeError, vm.currentException
 					}
 					frame = &vm.frames[vm.frameCount-1]
@@ -10407,6 +12908,15 @@ startExecution:
 				// Check if VM started unwinding during the native function call
 				// (e.g., ToPrimitive threw an exception but returned nil error)
 				if vm.unwinding {
+					// A native that raised through vm.ThrowTypeError (rather than
+					// returning an ExceptionError) reports "unwinding" by returning
+					// normally. If nothing caught it, handleUncaughtException has
+					// already reported it and zeroed frameCount to stop execution,
+					// so there is no frame for the loop to resume into and
+					// `continue` would decode the dead frame's bytecode (#156).
+					if vm.frameCount == 0 {
+						return InterpretRuntimeError, vm.currentException
+					}
 					continue // Let exception handling take over
 				}
 
@@ -10460,23 +12970,67 @@ startExecution:
 					if constructorFunc.IsArrowFunction {
 						frame.ip = callerIP
 						vm.ThrowTypeError("Arrow functions cannot be used as constructors")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 					if constructorFunc.IsGenerator {
 						frame.ip = callerIP
 						vm.ThrowTypeError("Generator functions cannot be used as constructors")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
-					if vm.frameCount == MaxFrames {
+					if vm.frameCount >= len(vm.frames) {
 						frame.ip = callerIP
-						status := vm.runtimeError("Stack overflow during constructor call.")
-						return status, Undefined
+						// #135: a catchable RangeError, not an internal runtimeError -
+						// see the identical comment on the other constructor-call sites.
+						vm.ThrowRangeError("Maximum call stack size exceeded")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
 					}
 					requiredRegs := constructorFunc.RegisterSize
-					if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
+					if !vm.regDir.wouldFit(requiredRegs) {
 						frame.ip = callerIP
-						status := vm.runtimeError("Register stack overflow during constructor call.")
-						return status, Undefined
+						vm.ThrowRangeError("Maximum call stack size exceeded")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
 					}
 
 					// For bound function construction, new.target is the original constructor
@@ -10501,45 +13055,67 @@ startExecution:
 					newFrame.ip = 0
 					newFrame.targetRegister = destReg
 					newFrame.thisValue = newInstance
+					newFrame.thisCell = nil // see this_cell.go
 					newFrame.homeObject = instancePrototype
 					newFrame.isConstructorCall = true
 					newFrame.isDirectCall = false
 					newFrame.isSentinelFrame = false
+					newFrame.openUpvalues = nil
 					newFrame.newTargetValue = newTargetValue
 					newFrame.argCount = finalArgCount
 					newFrame.args = finalArgs
 					newFrame.argumentsObject = Undefined
-					newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
-					vm.nextRegSlot += requiredRegs
-
-					// Copy combined args to registers
-					for i := 0; i < len(newFrame.registers); i++ {
-						if i < finalArgCount {
-							newFrame.registers[i] = finalArgs[i]
-						} else {
-							newFrame.registers[i] = Undefined
+					newWindow, windowStart, pushMark, pushOK := vm.regDir.push(requiredRegs)
+					if !pushOK {
+						// wouldFit already checked this above; see that call's comment.
+						frame.ip = callerIP
+						vm.ThrowRangeError("Maximum call stack size exceeded")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
 						}
+						return InterpretRuntimeError, Undefined
+					}
+					newFrame.registers = newWindow
+					newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
+					newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+					newFrame.regWindowStart = windowStart    // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
+
+					// Allocate spill slots if this function needs them (for
+					// register overflow - local variables, or, paserati#467,
+					// parameters). Every other frame-setup site does this;
+					// this one didn't, which meant a spill-slot-using
+					// constructor called through a bound function
+					// (`new (Ctor.bind(...))()`) got whatever stale
+					// spillSlots slice happened to be sitting in this
+					// vm.frames[N] slot from its last occupant instead of a
+					// fresh one sized for this function.
+					if constructorFunc.Chunk.NumSpillSlots > 0 {
+						newFrame.spillSlots = make([]Value, constructorFunc.Chunk.NumSpillSlots)
+					} else {
+						newFrame.spillSlots = nil
 					}
 
-					// Handle rest parameters for variadic constructors
-					if constructorFunc.Variadic && constructorFunc.Arity < len(newFrame.registers) {
-						extraArgCount := finalArgCount - constructorFunc.Arity
-						var restArray Value
-						if extraArgCount <= 0 {
-							restArray = vm.emptyRestArray
-						} else {
-							restArray = NewArray()
-							restArrayObj := restArray.AsArray()
-							for i := 0; i < extraArgCount; i++ {
-								argIndex := constructorFunc.Arity + i
-								if argIndex < finalArgCount {
-									restArrayObj.Append(finalArgs[argIndex])
-								}
-							}
-						}
-						newFrame.registers[constructorFunc.Arity] = restArray
+					// Zero out all registers first (mirrors the old
+					// full-window loop this replaces) - register-stack space
+					// is reused across frames, not zeroed per call, and
+					// bindPositionalParams below only ever touches indices
+					// belonging to a named/rest parameter.
+					for i := range newFrame.registers {
+						newFrame.registers[i] = Undefined
 					}
+					// Copy combined args to registers/spill slots and handle
+					// rest parameters (paserati#467: bindPositionalParams,
+					// call.go).
+					bindPositionalParams(constructorFunc, finalArgs, newFrame.registers, newFrame.spillSlots)
 
+					vm.trimFrameStacks()
 					vm.frameCount++
 					callerRegisters[destReg] = newInstance
 
@@ -10557,7 +13133,7 @@ startExecution:
 					if !nf.IsConstructor {
 						frame.ip = callerIP
 						vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", nf.Name))
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10584,7 +13160,7 @@ startExecution:
 						// Check if this is an ExceptionError (already has an exception value)
 						if ee, ok := err.(ExceptionError); ok {
 							vm.throwException(ee.GetExceptionValue())
-							if vm.frameCount == 0 {
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
 								return InterpretRuntimeError, vm.currentException
 							}
 							frame = &vm.frames[vm.frameCount-1]
@@ -10613,7 +13189,7 @@ startExecution:
 							errValue = NewValueFromPlainObject(eo)
 						}
 						vm.throwException(errValue)
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10626,6 +13202,12 @@ startExecution:
 						continue
 					}
 					if vm.unwinding {
+						// See #156: with no frames left there is nothing to
+						// resume into, and `continue` would run the dead frame's
+						// bytecode.
+						if vm.frameCount == 0 {
+							return InterpretRuntimeError, vm.currentException
+						}
 						continue
 					}
 					if inheritNewTarget && !newTargetForNative.Is(originalConstructor) {
@@ -10638,7 +13220,7 @@ startExecution:
 					if !nfp.IsConstructor {
 						frame.ip = callerIP
 						vm.ThrowTypeError(fmt.Sprintf("%s is not a constructor", nfp.Name))
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10664,7 +13246,7 @@ startExecution:
 					if err != nil {
 						if ee, ok := err.(ExceptionError); ok {
 							vm.throwException(ee.GetExceptionValue())
-							if vm.frameCount == 0 {
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
 								return InterpretRuntimeError, vm.currentException
 							}
 							frame = &vm.frames[vm.frameCount-1]
@@ -10693,7 +13275,7 @@ startExecution:
 							errValue = NewValueFromPlainObject(eo)
 						}
 						vm.throwException(errValue)
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10706,6 +13288,12 @@ startExecution:
 						continue
 					}
 					if vm.unwinding {
+						// See #156: with no frames left there is nothing to
+						// resume into, and `continue` would run the dead frame's
+						// bytecode.
+						if vm.frameCount == 0 {
+							return InterpretRuntimeError, vm.currentException
+						}
 						continue
 					}
 					if inheritNewTarget && !newTargetForNative.Is(originalConstructor) {
@@ -10731,7 +13319,7 @@ startExecution:
 						} else {
 							vm.runtimeError("%s", err.Error())
 						}
-						if vm.frameCount == 0 {
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
 							return InterpretRuntimeError, vm.currentException
 						}
 						frame = &vm.frames[vm.frameCount-1]
@@ -10776,8 +13364,10 @@ startExecution:
 			ip++
 
 			// Load 'this' value from current call frame context
-			// Check for TDZ: in derived constructors, 'this' is Uninitialized until super() is called
-			if frame.thisValue.typ == TypeUninitialized {
+			// Check for TDZ: in derived constructors, 'this' is Uninitialized until super() is called.
+			// currentThis re-reads the shared binding an arrow created before
+			// super() holds, so it sees a super() that has run since (paserati#520).
+			if frame.thisValue.typ == TypeUninitialized && frame.currentThis().typ == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
 				if !vm.unwinding {
@@ -10805,7 +13395,18 @@ startExecution:
 
 			// For arrow functions, check the captured this instead of frame.thisValue
 			// since arrow functions use lexical this binding
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
+			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction && frame.closure.CapturedThisCell != nil {
+				// Arrow created before super(): its `this` is the constructor's
+				// shared binding (paserati#520).
+				if !vm.bindThisFromArrowSuper(frame, frame.closure.CapturedThisCell, registers[srcReg]) {
+					frame.ip = ip
+					vm.ThrowReferenceError("super() already called")
+					if !vm.unwinding {
+						goto reloadFrame
+					}
+					return InterpretRuntimeError, Undefined
+				}
+			} else if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
 				// Arrow function: check if captured this is already initialized
 				// If CapturedThis is not Uninitialized, super() was already called in the enclosing constructor
 				if frame.closure.CapturedThis.Type() != TypeUninitialized {
@@ -10871,6 +13472,9 @@ startExecution:
 					return InterpretRuntimeError, Undefined
 				}
 				frame.thisValue = registers[srcReg]
+				if frame.thisCell != nil {
+					frame.thisCell.value = registers[srcReg]
+				}
 			}
 
 		case OpLoadNewTarget:
@@ -10880,16 +13484,7 @@ startExecution:
 			// Load 'new.target' value from current call frame context
 			// For arrow functions, use the lexically captured new.target
 			// For regular functions, use the frame's new.target if in constructor call
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				// Arrow function: use captured new.target
-				registers[destReg] = frame.closure.CapturedNewTarget
-			} else if frame.isConstructorCall {
-				// Regular function in constructor call: use frame's new.target
-				registers[destReg] = frame.newTargetValue
-			} else {
-				// Regular function not in constructor call: undefined
-				registers[destReg] = Undefined
-			}
+			registers[destReg] = frame.newTarget()
 
 		case OpLoadSuper:
 			destReg := code[ip]
@@ -10908,7 +13503,12 @@ startExecution:
 			}
 			if homeObject.Type() == TypeUndefined || homeObject.Type() == TypeNull {
 				frame.ip = ip
-				vm.runtimeError("super keyword is only valid inside methods")
+				// Reached only by eval code whose caller has no [[HomeObject]]:
+				// that early error surfaces as a catchable SyntaxError.
+				vm.ThrowSyntaxError("'super' keyword unexpected here")
+				if !vm.unwinding {
+					goto reloadFrame
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -10917,6 +13517,17 @@ startExecution:
 			if frame.isConstructorCall && frame.thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -10929,7 +13540,7 @@ startExecution:
 				// For static methods, HomeObject is the class constructor (a closure)
 				closureObj := homeObject.AsClosure()
 				if closureObj.Fn != nil {
-					superBase = closureObj.Fn.Prototype
+					superBase = closureObj.GetProto()
 				} else {
 					superBase = Null
 				}
@@ -10955,12 +13566,9 @@ startExecution:
 
 			// Get 'this' value for receiver binding
 			// For arrow functions, use the captured 'this' from lexical scope
-			var thisValue Value
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				thisValue = frame.closure.CapturedThis
-			} else {
-				thisValue = frame.thisValue
-			}
+			// An arrow's frame.thisValue is its captured `this`; currentThis
+			// also sees a super() that ran after the arrow was created (#520).
+			thisValue := frame.currentThis()
 			if debugVM {
 				fmt.Printf("[DEBUG OpGetSuper] thisValue type=%d, value=%s\n", thisValue.Type(), thisValue.Inspect())
 			}
@@ -10976,7 +13584,12 @@ startExecution:
 			}
 			if homeObject.Type() == TypeUndefined || homeObject.Type() == TypeNull {
 				frame.ip = ip
-				vm.runtimeError("super keyword is only valid inside methods")
+				// Reached only by eval code whose caller has no [[HomeObject]]:
+				// that early error surfaces as a catchable SyntaxError.
+				vm.ThrowSyntaxError("'super' keyword unexpected here")
+				if !vm.unwinding {
+					goto reloadFrame
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -10985,6 +13598,17 @@ startExecution:
 			if frame.isConstructorCall && thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11002,7 +13626,7 @@ startExecution:
 				// The super base is the closure's internal prototype (the parent class constructor)
 				closureObj := homeObject.AsClosure()
 				if closureObj.Fn != nil {
-					protoValue = closureObj.Fn.Prototype
+					protoValue = closureObj.GetProto()
 					if debugVM {
 						fmt.Printf("[DEBUG OpGetSuper] Got closure's internal prototype for static super: type=%d, value=%s\n", protoValue.Type(), protoValue.Inspect())
 					}
@@ -11020,166 +13644,26 @@ startExecution:
 			if protoValue.Type() == TypeNull || protoValue.Type() == TypeUndefined {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot read super property from " + protoValue.Type().String() + " prototype")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
-			// Get the property from the prototype, walking the prototype chain
-			if protoValue.Type() == TypeObject {
-				if debugVM {
-					fmt.Printf("[DEBUG OpGetSuper] Starting prototype chain search for property '%s'\n", propertyName)
+			// base.[[Get]](key, this) - see super_property.go.
+			if !vm.superGetInLoop(frame, ip, protoValue, keyFromString(propertyName), thisValue, &registers[destReg]) {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
 				}
-
-				// Walk the prototype chain starting from protoValue
-				currentProto := protoValue
-				found := false
-				for currentProto.Type() == TypeObject {
-					protoObj := currentProto.AsPlainObject()
-					if debugVM {
-						fmt.Printf("[DEBUG OpGetSuper] Checking prototype level for '%s'\n", propertyName)
-					}
-
-					// Check if the property is an accessor (getter/setter) at this level
-					if getter, _, _, _, ok := protoObj.GetOwnAccessor(propertyName); ok && getter.Type() != TypeUndefined {
-						if debugVM {
-							fmt.Printf("[DEBUG OpGetSuper] Found accessor for '%s'\n", propertyName)
-						}
-						// Call the getter with 'this' bound to the original object (not the prototype)
-						result, err := vm.Call(getter, thisValue, nil)
-						if err != nil {
-							frame.ip = ip
-							if ee, ok := err.(ExceptionError); ok {
-								vm.throwException(ee.GetExceptionValue())
-								if !vm.unwinding {
-									continue
-								}
-								return InterpretRuntimeError, Undefined
-							}
-							// Wrap non-exception Go error
-							var excVal Value
-							if errCtor, ok := vm.GetGlobal("Error"); ok {
-								if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-									excVal = res
-								} else {
-									eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-									eo.SetOwn("name", NewString("Error"))
-									eo.SetOwn("message", NewString(err.Error()))
-									excVal = NewValueFromPlainObject(eo)
-								}
-							} else {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-							vm.throwException(excVal)
-							if !vm.unwinding {
-								continue
-							}
-							return InterpretRuntimeError, Undefined
-						}
-						registers[destReg] = result
-						found = true
-						break
-					} else if propValue, ok := protoObj.GetOwn(propertyName); ok {
-						// Regular property (not an accessor) found at this level
-						if debugVM {
-							fmt.Printf("[DEBUG OpGetSuper] Found property '%s': type=%d, value=%s\n", propertyName, propValue.Type(), propValue.Inspect())
-						}
-						registers[destReg] = propValue
-						found = true
-						break
-					}
-
-					// Move to the next prototype in the chain
-					currentProto = protoObj.prototype
-				}
-
-				if !found {
-					// Property not found in entire prototype chain, return undefined
-					if debugVM {
-						fmt.Printf("[DEBUG OpGetSuper] Property '%s' NOT found in prototype chain, returning undefined\n", propertyName)
-					}
-					registers[destReg] = Undefined
-				}
-			} else if protoValue.Type() == TypeClosure {
-				// For static methods, the parent class is a closure
-				// Look up the property on the closure (for static methods/getters)
-				closureObj := protoValue.AsClosure()
-				found := false
-
-				// Check closure's own properties first
-				if closureObj.Properties != nil {
-					// Check for accessor property
-					if getter, _, _, _, ok := closureObj.Properties.GetOwnAccessor(propertyName); ok && getter.Type() != TypeUndefined {
-						result, err := vm.Call(getter, thisValue, nil)
-						if err != nil {
-							frame.ip = ip
-							if ee, ok := err.(ExceptionError); ok {
-								vm.throwException(ee.GetExceptionValue())
-								return InterpretRuntimeError, Undefined
-							}
-							var excVal Value
-							if errCtor, ok := vm.GetGlobal("Error"); ok {
-								if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-									excVal = res
-								}
-							}
-							if excVal.Type() == 0 {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-							vm.throwException(excVal)
-							return InterpretRuntimeError, Undefined
-						}
-						registers[destReg] = result
-						found = true
-					} else if propValue, ok := closureObj.Properties.GetOwn(propertyName); ok {
-						registers[destReg] = propValue
-						found = true
-					}
-				}
-
-				// Check function object's properties if not found
-				if !found && closureObj.Fn != nil && closureObj.Fn.Properties != nil {
-					if getter, _, _, _, ok := closureObj.Fn.Properties.GetOwnAccessor(propertyName); ok && getter.Type() != TypeUndefined {
-						result, err := vm.Call(getter, thisValue, nil)
-						if err != nil {
-							frame.ip = ip
-							if ee, ok := err.(ExceptionError); ok {
-								vm.throwException(ee.GetExceptionValue())
-								return InterpretRuntimeError, Undefined
-							}
-							var excVal Value
-							if errCtor, ok := vm.GetGlobal("Error"); ok {
-								if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-									excVal = res
-								}
-							}
-							if excVal.Type() == 0 {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-							vm.throwException(excVal)
-							return InterpretRuntimeError, Undefined
-						}
-						registers[destReg] = result
-						found = true
-					} else if propValue, ok := closureObj.Fn.Properties.GetOwn(propertyName); ok {
-						registers[destReg] = propValue
-						found = true
-					}
-				}
-
-				if !found {
-					registers[destReg] = Undefined
-				}
-			} else {
-				// Prototype is not an object or closure, return undefined
-				registers[destReg] = Undefined
+				goto reloadFrame
 			}
 
 		case OpSetSuper:
@@ -11193,12 +13677,9 @@ startExecution:
 
 			// Get 'this' value for receiver binding
 			// For arrow functions, use the captured 'this' from lexical scope
-			var thisValue Value
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				thisValue = frame.closure.CapturedThis
-			} else {
-				thisValue = frame.thisValue
-			}
+			// An arrow's frame.thisValue is its captured `this`; currentThis
+			// also sees a super() that ran after the arrow was created (#520).
+			thisValue := frame.currentThis()
 
 			// Get the home object to determine super base
 			// Per ECMAScript spec: super base = Object.getPrototypeOf([[HomeObject]])
@@ -11211,7 +13692,12 @@ startExecution:
 			}
 			if homeObject.Type() == TypeUndefined || homeObject.Type() == TypeNull {
 				frame.ip = ip
-				vm.runtimeError("super keyword is only valid inside methods")
+				// Reached only by eval code whose caller has no [[HomeObject]]:
+				// that early error surfaces as a catchable SyntaxError.
+				vm.ThrowSyntaxError("'super' keyword unexpected here")
+				if !vm.unwinding {
+					goto reloadFrame
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11219,6 +13705,17 @@ startExecution:
 			if frame.isConstructorCall && thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11239,8 +13736,8 @@ startExecution:
 				}
 			} else if homeObject.Type() == TypeClosure {
 				cl := homeObject.AsClosure()
-				if cl.Fn.Prototype.Type() != TypeNull && cl.Fn.Prototype.Type() != TypeUndefined {
-					protoValue = cl.Fn.Prototype
+				if cl.GetProto().Type() != TypeNull && cl.GetProto().Type() != TypeUndefined {
+					protoValue = cl.GetProto()
 				} else {
 					protoValue = vm.FunctionPrototype
 				}
@@ -11250,152 +13747,12 @@ startExecution:
 				return InterpretRuntimeError, Undefined
 			}
 
-			// Set the property: look up setter in protoValue, set on thisValue
-			value := registers[valueReg]
-
-			// Check if the super base has a setter for this property
-			var setter Value = Undefined
-			switch protoValue.Type() {
-			case TypeObject:
-				protoObj := protoValue.AsPlainObject()
-				if _, s, _, _, ok := protoObj.GetOwnAccessor(propertyName); ok && s.Type() != TypeUndefined {
-					setter = s
+			// base.[[Set]](key, value, this) - see super_property.go.
+			if !vm.superSetInLoop(frame, ip, protoValue, keyFromString(propertyName), thisValue, registers[valueReg]) {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
 				}
-			case TypeClosure:
-				// For closures (class constructors), check Properties
-				cl := protoValue.AsClosure()
-				if cl.Properties != nil {
-					if _, s, _, _, ok := cl.Properties.GetOwnAccessor(propertyName); ok && s.Type() != TypeUndefined {
-						setter = s
-					}
-				}
-			case TypeFunction:
-				fn := protoValue.AsFunction()
-				if fn.Properties != nil {
-					if _, s, _, _, ok := fn.Properties.GetOwnAccessor(propertyName); ok && s.Type() != TypeUndefined {
-						setter = s
-					}
-				}
-			}
-
-			// If there's a setter, call it with 'this' bound to the original object
-			if setter.Type() != TypeUndefined {
-				_, err := vm.Call(setter, thisValue, []Value{value})
-				if err != nil {
-					frame.ip = ip
-					if ee, ok := err.(ExceptionError); ok {
-						vm.throwException(ee.GetExceptionValue())
-						if !vm.unwinding {
-							continue
-						}
-						return InterpretRuntimeError, Undefined
-					}
-					// Wrap non-exception Go error
-					var excVal Value
-					if errCtor, ok := vm.GetGlobal("Error"); ok {
-						if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-							excVal = res
-						} else {
-							eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-							eo.SetOwn("name", NewString("Error"))
-							eo.SetOwn("message", NewString(err.Error()))
-							excVal = NewValueFromPlainObject(eo)
-						}
-					} else {
-						eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-						eo.SetOwn("name", NewString("Error"))
-						eo.SetOwn("message", NewString(err.Error()))
-						excVal = NewValueFromPlainObject(eo)
-					}
-					vm.throwException(excVal)
-					if !vm.unwinding {
-						continue
-					}
-					return InterpretRuntimeError, Undefined
-				}
-			} else {
-				// Regular property (not an accessor) - set it on 'this', not the prototype
-				// This is important: super.x = v should set x on 'this', not on the prototype
-				isStrict := frame.closure != nil && frame.closure.Fn != nil &&
-					frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-
-				switch thisValue.Type() {
-				case TypeObject:
-					thisObj := thisValue.AsPlainObject()
-
-					// Check if property exists and its attributes
-					propertyExists := false
-					for _, f := range thisObj.shape.fields {
-						if f.keyKind == KeyKindString && f.name == propertyName {
-							propertyExists = true
-							if !f.writable {
-								// Property is not writable - throw TypeError in strict mode
-								if isStrict {
-									frame.ip = ip
-									vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propertyName))
-									if vm.frameCount == 0 {
-										return InterpretRuntimeError, vm.currentException
-									}
-									frame = &vm.frames[vm.frameCount-1]
-									closure = frame.closure
-									function = closure.Fn
-									code = function.Chunk.Code
-									constants = function.Chunk.Constants
-									registers = frame.registers
-									ip = frame.ip
-									continue
-								}
-								// Non-strict: silently fail
-								break
-							}
-							break
-						}
-					}
-
-					// Check extensibility for new properties
-					if !propertyExists && !thisObj.IsExtensible() {
-						// Cannot add new property to non-extensible object
-						if isStrict {
-							frame.ip = ip
-							vm.ThrowTypeError(fmt.Sprintf("Cannot add property '%s', object is not extensible", propertyName))
-							if vm.frameCount == 0 {
-								return InterpretRuntimeError, vm.currentException
-							}
-							frame = &vm.frames[vm.frameCount-1]
-							closure = frame.closure
-							function = closure.Fn
-							code = function.Chunk.Code
-							constants = function.Chunk.Constants
-							registers = frame.registers
-							ip = frame.ip
-							continue
-						}
-						// Non-strict: silently fail (don't set the property)
-					} else {
-						thisObj.SetOwn(propertyName, value)
-					}
-
-				case TypeClosure:
-					// Setting property on a closure (e.g., static method on class constructor)
-					cl := thisValue.AsClosure()
-					if cl.Properties == nil {
-						cl.Properties = NewObject(Undefined).AsPlainObject()
-					}
-					cl.Properties.SetOwn(propertyName, value)
-
-				case TypeFunction:
-					// Setting property on a function
-					fn := thisValue.AsFunction()
-					if fn.Properties == nil {
-						fn.Properties = NewObject(Undefined).AsPlainObject()
-					}
-					fn.Properties.SetOwn(propertyName, value)
-
-				default:
-					frame.ip = ip
-					vm.runtimeError("Cannot set property on non-object 'this'")
-					return InterpretRuntimeError, Undefined
-				}
+				goto reloadFrame
 			}
 
 		case OpGetSuperComputed:
@@ -11406,12 +13763,9 @@ startExecution:
 
 			// Get 'this' value for receiver binding
 			// For arrow functions, use the captured 'this' from lexical scope
-			var thisValue Value
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				thisValue = frame.closure.CapturedThis
-			} else {
-				thisValue = frame.thisValue
-			}
+			// An arrow's frame.thisValue is its captured `this`; currentThis
+			// also sees a super() that ran after the arrow was created (#520).
+			thisValue := frame.currentThis()
 
 			// Get the home object to determine super base
 			// For arrow functions, use the captured [[HomeObject]] from lexical scope
@@ -11423,7 +13777,12 @@ startExecution:
 			}
 			if homeObject.Type() == TypeUndefined || homeObject.Type() == TypeNull {
 				frame.ip = ip
-				vm.runtimeError("super keyword is only valid inside methods")
+				// Reached only by eval code whose caller has no [[HomeObject]]:
+				// that early error surfaces as a catchable SyntaxError.
+				vm.ThrowSyntaxError("'super' keyword unexpected here")
+				if !vm.unwinding {
+					goto reloadFrame
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11431,6 +13790,17 @@ startExecution:
 			if frame.isConstructorCall && thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11452,8 +13822,8 @@ startExecution:
 				}
 			} else if homeObject.Type() == TypeClosure {
 				cl := homeObject.AsClosure()
-				if cl.Fn.Prototype.Type() != TypeNull && cl.Fn.Prototype.Type() != TypeUndefined {
-					protoValue = cl.Fn.Prototype
+				if cl.GetProto().Type() != TypeNull && cl.GetProto().Type() != TypeUndefined {
+					protoValue = cl.GetProto()
 				} else {
 					protoValue = vm.FunctionPrototype
 				}
@@ -11467,22 +13837,26 @@ startExecution:
 			// This happens AFTER GetSuperBase per ECMAScript spec
 			keyValue := registers[keyReg]
 			var propertyName string
+			var symKey Value // set when ToPropertyKey yields a symbol (paserati#518)
 			switch keyValue.Type() {
 			case TypeString:
 				propertyName = AsString(keyValue)
 			case TypeFloatNumber, TypeIntegerNumber:
 				propertyName = keyValue.ToString()
 			case TypeSymbol:
-				// Symbols are valid property keys - use string representation
-				propertyName = keyValue.ToString()
+				// A symbol key takes the superGetSymbol/superSetSymbol path below.
+				symKey = keyValue
 			default:
 				// For objects and other types, call ToPrimitive with "string" hint
 				if keyValue.IsObject() {
 					frame.ip = ip // Save IP before potential exception
+					vm.helperCallDepth++
 					primitiveVal := vm.toPrimitive(keyValue, "string")
-					// Check if toPrimitive threw an exception
-					if vm.currentException.Type() != TypeUndefined {
-						if vm.frameCount == 0 {
+					vm.helperCallDepth--
+					// Check if toPrimitive threw (caught or not)
+					if vm.unwinding || vm.handlerFound {
+						vm.handlerFound = false
+						if vm.unwinding && (vm.frameCount == 0 || vm.unwindingCrossedNative) {
 							return InterpretRuntimeError, vm.currentException
 						}
 						// Exception handler will handle it
@@ -11495,7 +13869,11 @@ startExecution:
 						ip = frame.ip
 						continue
 					}
-					propertyName = primitiveVal.ToString()
+					if primitiveVal.Type() == TypeSymbol {
+						symKey = primitiveVal
+					} else {
+						propertyName = primitiveVal.ToString()
+					}
 				} else {
 					propertyName = keyValue.ToString()
 				}
@@ -11505,79 +13883,32 @@ startExecution:
 			if protoValue.Type() == TypeNull || protoValue.Type() == TypeUndefined {
 				frame.ip = ip
 				vm.ThrowTypeError("Cannot read super property from " + protoValue.Type().String() + " prototype")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
-			// Look up the property in the super base
-			if protoValue.Type() == TypeObject {
-				protoObj := protoValue.AsPlainObject()
-
-				// Check if the property is an accessor (getter/setter)
-				if getter, _, _, _, ok := protoObj.GetOwnAccessor(propertyName); ok && getter.Type() != TypeUndefined {
-					// Call the getter with 'this' bound to the original object (not the prototype)
-					result, err := vm.Call(getter, thisValue, []Value{})
-					if err != nil {
-						frame.ip = ip
-						if ee, ok := err.(ExceptionError); ok {
-							vm.throwException(ee.GetExceptionValue())
-							if !vm.unwinding {
-								continue
-							}
-							return InterpretRuntimeError, Undefined
-						}
-						// Wrap non-exception Go error
-						var excVal Value
-						if errCtor, ok := vm.GetGlobal("Error"); ok {
-							if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-								excVal = res
-							} else {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-						} else {
-							eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-							eo.SetOwn("name", NewString("Error"))
-							eo.SetOwn("message", NewString(err.Error()))
-							excVal = NewValueFromPlainObject(eo)
-						}
-						vm.throwException(excVal)
-						if !vm.unwinding {
-							continue
-						}
-						return InterpretRuntimeError, Undefined
-					}
-					registers[destReg] = result
-				} else {
-					// Regular property (not an accessor) - walk the prototype chain
-					currentProto := protoValue
-					found := false
-					for currentProto.Type() == TypeObject {
-						currentObj := currentProto.AsPlainObject()
-						if propValue, exists := currentObj.GetOwn(propertyName); exists {
-							registers[destReg] = propValue
-							found = true
-							break
-						}
-						// Move to the next prototype in the chain
-						currentProto = currentObj.prototype
-					}
-					if !found {
-						registers[destReg] = Undefined
-					}
-				}
-			} else if protoValue.Type() == TypeClosure || protoValue.Type() == TypeFunction || protoValue.Type() == TypeNativeFunctionWithProps {
-				// Prototype is a callable (parent class) - look up static property using handleCallableProperty
-				if result, handled := vm.handleCallableProperty(protoValue, propertyName); handled {
-					registers[destReg] = result
-				} else {
-					registers[destReg] = Undefined
-				}
-			} else {
-				// Prototype is not an object or callable, return undefined
-				registers[destReg] = Undefined
+			superKey := keyFromString(propertyName)
+			if symKey.Type() == TypeSymbol {
+				superKey = NewSymbolKey(symKey)
 			}
+			// base.[[Get]](key, this) - see super_property.go.
+			if !vm.superGetInLoop(frame, ip, protoValue, superKey, thisValue, &registers[destReg]) {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				goto reloadFrame
+			}
+
 		case OpSetSuperComputed:
 			keyReg := code[ip]
 			ip++
@@ -11586,12 +13917,9 @@ startExecution:
 
 			// Get 'this' value for receiver binding
 			// For arrow functions, use the captured 'this' from lexical scope
-			var thisValue Value
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				thisValue = frame.closure.CapturedThis
-			} else {
-				thisValue = frame.thisValue
-			}
+			// An arrow's frame.thisValue is its captured `this`; currentThis
+			// also sees a super() that ran after the arrow was created (#520).
+			thisValue := frame.currentThis()
 
 			// Get the home object to determine super base
 			// For arrow functions, use the captured [[HomeObject]] from lexical scope
@@ -11603,7 +13931,12 @@ startExecution:
 			}
 			if homeObject.Type() == TypeUndefined || homeObject.Type() == TypeNull {
 				frame.ip = ip
-				vm.runtimeError("super keyword is only valid inside methods")
+				// Reached only by eval code whose caller has no [[HomeObject]]:
+				// that early error surfaces as a catchable SyntaxError.
+				vm.ThrowSyntaxError("'super' keyword unexpected here")
+				if !vm.unwinding {
+					goto reloadFrame
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11611,6 +13944,17 @@ startExecution:
 			if frame.isConstructorCall && thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -11632,8 +13976,8 @@ startExecution:
 				}
 			} else if homeObject.Type() == TypeClosure {
 				cl := homeObject.AsClosure()
-				if cl.Fn.Prototype.Type() != TypeNull && cl.Fn.Prototype.Type() != TypeUndefined {
-					protoValue = cl.Fn.Prototype
+				if cl.GetProto().Type() != TypeNull && cl.GetProto().Type() != TypeUndefined {
+					protoValue = cl.GetProto()
 				} else {
 					protoValue = vm.FunctionPrototype
 				}
@@ -11647,22 +13991,26 @@ startExecution:
 			// This happens AFTER GetSuperBase per ECMAScript spec
 			keyValue := registers[keyReg]
 			var propertyName string
+			var symKey Value // set when ToPropertyKey yields a symbol (paserati#518)
 			switch keyValue.Type() {
 			case TypeString:
 				propertyName = AsString(keyValue)
 			case TypeFloatNumber, TypeIntegerNumber:
 				propertyName = keyValue.ToString()
 			case TypeSymbol:
-				// Symbols are valid property keys - use string representation
-				propertyName = keyValue.ToString()
+				// A symbol key takes the superGetSymbol/superSetSymbol path below.
+				symKey = keyValue
 			default:
 				// For objects and other types, call ToPrimitive with "string" hint
 				if keyValue.IsObject() {
 					frame.ip = ip // Save IP before potential exception
+					vm.helperCallDepth++
 					primitiveVal := vm.toPrimitive(keyValue, "string")
-					// Check if toPrimitive threw an exception
-					if vm.currentException.Type() != TypeUndefined {
-						if vm.frameCount == 0 {
+					vm.helperCallDepth--
+					// Check if toPrimitive threw (caught or not)
+					if vm.unwinding || vm.handlerFound {
+						vm.handlerFound = false
+						if vm.unwinding && (vm.frameCount == 0 || vm.unwindingCrossedNative) {
 							return InterpretRuntimeError, vm.currentException
 						}
 						// Exception handler will handle it
@@ -11675,124 +14023,26 @@ startExecution:
 						ip = frame.ip
 						continue
 					}
-					propertyName = primitiveVal.ToString()
+					if primitiveVal.Type() == TypeSymbol {
+						symKey = primitiveVal
+					} else {
+						propertyName = primitiveVal.ToString()
+					}
 				} else {
 					propertyName = keyValue.ToString()
 				}
 			}
 
-			// Set the property on the prototype (or call setter if it exists)
-			if protoValue.Type() == TypeObject {
-				protoObj := protoValue.AsPlainObject()
-				value := registers[valueReg]
-
-				// Check if the property is an accessor (getter/setter)
-				if _, setter, _, _, ok := protoObj.GetOwnAccessor(propertyName); ok && setter.Type() != TypeUndefined {
-					// Call the setter with 'this' bound to the original object (not the prototype)
-					_, err := vm.Call(setter, thisValue, []Value{value})
-					if err != nil {
-						frame.ip = ip
-						if ee, ok := err.(ExceptionError); ok {
-							vm.throwException(ee.GetExceptionValue())
-							if !vm.unwinding {
-								continue
-							}
-							return InterpretRuntimeError, Undefined
-						}
-						// Wrap non-exception Go error
-						var excVal Value
-						if errCtor, ok := vm.GetGlobal("Error"); ok {
-							if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-								excVal = res
-							} else {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-						} else {
-							eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-							eo.SetOwn("name", NewString("Error"))
-							eo.SetOwn("message", NewString(err.Error()))
-							excVal = NewValueFromPlainObject(eo)
-						}
-						vm.throwException(excVal)
-						if !vm.unwinding {
-							continue
-						}
-						return InterpretRuntimeError, Undefined
-					}
-				} else {
-					// Regular property (not an accessor) - set it on 'this', not the prototype
-					// This is important: super[x] = v should set x on 'this', not on the prototype
-					if thisValue.Type() == TypeObject {
-						thisObj := thisValue.AsPlainObject()
-
-						// Check for strict mode property assignment restrictions
-						isStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-
-						// Check if property exists and its attributes
-						propertyExists := false
-						for _, f := range thisObj.shape.fields {
-							if f.keyKind == KeyKindString && f.name == propertyName {
-								propertyExists = true
-								if !f.writable {
-									// Property is not writable - throw TypeError in strict mode
-									if isStrict {
-										frame.ip = ip
-										vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propertyName))
-										if vm.frameCount == 0 {
-											return InterpretRuntimeError, vm.currentException
-										}
-										frame = &vm.frames[vm.frameCount-1]
-										closure = frame.closure
-										function = closure.Fn
-										code = function.Chunk.Code
-										constants = function.Chunk.Constants
-										registers = frame.registers
-										ip = frame.ip
-										continue
-									}
-									// Non-strict: silently fail
-									break
-								}
-								break
-							}
-						}
-
-						// Check extensibility for new properties
-						if !propertyExists && !thisObj.IsExtensible() {
-							// Cannot add new property to non-extensible object
-							if isStrict {
-								frame.ip = ip
-								vm.ThrowTypeError(fmt.Sprintf("Cannot add property '%s', object is not extensible", propertyName))
-								if vm.frameCount == 0 {
-									return InterpretRuntimeError, vm.currentException
-								}
-								frame = &vm.frames[vm.frameCount-1]
-								closure = frame.closure
-								function = closure.Fn
-								code = function.Chunk.Code
-								constants = function.Chunk.Constants
-								registers = frame.registers
-								ip = frame.ip
-								continue
-							}
-							// Non-strict: silently fail (don't set the property)
-						} else {
-							thisObj.SetOwn(propertyName, value)
-						}
-					} else {
-						frame.ip = ip
-						vm.runtimeError("Cannot set property on non-object 'this'")
-						return InterpretRuntimeError, Undefined
-					}
+			superKey := keyFromString(propertyName)
+			if symKey.Type() == TypeSymbol {
+				superKey = NewSymbolKey(symKey)
+			}
+			// base.[[Set]](key, value, this) - see super_property.go.
+			if !vm.superSetInLoop(frame, ip, protoValue, superKey, thisValue, registers[valueReg]) {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
 				}
-			} else {
-				frame.ip = ip
-				vm.runtimeError("Cannot assign super property: prototype is not an object")
-				return InterpretRuntimeError, Undefined
+				goto reloadFrame
 			}
 
 		case OpSetSuperComputedWithBase:
@@ -11808,36 +14058,61 @@ startExecution:
 
 			// Get 'this' value for receiver binding
 			// For arrow functions, use the captured 'this' from lexical scope
-			var thisValue Value
-			if frame.closure != nil && frame.closure.Fn != nil && frame.closure.Fn.IsArrowFunction {
-				thisValue = frame.closure.CapturedThis
-			} else {
-				thisValue = frame.thisValue
-			}
+			// An arrow's frame.thisValue is its captured `this`; currentThis
+			// also sees a super() that ran after the arrow was created (#520).
+			thisValue := frame.currentThis()
 
 			// Check that we're in a valid context for super property access
 			if frame.isConstructorCall && thisValue.Type() == TypeUninitialized {
 				frame.ip = ip
 				vm.ThrowReferenceError("Must call super() before accessing super properties in derived constructor")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
 			// Get the property key using ToPropertyKey (calls toString() for objects)
 			keyValue := registers[keyReg]
 			var propertyName string
+			var symKey Value // set when ToPropertyKey yields a symbol (paserati#518)
 			switch keyValue.Type() {
 			case TypeString:
 				propertyName = AsString(keyValue)
 			case TypeFloatNumber, TypeIntegerNumber:
 				propertyName = keyValue.ToString()
 			case TypeSymbol:
-				// Symbols are valid property keys - use string representation
-				propertyName = keyValue.ToString()
+				// A symbol key takes the superGetSymbol/superSetSymbol path below.
+				symKey = keyValue
 			default:
 				// For objects and other types, call ToPrimitive with "string" hint
 				if keyValue.IsObject() {
+					frame.ip = ip // Save IP before potential exception
+					vm.helperCallDepth++
 					primitiveVal := vm.toPrimitive(keyValue, "string")
-					propertyName = primitiveVal.ToString()
+					vm.helperCallDepth--
+					// A throwing toString/valueOf must reach the enclosing
+					// handler instead of running the assignment (#568).
+					if vm.unwinding || vm.handlerFound {
+						vm.handlerFound = false
+						if vm.unwinding && (vm.frameCount == 0 || vm.unwindingCrossedNative) {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
+					}
+					if primitiveVal.Type() == TypeSymbol {
+						symKey = primitiveVal
+					} else {
+						propertyName = primitiveVal.ToString()
+					}
 				} else {
 					propertyName = keyValue.ToString()
 				}
@@ -11846,117 +14121,16 @@ startExecution:
 			// Get the super base from the explicit register (captured before key evaluation)
 			protoValue := registers[baseReg]
 
-			// Set the property using the captured super base for setter lookup
-			if protoValue.Type() == TypeObject {
-				protoObj := protoValue.AsPlainObject()
-				value := registers[valueReg]
-
-				// Check if the property is an accessor (getter/setter) on the captured super base
-				if _, setter, _, _, ok := protoObj.GetOwnAccessor(propertyName); ok && setter.Type() != TypeUndefined {
-					// Call the setter with 'this' bound to the original object (not the prototype)
-					_, err := vm.Call(setter, thisValue, []Value{value})
-					if err != nil {
-						frame.ip = ip
-						if ee, ok := err.(ExceptionError); ok {
-							vm.throwException(ee.GetExceptionValue())
-							if !vm.unwinding {
-								continue
-							}
-							return InterpretRuntimeError, Undefined
-						}
-						// Wrap non-exception Go error
-						var excVal Value
-						if errCtor, ok := vm.GetGlobal("Error"); ok {
-							if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
-								excVal = res
-							} else {
-								eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-								eo.SetOwn("name", NewString("Error"))
-								eo.SetOwn("message", NewString(err.Error()))
-								excVal = NewValueFromPlainObject(eo)
-							}
-						} else {
-							eo := NewObject(vm.ErrorPrototype).AsPlainObject()
-							eo.SetOwn("name", NewString("Error"))
-							eo.SetOwn("message", NewString(err.Error()))
-							excVal = NewValueFromPlainObject(eo)
-						}
-						vm.throwException(excVal)
-						if !vm.unwinding {
-							continue
-						}
-						return InterpretRuntimeError, Undefined
-					}
-				} else {
-					// Regular property (not an accessor) - set it on 'this', not the prototype
-					if thisValue.Type() == TypeObject {
-						thisObj := thisValue.AsPlainObject()
-
-						// Check for strict mode property assignment restrictions
-						isStrict := frame.closure != nil && frame.closure.Fn != nil &&
-							frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-
-						// Check if property exists and its attributes
-						propertyExists := false
-						for _, f := range thisObj.shape.fields {
-							if f.keyKind == KeyKindString && f.name == propertyName {
-								propertyExists = true
-								if !f.writable {
-									// Property is not writable - throw TypeError in strict mode
-									if isStrict {
-										frame.ip = ip
-										vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", propertyName))
-										if vm.frameCount == 0 {
-											return InterpretRuntimeError, vm.currentException
-										}
-										frame = &vm.frames[vm.frameCount-1]
-										closure = frame.closure
-										function = closure.Fn
-										code = function.Chunk.Code
-										constants = function.Chunk.Constants
-										registers = frame.registers
-										ip = frame.ip
-										continue
-									}
-									// Non-strict: silently fail
-									break
-								}
-								break
-							}
-						}
-
-						// Check extensibility for new properties
-						if !propertyExists && !thisObj.IsExtensible() {
-							// Cannot add new property to non-extensible object
-							if isStrict {
-								frame.ip = ip
-								vm.ThrowTypeError(fmt.Sprintf("Cannot add property '%s', object is not extensible", propertyName))
-								if vm.frameCount == 0 {
-									return InterpretRuntimeError, vm.currentException
-								}
-								frame = &vm.frames[vm.frameCount-1]
-								closure = frame.closure
-								function = closure.Fn
-								code = function.Chunk.Code
-								constants = function.Chunk.Constants
-								registers = frame.registers
-								ip = frame.ip
-								continue
-							}
-							// Non-strict: silently fail (don't set the property)
-						} else {
-							thisObj.SetOwn(propertyName, value)
-						}
-					} else {
-						frame.ip = ip
-						vm.runtimeError("Cannot set property on non-object 'this'")
-						return InterpretRuntimeError, Undefined
-					}
+			superKey := keyFromString(propertyName)
+			if symKey.Type() == TypeSymbol {
+				superKey = NewSymbolKey(symKey)
+			}
+			// base.[[Set]](key, value, this) - see super_property.go.
+			if !vm.superSetInLoop(frame, ip, protoValue, superKey, thisValue, registers[valueReg]) {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
 				}
-			} else {
-				frame.ip = ip
-				vm.runtimeError("Cannot assign super property: super base is not an object")
-				return InterpretRuntimeError, Undefined
+				goto reloadFrame
 			}
 
 		case OpGetSuperConstructor:
@@ -11982,7 +14156,7 @@ startExecution:
 				// For non-arrow functions, use the function's [[Prototype]]
 				// This is what ECMAScript's GetSuperConstructor() returns
 				if currentClosure.Fn != nil {
-					registers[destReg] = currentClosure.Fn.Prototype
+					registers[destReg] = currentClosure.GetProto()
 				} else {
 					registers[destReg] = vm.FunctionPrototype
 				}
@@ -11997,10 +14171,15 @@ startExecution:
 			importMetaValue := NewDictObject(vm.ObjectPrototype)
 			importMetaObj := importMetaValue.AsDictObject()
 
-			// Set import.meta.url property to the current module path
-			// In a real environment this would be a file:// URL, but we use the module path
-			if vm.currentModulePath != "" {
-				importMetaObj.SetOwn("url", NewString(vm.currentModulePath))
+			// Set import.meta.url to a file:// URL for filesystem modules (native:// unchanged).
+			// The chunk's own module, not whichever module is running now (see
+			// Chunk.ModulePath); a function's import.meta must name its file.
+			metaModulePath := vm.currentModulePath
+			if function.Chunk.ModulePath != "" {
+				metaModulePath = function.Chunk.ModulePath
+			}
+			if url := ImportMetaURLWithBase(metaModulePath, vm.importMetaBaseDir); url != "" {
+				importMetaObj.SetOwn("url", NewString(url))
 			} else {
 				// If not in a module context, use undefined (though this shouldn't happen)
 				importMetaObj.SetOwn("url", Undefined)
@@ -12011,135 +14190,13 @@ startExecution:
 		case OpDynamicImport:
 			destReg := code[ip]
 			specifierReg := code[ip+1]
-			ip += 2
-
-			// Save current frame state
+			optionsReg := code[ip+2]
+			flags := code[ip+3]
+			ip += 4
 			frame.ip = ip
 
-			// Dynamic import MUST return a Promise per ECMAScript spec
-			// Create a Promise that will be resolved with the module namespace or rejected with an error
-			baseObj := NewObject(vm.PromisePrototype).AsPlainObject()
-			promiseObj := &PromiseObject{
-				Object:           baseObj.Object,
-				State:            PromisePending,
-				Result:           Undefined,
-				FulfillReactions: []PromiseReaction{},
-				RejectReactions:  []PromiseReaction{},
-			}
-			promiseVal := Value{typ: TypePromise, obj: unsafe.Pointer(promiseObj)}
-
-			// Get the module specifier from the register
-			// Per ECMAScript spec, import() calls ToString(specifier) which involves ToPrimitive
-			// If ToString throws (IfAbruptRejectPromise), reject the promise instead of propagating
-			specifierValue := registers[specifierReg]
-			var specifier string
-
-			// For objects, call toString() directly and handle errors
-			if specifierValue.IsObject() || specifierValue.IsCallable() {
-				var toStringMethod Value
-				if ok, _, _ := vm.opGetProp(nil, 0, &specifierValue, "toString", &toStringMethod); ok {
-					if toStringMethod.IsCallable() {
-						// Save state before calling
-						savedFrameCount := vm.frameCount
-						savedNextRegSlot := vm.nextRegSlot
-						savedUnwinding := vm.unwinding
-						savedCurrentException := vm.currentException
-
-						result, err := vm.Call(toStringMethod, specifierValue, nil)
-
-						// Check for exception
-						if err != nil || vm.unwinding {
-							// Capture the exception before resetting state
-							var exceptionVal Value
-							if vm.currentException != Null {
-								exceptionVal = vm.currentException
-							} else if ee, ok := err.(ExceptionError); ok {
-								exceptionVal = ee.GetExceptionValue()
-							} else if err != nil {
-								exceptionVal = NewString(err.Error())
-							}
-
-							// Restore state to prevent unwinding
-							vm.frameCount = savedFrameCount
-							vm.nextRegSlot = savedNextRegSlot
-							vm.unwinding = savedUnwinding
-							vm.currentException = savedCurrentException
-
-							// Reject promise with the exception
-							vm.rejectPromise(promiseObj, exceptionVal)
-							registers[destReg] = promiseVal
-							continue
-						}
-						specifier = result.ToString()
-					} else {
-						specifier = specifierValue.ToString()
-					}
-				} else {
-					specifier = specifierValue.ToString()
-				}
-			} else {
-				specifier = specifierValue.ToString()
-			}
-
-			// Execute the module using the standard module loading infrastructure
-			// This goes through the resolver chain (fs, virtual, data URLs, native modules)
-			status, _ := vm.executeModule(specifier)
-			if status != InterpretOK {
-				// Module load failed - reject the promise with the error
-				// Get error from vm.errors if available
-				var errorMsg string
-				if len(vm.errors) > 0 {
-					// Use the last error message from vm.errors
-					lastErr := vm.errors[len(vm.errors)-1]
-					errorMsg = lastErr.Error()
-					// Clear the error since we're handling it
-					vm.errors = vm.errors[:len(vm.errors)-1]
-				} else if vm.currentException != Null {
-					errorMsg = vm.currentException.ToString()
-					vm.currentException = Null
-					vm.unwinding = false
-				} else {
-					errorMsg = fmt.Sprintf("Failed to load module '%s'", specifier)
-				}
-				errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-				errObj.SetOwn("name", NewString("Error"))
-				errObj.SetOwn("message", NewString(errorMsg))
-				vm.rejectPromise(promiseObj, NewValueFromPlainObject(errObj))
-				registers[destReg] = promiseVal
-				continue
-			}
-
-			// Get the module context to access its exports
-			moduleCtx, exists := vm.moduleContexts[specifier]
-			if !exists {
-				errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-				errObj.SetOwn("name", NewString("Error"))
-				errObj.SetOwn("message", NewString(fmt.Sprintf("Module '%s' was loaded but context is missing", specifier)))
-				vm.rejectPromise(promiseObj, NewValueFromPlainObject(errObj))
-				registers[destReg] = promiseVal
-				continue
-			}
-
-			// Ensure exports are collected
-			if len(moduleCtx.exports) == 0 {
-				vm.collectModuleExports(specifier, moduleCtx)
-			}
-
-			// Create a namespace object containing all exports
-			namespaceObj := NewDictObject(vm.ObjectPrototype)
-			namespaceDict := namespaceObj.AsDictObject()
-
-			// Copy all exports into the namespace object
-			for exportName, exportValue := range moduleCtx.exports {
-				namespaceDict.SetOwn(exportName, exportValue)
-			}
-
-			// Resolve the promise with the namespace object
-			vm.resolvePromise(promiseObj, namespaceObj)
-			registers[destReg] = promiseVal
-
-			// Restore frame state
-			frame.ip = ip
+			// Dynamic import returns a promise for the module namespace.
+			registers[destReg] = vm.dynamicImport(registers[specifierReg], registers[optionsReg], flags, function.Chunk.ModulePath)
 
 		case OpGetGlobal:
 			destReg := code[ip]
@@ -12154,8 +14211,10 @@ startExecution:
 			// If not in heap, also check GlobalObject (for properties set via Object.defineProperty(this, ...))
 			if !exists && vm.GlobalObject != nil {
 				varName := vm.heap.GetNameByIndex(int(globalIdx))
-				if varName != "" && vm.GlobalObject.HasOwn(varName) {
-					// Get from GlobalObject - use GetProperty to handle getters
+				if varName != "" && vm.GlobalObject.Has(varName) {
+					// Get from GlobalObject - use GetProperty to handle getters. This also
+					// covers properties inherited via the global object's prototype chain,
+					// e.g. bare Object.prototype methods like hasOwnProperty (#246).
 					frame.ip = ip
 					vm.helperCallDepth++
 					propVal, err := vm.GetProperty(NewValueFromPlainObject(vm.GlobalObject), varName)
@@ -12191,21 +14250,6 @@ startExecution:
 				}
 				// Handler found, reload IP from frame and continue the VM loop to execute the catch block
 				goto reloadFrame
-			}
-
-			// NUCLEAR DEBUG for fnGlobalObject
-			if value.IsFunction() {
-				name := ""
-				switch value.Type() {
-				case TypeFunction:
-					name = value.AsFunction().Name
-				case TypeClosure:
-					name = value.AsClosure().Fn.Name
-				case TypeNativeFunction:
-					name = value.AsNativeFunction().Name
-				}
-				if name == "fnGlobalObject" || name == "Test262Error" {
-				}
 			}
 
 			// TDZ check: throw ReferenceError if accessing an uninitialized let/const variable
@@ -12253,20 +14297,29 @@ startExecution:
 				goto reloadFrame
 			}
 
-			// Writable check: in strict mode, throw TypeError if trying to set a non-writable global
-			// This handles cases like `Infinity = 1` which should fail for read-only globals
+			// Writable check: assignment to a non-writable global (e.g. NaN,
+			// Infinity, undefined) throws TypeError in strict mode and is a
+			// silent no-op in sloppy mode, per ECMAScript Set/PutValue
+			// semantics (real Node: `NaN = 1` leaves NaN unchanged in
+			// sloppy mode but throws under "use strict" - #440 follow-up).
 			isStrictForWritable := function != nil && function.Chunk != nil && function.Chunk.IsStrict
-			if isStrictForWritable && !vm.heap.IsWritable(int(globalIdx)) {
-				frame.ip = ip
-				varName := vm.heap.GetNameByIndex(int(globalIdx))
-				if varName == "" {
-					varName = fmt.Sprintf("<index %d>", globalIdx)
+			if !vm.heap.IsWritable(int(globalIdx)) {
+				if isStrictForWritable {
+					frame.ip = ip
+					varName := vm.heap.GetNameByIndex(int(globalIdx))
+					if varName == "" {
+						varName = fmt.Sprintf("<index %d>", globalIdx)
+					}
+					vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", varName))
+					if vm.unwinding {
+						return InterpretRuntimeError, Undefined
+					}
+					goto reloadFrame
 				}
-				vm.ThrowTypeError(fmt.Sprintf("Cannot assign to read only property '%s'", varName))
-				if vm.unwinding {
-					return InterpretRuntimeError, Undefined
-				}
-				goto reloadFrame
+				// Sloppy mode: the RHS (register srcReg) has already been
+				// evaluated, so any side effects already happened - the
+				// store itself is simply discarded.
+				continue
 			}
 
 			// Use module-scoped global table
@@ -12280,8 +14333,13 @@ startExecution:
 			if isStrict && !heapExists && vm.globalsFromGlobalObject[globalIdx] {
 				varName := vm.heap.GetNameByIndex(int(globalIdx))
 				if varName != "" && vm.GlobalObject != nil {
-					// Check if property exists on GlobalObject
-					if !vm.GlobalObject.HasOwn(varName) {
+					// Check if the binding still exists on GlobalObject. Per ECMAScript
+					// 9.1.1.2.1 HasBinding, an object environment record's binding test
+					// is [[HasProperty]] - prototype-chain inclusive, not own-properties-only -
+					// so an inherited-only binding (e.g. bare Object.prototype methods like
+					// hasOwnProperty, see #246) still counts as present here and a plain
+					// assignment should create an own property, not throw.
+					if !vm.GlobalObject.Has(varName) {
 						frame.ip = ip
 						vm.ThrowReferenceError(fmt.Sprintf("Cannot assign to deleted binding '%s' in strict mode", varName))
 						if vm.unwinding {
@@ -12309,22 +14367,12 @@ startExecution:
 				}
 			}
 
-			// NUCLEAR DEBUG for fnGlobalObject
-			if value.IsFunction() {
-				name := ""
-				switch value.Type() {
-				case TypeFunction:
-					name = value.AsFunction().Name
-				case TypeClosure:
-					name = value.AsClosure().Fn.Name
-				case TypeNativeFunction:
-					name = value.AsNativeFunction().Name
-				}
-				if name == "fnGlobalObject" || name == "Test262Error" {
-				}
-			}
-
 			vm.setGlobalInTable(globalIdx, value)
+			// A sloppy assignment to an unresolvable name creates a
+			// configurable property of the global object.
+			if !heapExists && !function.Chunk.IsModule {
+				vm.mirrorGlobalVar(int(globalIdx), vm.heap.GetNameByIndex(int(globalIdx)), true)
+			}
 
 			// Debug output (disabled)
 			// if globalIdx == 21 {
@@ -12350,6 +14398,14 @@ startExecution:
 
 			// NO TDZ check - this is the declaration initializing the variable
 			value := registers[srcReg]
+			// A `let`/`const`/`var` declaration establishes a brand new binding
+			// at this name, which fully replaces whatever was there before -
+			// including a pre-existing non-configurable built-in global (e.g.
+			// a top-level `let undefined = 42` shadowing the real, normally
+			// non-writable `undefined`, see #440 follow-up). Reset writability
+			// so later plain assignments to this slot aren't still governed by
+			// the shadowed binding's read-only flag.
+			_ = vm.heap.SetWritable(int(globalIdx), true) // globalIdx is always in range here
 			vm.setGlobalInTable(globalIdx, value)
 
 		// --- Register Spilling Support ---
@@ -12431,32 +14487,26 @@ startExecution:
 
 		case OpJumpIfNull:
 			condReg := code[ip]
-			offsetHi := code[ip+1]
-			offsetLo := code[ip+2]
-			ip += 3
+			offset := readInt32BE(code[ip+1 : ip+5])
+			ip += 5
 			if registers[condReg].Type() == TypeNull {
-				offset := int16(uint16(offsetHi)<<8 | uint16(offsetLo))
 				ip += int(offset) // Apply jump relative to IP *after* reading offset bytes
 			}
 
 		case OpJumpIfUndefined:
 			condReg := code[ip]
-			offsetHi := code[ip+1]
-			offsetLo := code[ip+2]
-			ip += 3
+			offset := readInt32BE(code[ip+1 : ip+5])
+			ip += 5
 			if registers[condReg].Type() == TypeUndefined {
-				offset := int16(uint16(offsetHi)<<8 | uint16(offsetLo))
 				ip += int(offset) // Apply jump relative to IP *after* reading offset bytes
 			}
 
 		case OpJumpIfNullish:
 			condReg := code[ip]
-			offsetHi := code[ip+1]
-			offsetLo := code[ip+2]
-			ip += 3
+			offset := readInt32BE(code[ip+1 : ip+5])
+			ip += 5
 			val := registers[condReg]
 			if val.Type() == TypeNull || val.Type() == TypeUndefined {
-				offset := int16(uint16(offsetHi)<<8 | uint16(offsetLo))
 				ip += int(offset) // Apply jump relative to IP *after* reading offset bytes
 			}
 		// --- END NEW ---
@@ -12482,6 +14532,17 @@ startExecution:
 				// Check if this is a JavaScript exception - if so, re-throw it
 				if ee, ok := err.(ExceptionError); ok {
 					vm.throwException(ee.GetExceptionValue())
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				status := vm.runtimeError("Spread call error: %s", err.Error())
@@ -12490,8 +14551,44 @@ startExecution:
 
 			shouldSwitch, err := vm.prepareCall(calleeVal, Undefined, spreadArgs, destReg, callerRegisters, callerIP)
 			if err != nil {
-				status := vm.runtimeError("%s", err.Error())
-				return status, Undefined
+				// A native callee (e.g. Function.prototype.call/apply invoked via
+				// spread) may recursively invoke a JS closure that throws; that
+				// throw comes back here as a Go error rather than being routed
+				// through vm.throwException by the nested call. Without this,
+				// the error escaped straight out of vm.run() past any enclosing
+				// try/catch (#384). Mirrors OpCallMethod's err handling below.
+				var excVal Value
+				if exceptionErr, ok := err.(ExceptionError); ok {
+					excVal = exceptionErr.GetExceptionValue()
+				} else {
+					if errCtor, ok := vm.GetGlobal("Error"); ok {
+						if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
+							excVal = res
+						} else {
+							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+							excVal = NewValueFromPlainObject(errObj)
+						}
+					} else {
+						errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+						errObj.SetOwnNonEnumerable("name", NewString("Error"))
+						errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+						excVal = NewValueFromPlainObject(errObj)
+					}
+				}
+				vm.throwException(excVal)
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
 			}
 
 			if shouldSwitch {
@@ -12503,7 +14600,7 @@ startExecution:
 					frame.registers[i] = Undefined
 				}
 				if calleeFunc.Variadic && calleeFunc.Arity < len(frame.registers) && argCount <= calleeFunc.Arity {
-					frame.registers[calleeFunc.Arity] = vm.emptyRestArray
+					frame.registers[calleeFunc.Arity] = NewArray()
 				}
 
 				// Switch to new frame
@@ -12538,6 +14635,17 @@ startExecution:
 				// Check if this is a JavaScript exception - if so, re-throw it
 				if ee, ok := err.(ExceptionError); ok {
 					vm.throwException(ee.GetExceptionValue())
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 				status := vm.runtimeError("Spread method call error: %s", err.Error())
@@ -12546,8 +14654,43 @@ startExecution:
 
 			shouldSwitch, err := vm.prepareMethodCall(calleeVal, thisVal, spreadArgs, destReg, callerRegisters, callerIP)
 			if err != nil {
-				status := vm.runtimeError("%s", err.Error())
-				return status, Undefined
+				// See the matching comment in OpSpreadCall above (#384): a native
+				// callee reached via spread (e.g. fn.call(recv, ...args)) may
+				// recursively throw from JS; route that through the exception
+				// table the same way OpCallMethod does instead of escaping past
+				// every enclosing try/catch.
+				var excVal Value
+				if exceptionErr, ok := err.(ExceptionError); ok {
+					excVal = exceptionErr.GetExceptionValue()
+				} else {
+					if errCtor, ok := vm.GetGlobal("Error"); ok {
+						if res, callErr := vm.Call(errCtor, Undefined, []Value{NewString(err.Error())}); callErr == nil {
+							excVal = res
+						} else {
+							errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+							errObj.SetOwnNonEnumerable("name", NewString("Error"))
+							errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+							excVal = NewValueFromPlainObject(errObj)
+						}
+					} else {
+						errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
+						errObj.SetOwnNonEnumerable("name", NewString("Error"))
+						errObj.SetOwnNonEnumerable("message", NewString(err.Error()))
+						excVal = NewValueFromPlainObject(errObj)
+					}
+				}
+				vm.throwException(excVal)
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
+				continue
 			}
 
 			if shouldSwitch {
@@ -12559,7 +14702,7 @@ startExecution:
 					frame.registers[i] = Undefined
 				}
 				if calleeFunc.Variadic && calleeFunc.Arity < len(frame.registers) && argCount <= calleeFunc.Arity {
-					frame.registers[calleeFunc.Arity] = vm.emptyRestArray
+					frame.registers[calleeFunc.Arity] = NewArray()
 				}
 
 				// Switch to new frame
@@ -12592,6 +14735,14 @@ startExecution:
 				// ECMAScript requires global var declarations to be enumerable properties on the global object
 				if cur == vm.GlobalObject {
 					for name, idx := range vm.heap.nameToIndex {
+						// A module-scope class's heap slot is keyed as "modulePath\x00Name"
+						// rather than its plain name, to keep same-named classes in unrelated
+						// modules from aliasing the same slot (#103). That key is an internal
+						// heap-allocator detail, never a real property name - skip it here so
+						// it can't leak into for-in enumeration of the global object.
+						if strings.Contains(name, "\x00") {
+							continue
+						}
 						// Global var declarations are enumerable
 						// Builtins are typically non-enumerable, but we include user-defined globals
 						// Check if the variable is user-defined (index >= builtinCount) AND initialized
@@ -12617,7 +14768,22 @@ startExecution:
 						seen[k] = true
 					}
 					pv := cur.GetPrototype()
-					if !pv.IsObject() {
+					// An array prototype contributes its indices and named
+					// keys; the walk then continues above it (#571).
+					if pv.Type() == TypeArray {
+						arr := pv.AsArray()
+						for _, k := range arrayForInOwnKeys(arr) {
+							if !seen[k] {
+								keys = append(keys, k)
+								seen[k] = true
+							}
+						}
+						seen["length"] = true
+						pv = vm.prototypeOf(pv)
+					}
+					if pv.Type() != TypeObject {
+						// A function, array, Map... further up the chain.
+						keys = vm.appendForInChainKeys(pv, seen, keys)
 						break
 					}
 					cur = pv.AsPlainObject()
@@ -12627,17 +14793,38 @@ startExecution:
 				keys = dict.OwnKeys()
 			case TypeArray:
 				arr := objValue.AsArray()
-				// Arrays enumerate their indices as strings
-				keys = make([]string, arr.Length())
-				for i := 0; i < arr.Length(); i++ {
-					keys[i] = strconv.Itoa(i)
-				}
+				// Arrays enumerate their indices as strings, skipping holes
+				// and any index made non-enumerable via Object.defineProperty
+				// (see ArrayDefineOwnProperty) - mirrors the TypeArguments
+				// case just below for the same reason (propertyHelper.js's
+				// for-in-based isEnumerable() check relies on this).
+				//
+				// Only the dense range is worth a per-index scan
+				// (paserati#176/#178): a huge sparse index defined past
+				// maxDenseArrayDefineIndex extends arr.Length() (the
+				// `.length` property) without growing `elements` at all, so
+				// looping to Length() here was a multi-billion-iteration
+				// hang for an array that otherwise holds a handful of
+				// elements. Bound the scan to DenseLength() instead, and
+				// separately walk whatever sparse index/accessor entries
+				// exist beyond it via arraySparseIndices (O(number of
+				// entries), not O(index value)) - ascending, per
+				// OrdinaryOwnPropertyKeys.
+				keys = arrayForInOwnKeys(arr)
 			case TypeArguments:
-				// Arguments objects enumerate their indices as strings
+				// Arguments objects enumerate their indices as strings, skipping
+				// any made non-enumerable (or deleted) via Object.defineProperty/
+				// delete - see arguments_props.go. Consulting ArgumentsOwnProperty
+				// per index (rather than assuming the CreateMappedArgumentsObject
+				// default of enumerable:true) is what verifyProperty's for-in-based
+				// isEnumerable() check in propertyHelper.js relies on.
+				// Named properties are included too, in creation order
+				// (paserati#535).
 				argsObj := objValue.AsArguments()
-				keys = make([]string, argsObj.length)
-				for i := 0; i < argsObj.length; i++ {
-					keys[i] = strconv.Itoa(i)
+				for _, key := range argsObj.OwnKeys() {
+					if own := argsObj.ArgumentsOwnProperty(key); own.Exists && own.Enumerable {
+						keys = append(keys, key)
+					}
 				}
 			case TypeFunction:
 				// Enumerate own enumerable properties on the function's Properties object
@@ -12683,9 +14870,136 @@ startExecution:
 						cur = pv.AsPlainObject()
 					}
 				}
+			case TypeBoundFunction:
+				// Enumerate own enumerable properties on the bound function's
+				// Properties object - this case was missing entirely, so
+				// `for (k in boundFn)` came back with nothing even after
+				// `boundFn.x = 1` (paserati#254), unlike the identical
+				// TypeFunction/TypeClosure cases just above.
+				bf := objValue.AsBoundFunction()
+				if bf.Properties != nil {
+					seen := make(map[string]bool)
+					cur := bf.Properties
+					for cur != nil {
+						for _, k := range cur.OwnKeys() {
+							if !seen[k] {
+								keys = append(keys, k)
+							}
+						}
+						for _, k := range cur.OwnPropertyNames() {
+							seen[k] = true
+						}
+						pv := cur.GetPrototype()
+						if !pv.IsObject() {
+							break
+						}
+						cur = pv.AsPlainObject()
+					}
+				}
+			case TypeRegExp:
+				// Enumerate own enumerable properties on the RegExp's side
+				// table (OwnPropertiesTable, pkg/vm/properties_table.go -
+				// the same lazily-allocated PlainObject Function/Closure/
+				// Map/Set/Promise use) - mirrors the identical TypeFunction/
+				// TypeClosure/TypeBoundFunction cases above. This case was
+				// missing entirely, so `for (k in regex)` came back with
+				// nothing even after `regex.x = 1`. "lastIndex" never
+				// appears here: it's a real Go field on RegExpObject, not a
+				// side-table entry, and it's {enumerable: false} in any
+				// case (see reflectDeleteProperty's TypeRegExp case and
+				// Object.getOwnPropertyDescriptor's TypeRegExp handling,
+				// both in pkg/builtins). Nothing from RegExp.prototype
+				// surfaces either - its own methods are all non-enumerable,
+				// same as Function.prototype's for the cases above. The
+				// `cur.GetPrototype()` walk below only *looks* like it
+				// continues into the real prototype chain: a side table's
+				// own prototype field is always Undefined (see
+				// newPropertiesTable's doc comment), so the loop never
+				// actually advances past the table itself - an enumerable
+				// property defined directly on a RegExp subclass's
+				// prototype (rather than RegExp.prototype, which has none)
+				// is therefore not enumerated, same pre-existing structural
+				// gap the TypeFunction/TypeClosure/TypeBoundFunction cases
+				// above already have for a subclassed callable.
+				regexObj := objValue.AsRegExpObject()
+				if regexObj != nil && regexObj.Properties != nil {
+					seen := make(map[string]bool)
+					cur := regexObj.Properties
+					for cur != nil {
+						for _, k := range cur.OwnKeys() {
+							if !seen[k] {
+								keys = append(keys, k)
+							}
+						}
+						for _, k := range cur.OwnPropertyNames() {
+							seen[k] = true
+						}
+						pv := cur.GetPrototype()
+						if !pv.IsObject() {
+							break
+						}
+						cur = pv.AsPlainObject()
+					}
+				}
+			case TypeTypedArray:
+				// Integer indices, then enumerable side-table keys. for-in over
+				// a typed array used to yield nothing (paserati#528).
+				ta := objValue.AsTypedArray()
+				for i := 0; i < ta.GetLength(); i++ {
+					keys = append(keys, strconv.Itoa(i))
+				}
+				if props := OwnPropertiesTable(objValue); props != nil {
+					keys = append(keys, props.OwnKeys()...)
+				}
+			case TypeMap, TypeSet, TypePromise, TypeNativeFunction, TypeNativeFunctionWithProps,
+				TypeArrayBuffer, TypeSharedArrayBuffer, TypeDataView, TypeWeakMap, TypeWeakSet,
+				TypeWeakRef, TypeFinalizationRegistry, TypeGenerator, TypeAsyncGenerator:
+				// (The buffer, DataView, weak and generator kinds were missing
+				// from this list - paserati#529.)
+				// Same side table as TypeRegExp just above (OwnPropertiesTable,
+				// pkg/vm/properties_table.go) - this case was missing
+				// entirely, so `for (k in map)`/`for (k in set)`/
+				// `for (k in promise)`/`for (k in nativeFn)` came back with
+				// nothing even after a plain assignment onto the value.
+				// Map/Set's own "size" is never an own property (it's a
+				// getter on Map.prototype/Set.prototype -
+				// Object.getOwnPropertyDescriptor(new Map(), "size") is
+				// undefined in Node), Promise exposes no user-accessible own
+				// state, and TypeNativeFunction/TypeNativeFunctionWithProps'
+				// "name"/"length" are non-enumerable synthesized intrinsics,
+				// not side-table entries - so only the side table matters
+				// here, same as RegExp's "lastIndex" staying excluded above.
+				// OwnPropertiesTable abstracts over all five kinds' actual
+				// field names via ownPropertiesSlot, so one case covers them
+				// instead of duplicating the TypeRegExp case's body five
+				// times.
+				if props := OwnPropertiesTable(objValue); props != nil {
+					seen := make(map[string]bool)
+					cur := props
+					for cur != nil {
+						for _, k := range cur.OwnKeys() {
+							if !seen[k] {
+								keys = append(keys, k)
+							}
+						}
+						for _, k := range cur.OwnPropertyNames() {
+							seen[k] = true
+						}
+						pv := cur.GetPrototype()
+						if !pv.IsObject() {
+							break
+						}
+						cur = pv.AsPlainObject()
+					}
+				}
 			default:
 				// For primitive types, return empty array
 				keys = []string{}
+			}
+			// Every kind but a plain object (whose walk is above) gets its
+			// inherited enumerable keys here.
+			if t := objValue.Type(); t != TypeObject && t != TypeProxy && (objValue.IsObject() || objValue.IsCallable()) {
+				keys = vm.appendInheritedForInKeys(objValue, keys)
 			}
 
 			// Convert string keys to Value array
@@ -12830,6 +15144,20 @@ startExecution:
 			var resultObj Value
 
 			switch sourceValue.Type() {
+			case TypeProxy:
+				resultObj = NewObject(vm.ObjectPrototype)
+				if err := vm.copyDataPropertiesFromProxy(resultObj, sourceValue, excludeArray.elements); err != nil {
+					frame.ip = ip
+					if ee, ok := err.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+					} else {
+						vm.runtimeError("%v", err)
+					}
+					if !vm.unwinding {
+						continue
+					}
+					return InterpretRuntimeError, Undefined
+				}
 			case TypeObject:
 				sourceObj := sourceValue.AsPlainObject()
 				resultPlainObj := NewObject(vm.ObjectPrototype)
@@ -12967,7 +15295,7 @@ startExecution:
 			if vm.unwinding {
 				// Exception was thrown and we're unwinding
 				// The unwinding logic will either find a handler or terminate
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					// All frames unwound, uncaught exception
 					return InterpretRuntimeError, vm.currentException
 				}
@@ -13008,7 +15336,7 @@ startExecution:
 
 			// Returns from finally blocks clear any pending exceptions
 			// because the return takes precedence over the exception
-			vm.currentException = Null
+			vm.clearException()
 			vm.unwinding = false
 			// Also clear any pending throw action - the return takes precedence
 			if vm.pendingAction == ActionThrow {
@@ -13017,14 +15345,7 @@ startExecution:
 			}
 
 			// Check if we have more finally or iterator cleanup handlers that need to run
-			handlers := vm.findAllExceptionHandlers(frame.ip)
-			var nextHandler *ExceptionHandler
-			for _, handler := range handlers {
-				if handler.IsFinally || handler.IsIteratorCleanup {
-					nextHandler = handler
-					break
-				}
-			}
+			nextHandler := vm.findPendingHandler(frame.ip, true)
 
 			if nextHandler != nil {
 				// There are more handlers to execute - chain to them
@@ -13043,22 +15364,59 @@ startExecution:
 			}
 
 			// Close upvalues for the returning frame (only if this function has captured locals)
-			if frame.hasOwnUpvalues {
-				vm.closeUpvalues(frame.registers)
-				frame.hasOwnUpvalues = false
+			if frame.openUpvalues != nil {
+				vm.closeFrameUpvalues(frame)
+			}
+
+			// Check if this is a generator function returning (same as OpReturn's
+			// pending-action completion path): wrap the value as an iterator
+			// result and mark the generator completed before popping its frame.
+			if frame.generatorObj != nil {
+				frame.generatorObj.State = GeneratorCompleted
+				frame.generatorObj.Done = true
+				frame.generatorObj.ReturnValue = result
+				frame.generatorObj.Frame = nil
+				iterResult := NewObject(vm.ObjectPrototype).AsPlainObject()
+				iterResult.SetOwn("value", result)
+				iterResult.SetOwn("done", BooleanValue(true))
+				result = NewValueFromPlainObject(iterResult)
 			}
 
 			// Pop the current frame (same logic as OpReturn)
-			returningFrameRegSize := function.RegisterSize
+			// Use allocatedRegSize (not function.RegisterSize): it tracks actual
+			// allocation, which may exceed the current function's own RegisterSize
+			// because of TCO expansion by an earlier link in a tail-call chain
+			// (see the matching comment on OpReturn/OpReturnUndefined, and #399/B1).
+			returningFrameRegSize := frame.allocatedRegSize
 			callerTargetRegister := frame.targetRegister
 			isConstructor := frame.isConstructorCall
 			constructorThisValue := frame.thisValue
 
 			vm.frameCount--
-			vm.nextRegSlot -= returningFrameRegSize // Reclaim register space
+			if StrictRegWindowChecks {
+				vm.checkRegWindowRelease(frame, returningFrameRegSize, "OpReturnFinally")
+			}
+			vm.regDir.popTo(frame.regSlotBeforePush)
 
 			if vm.frameCount == 0 {
 				// Returned from the top-level script frame.
+				return InterpretOK, result
+			}
+
+			// Check if we hit a sentinel frame (e.g. resumeGeneratorWithReturn's
+			// caller context) - it has no closure to resume into, so return
+			// immediately with the result instead of falling through to the
+			// caller-frame restoration below, which would nil-deref
+			// sentinelFrame.closure.
+			if vm.frames[vm.frameCount-1].isSentinelFrame {
+				sentinelFrame := &vm.frames[vm.frameCount-1]
+				if sentinelFrame.registers != nil && int(callerTargetRegister) < len(sentinelFrame.registers) {
+					sentinelFrame.registers[callerTargetRegister] = result
+				}
+				vm.frameCount--
+				if vm.finallyDepth > 0 {
+					vm.finallyDepth--
+				}
 				return InterpretOK, result
 			}
 
@@ -13112,7 +15470,7 @@ startExecution:
 			}
 
 			// Restore cached variables for the caller frame
-			frame = callerFrame // Update local frame pointer
+			frame = &vm.frames[vm.frameCount-1] // Update local frame pointer
 			closure = frame.closure
 			function = closure.Fn
 			code = function.Chunk.Code
@@ -13122,14 +15480,12 @@ startExecution:
 
 		// --- Phase 4a: Push Completion Records ---
 		case OpPushBreak:
-			// Format: OpPushBreak(1) + TargetOffset(2 bytes, 16-bit signed)
-			targetPCHi := code[ip]
-			targetPCLo := code[ip+1]
-			ip += 2
+			// Format: OpPushBreak(1) + TargetOffset(4 bytes, 32-bit signed)
+			offset := readInt32BE(code[ip : ip+4])
+			ip += 4
 
 			// Calculate absolute target PC from relative offset
 			offsetFrom := ip // Position after the operand
-			offset := int16(uint16(targetPCHi)<<8 | uint16(targetPCLo))
 			targetPC := offsetFrom + int(offset)
 
 			// Push break completion onto stack
@@ -13142,14 +15498,12 @@ startExecution:
 			continue
 
 		case OpPushContinue:
-			// Format: OpPushContinue(1) + TargetOffset(2 bytes, 16-bit signed)
-			targetPCHi := code[ip]
-			targetPCLo := code[ip+1]
-			ip += 2
+			// Format: OpPushContinue(1) + TargetOffset(4 bytes, 32-bit signed)
+			offset := readInt32BE(code[ip : ip+4])
+			ip += 4
 
 			// Calculate absolute target PC from relative offset
 			offsetFrom := ip // Position after the operand
-			offset := int16(uint16(targetPCHi)<<8 | uint16(targetPCLo))
 			targetPC := offsetFrom + int(offset)
 
 			// Push continue completion onto stack
@@ -13191,14 +15545,7 @@ startExecution:
 			case ActionReturn:
 				// Check if we have more finally or iterator cleanup handlers that need to run
 				// BEFORE completing the return
-				handlers := vm.findAllExceptionHandlers(frame.ip)
-				var nextHandler *ExceptionHandler
-				for _, handler := range handlers {
-					if handler.IsFinally || handler.IsIteratorCleanup {
-						nextHandler = handler
-						break
-					}
-				}
+				nextHandler := vm.findPendingHandler(frame.ip, true)
 
 				if nextHandler != nil {
 					// There are more handlers to execute - chain to them
@@ -13215,9 +15562,8 @@ startExecution:
 				vm.pendingValue = Undefined
 
 				// Close upvalues for the returning frame (only if this function has captured locals)
-				if frame.hasOwnUpvalues {
-					vm.closeUpvalues(frame.registers)
-					frame.hasOwnUpvalues = false
+				if frame.openUpvalues != nil {
+					vm.closeFrameUpvalues(frame)
 				}
 
 				// Check if this is a generator function returning
@@ -13235,14 +15581,19 @@ startExecution:
 				}
 
 				// Pop the current frame
-				returningFrameRegSize := function.RegisterSize
+				// Use allocatedRegSize (not function.RegisterSize): see the matching
+				// comment on OpReturn/OpReturnUndefined/OpReturnFinally (#399/B1).
+				returningFrameRegSize := frame.allocatedRegSize
 				callerTargetRegister := frame.targetRegister
 				isConstructor := frame.isConstructorCall
 				constructorThisValue := frame.thisValue
 				isDerivedConstructor := frame.closure != nil && frame.closure.Fn.IsDerivedConstructor
 
 				vm.frameCount--
-				vm.nextRegSlot -= returningFrameRegSize
+				if StrictRegWindowChecks {
+					vm.checkRegWindowRelease(frame, returningFrameRegSize, "OpHandlePending:ActionReturn")
+				}
+				vm.regDir.popTo(frame.regSlotBeforePush)
 
 				if vm.frameCount == 0 {
 					// Returned from the top-level script frame
@@ -13258,9 +15609,31 @@ startExecution:
 							result = constructorThisValue
 						} else if result.Type() != TypeUndefined {
 							vm.ThrowTypeError("Derived constructors may only return object or undefined")
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, vm.currentException
 						} else if constructorThisValue.typ == TypeUninitialized {
 							vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, vm.currentException
 						} else {
 							result = constructorThisValue
@@ -13291,9 +15664,31 @@ startExecution:
 							finalResult = constructorThisValue
 						} else if result.Type() != TypeUndefined {
 							vm.ThrowTypeError("Derived constructors may only return object or undefined")
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, vm.currentException
 						} else if constructorThisValue.typ == TypeUninitialized {
 							vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, vm.currentException
 						} else {
 							finalResult = constructorThisValue
@@ -13318,7 +15713,7 @@ startExecution:
 						// ECMAScript 10.2.2 step 11c: derived constructor returning non-object, non-undefined
 						vm.ThrowTypeError("Derived constructors may only return object or undefined")
 						if !vm.unwinding {
-							frame = callerFrame
+							frame = &vm.frames[vm.frameCount-1]
 							closure = frame.closure
 							function = closure.Fn
 							code = function.Chunk.Code
@@ -13332,7 +15727,7 @@ startExecution:
 						// ECMAScript 10.2.2 step 13: derived constructor returned undefined without super()
 						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
 						if !vm.unwinding {
-							frame = callerFrame
+							frame = &vm.frames[vm.frameCount-1]
 							closure = frame.closure
 							function = closure.Fn
 							code = function.Chunk.Code
@@ -13358,7 +15753,7 @@ startExecution:
 				}
 
 				// Restore cached variables for the caller frame
-				frame = callerFrame
+				frame = &vm.frames[vm.frameCount-1]
 				closure = frame.closure
 				function = closure.Fn
 				code = function.Chunk.Code
@@ -13372,9 +15767,31 @@ startExecution:
 				vm.pendingAction = ActionNone
 				vm.pendingValue = Undefined
 				vm.throwException(savedValue)
-				// If handler was found (unwinding=false), refresh local state from frame
-				// because throwException -> unwindException may have changed frame.ip
-				if !vm.unwinding {
+				// throwException -> unwindException may have popped every
+				// frame (uncaught exception) or crossed a native boundary;
+				// in either case there's no valid frame left to resync into
+				// or continue executing against, so return immediately
+				// instead of falling through to `continue` with a stale
+				// frame/code/ip - same shape as OpThrow's own handling just
+				// above.
+				if vm.unwinding {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					// Still unwinding but hasn't hit a native boundary or
+					// been fully unwound - reload frame state and let the
+					// loop continue searching for a handler.
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+				} else {
+					// Handler was found - refresh local state from frame
+					// because throwException -> unwindException may have
+					// changed frame.ip
 					frame = &vm.frames[vm.frameCount-1]
 					closure = frame.closure
 					function = closure.Fn
@@ -13486,6 +15903,18 @@ startExecution:
 			namespaceObj := vm.createModuleNamespace(modulePath)
 			frame.registers[destReg] = namespaceObj
 
+		case OpCreateDeferredNamespace:
+			// OpCreateDeferredNamespace: Rx ModulePathIdx - the module's
+			// `import defer` namespace (evaluates the module on first use)
+			destReg := code[ip]
+			modulePathIdx := uint16(code[ip+1])<<8 | uint16(code[ip+2])
+			ip += 3
+			if int(modulePathIdx) >= len(constants) || constants[modulePathIdx].Type() != TypeString {
+				return vm.runtimeError("Invalid module path for OpCreateDeferredNamespace"), Undefined
+			}
+			frame.ip = ip
+			frame.registers[destReg] = vm.createDeferredNamespace(constants[modulePathIdx].AsString())
+
 		case OpGetArguments:
 			// OpGetArguments: Rx - Create arguments object from current function arguments
 			destReg := code[ip]
@@ -13505,9 +15934,8 @@ startExecution:
 				if frame.closure.CapturedArguments.Type() != TypeUndefined {
 					frame.registers[destReg] = frame.closure.CapturedArguments
 				} else {
-					argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-						frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-					frame.registers[destReg] = NewArguments([]Value{}, Undefined, argsIsStrict)
+					argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+					frame.registers[destReg] = vm.newArguments([]Value{}, Undefined, argsIsStrict)
 				}
 				continue
 			}
@@ -13547,9 +15975,8 @@ startExecution:
 					// Fallback: use the closure if calleeValue wasn't set
 					calleeValue = Value{typ: TypeClosure, obj: unsafe.Pointer(frame.closure)}
 				}
-				argsIsStrict := frame.closure != nil && frame.closure.Fn != nil &&
-					frame.closure.Fn.Chunk != nil && frame.closure.Fn.Chunk.IsStrict
-				argsObj := NewArguments(args, calleeValue, argsIsStrict)
+				argsIsStrict := frame.closure != nil && usesUnmappedArguments(frame.closure.Fn)
+				argsObj := vm.newArguments(args, calleeValue, argsIsStrict)
 
 				// Set up mapped arguments for sloppy mode functions with simple parameter lists.
 				// Per ES spec 10.4.4.7: In non-strict mode, arguments[i] and the corresponding
@@ -13562,8 +15989,14 @@ startExecution:
 						numMapped = argCount
 					}
 					if numMapped > 0 && numMapped <= len(frame.registers) {
-						// Share the register slice so reads/writes go through the live registers
-						argObjPtr.mappedRegs = frame.registers[:numMapped]
+						// Map each parameter through an upvalue on its register:
+						// live while this frame runs, closed (and still shared
+						// with any closure over the same parameter) once it
+						// returns - see ArgumentsObject.mappedGet.
+						argObjPtr.mapped = make([]*Upvalue, numMapped)
+						for i := 0; i < numMapped; i++ {
+							argObjPtr.mapped[i] = vm.captureUpvalue(&frame.registers[i])
+						}
 						argObjPtr.numMapped = numMapped
 					}
 				}
@@ -13573,7 +16006,7 @@ startExecution:
 				if vm.SymbolIterator.Type() == TypeSymbol && vm.ArrayPrototype.Type() == TypeObject {
 					arrProto := vm.ArrayPrototype.AsPlainObject()
 					if iterMethod, ok := arrProto.GetOwnByKey(NewSymbolKey(vm.SymbolIterator)); ok {
-						argsObj.AsArguments().SetSymbolProp(vm.SymbolIterator.AsSymbolObject(), iterMethod)
+						argsObj.AsArguments().SetSymbolPropNonEnumerable(vm.SymbolIterator.AsSymbolObject(), iterMethod)
 					}
 				}
 
@@ -13645,7 +16078,7 @@ startExecution:
 				vm.throwException(vm.lastThrownException)
 
 				// Reload frame state after exception handling (handler may have been found)
-				if vm.frameCount == 0 {
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
 					return InterpretRuntimeError, vm.currentException
 				}
 				frame = &vm.frames[vm.frameCount-1]
@@ -13712,6 +16145,23 @@ startExecution:
 
 			// Copy register state to generator frame
 			copy(genObj.Frame.registers, registers)
+			// Carry the frame's open-upvalue list across the suspend (not closed on yield)
+			genObj.Frame.openUpvalues = frame.openUpvalues
+			// Re-home any register-backed upvalue into the copy just made above,
+			// which persists for the generator's lifetime - `registers` itself is
+			// about to be handed back to vm.registerStack for reuse (#247).
+			relocateOpenUpvalues(genObj.Frame.openUpvalues, registers, genObj.Frame.registers)
+			// Carry the frame's spill-slot array itself across the suspend. No
+			// relocation is needed here (unlike registers above): frame.spillSlots
+			// is already a private per-call array, not part of vm.registerStack,
+			// so it isn't about to be reused by anyone else. Sharing the array
+			// (not copying it) is load-bearing, not an optimization - any open
+			// upvalue captured via CaptureFromSpill points directly at a slot in
+			// this array, so the resume side must re-attach the SAME backing
+			// array rather than a copy, or a closure's writes would silently
+			// diverge from what .next()/await sees, same class of bug as #247.
+			genObj.Frame.spillSlots = frame.spillSlots
+			genObj.Frame.withObjects = vm.saveFrameWithObjects()
 
 			// Create iterator result { value: yieldedValue, done: false }
 			result := NewObject(vm.ObjectPrototype).AsPlainObject()
@@ -13760,6 +16210,10 @@ startExecution:
 					outputReg:  0, // Not used for init yield
 				}
 				copy(genObj.Frame.registers, registers)
+				genObj.Frame.openUpvalues = frame.openUpvalues
+				relocateOpenUpvalues(genObj.Frame.openUpvalues, registers, genObj.Frame.registers)
+				genObj.Frame.spillSlots = frame.spillSlots
+				genObj.Frame.withObjects = vm.saveFrameWithObjects()
 
 				// Transition to SuspendedStart state
 				logGeneratorStateTransition(genObj, GeneratorSuspendedStart, "OpInitYield")
@@ -13825,9 +16279,48 @@ startExecution:
 
 			// Copy register state to generator frame
 			copy(genObj.Frame.registers, registers)
+			genObj.Frame.openUpvalues = frame.openUpvalues
+			relocateOpenUpvalues(genObj.Frame.openUpvalues, registers, genObj.Frame.registers)
+			genObj.Frame.spillSlots = frame.spillSlots
+			genObj.Frame.withObjects = vm.saveFrameWithObjects()
 
 			// Return the iterator result as-is (don't wrap it)
 			return InterpretOK, iterResult
+
+		case OpAsyncYieldStar:
+			// OpAsyncYieldStar outputReg, iterReg, nextReg: park the async
+			// generator; agDelegate (async_generator.go) runs the delegation.
+			outputReg := code[ip]
+			iterReg := code[ip+1]
+			nextReg := code[ip+2]
+			ip += 3
+			genObj := frame.generatorObj
+			if genObj == nil || !genObj.isAsync {
+				status := vm.runtimeError("OpAsyncYieldStar outside an async generator")
+				return status, Undefined
+			}
+			vm.saveGeneratorFrame(genObj, frame, registers, ip, ip-3, outputReg)
+			genObj.State = GeneratorSuspendedYield
+			genObj.asyncDelegating = true
+			genObj.asyncDelegate = registers[iterReg]
+			genObj.asyncDelegateNext = registers[nextReg]
+			return InterpretOK, Undefined
+
+		case OpAsyncFromSyncIterator:
+			destReg := code[ip]
+			srcReg := code[ip+1]
+			ip += 2
+			frame.ip = ip
+			wrapped, err := vm.CreateAsyncFromSyncIterator(registers[srcReg])
+			if err != nil {
+				vm.throwFromCallError(err)
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
+				}
+				goto reloadFrame
+			}
+			registers = frame.registers
+			registers[destReg] = wrapped
 
 		case OpResumeGenerator:
 			// OpResumeGenerator is used internally to resume generator execution
@@ -13853,35 +16346,141 @@ startExecution:
 					funcName, resultReg, promiseReg, awaitedValue.TypeName(), awaitedValue.Inspect())
 			}
 
-			// JavaScript allows awaiting non-promises - they resolve immediately
-			if awaitedValue.Type() != TypePromise {
-				// Non-promise value - just store it and continue
-				registers[resultReg] = awaitedValue
-				if debugAsyncAwait {
-					fmt.Printf("[AWAIT-DEBUG] non-promise fast path: stored %s in R%d\n", awaitedValue.Inspect(), resultReg)
+			// Await step 2: PromiseResolve(%Promise%, value). A non-promise
+			// (thenables included) is wrapped in a fresh promise, so awaiting
+			// it still takes a tick and a thenable's `then` runs in a job.
+			// Reading `constructor` / `then` may run user code and throw,
+			// which throws at the await.
+			frame.ip = ip
+			awaitedPromise, awaitErr := vm.awaitPromiseResolve(awaitedValue)
+			if awaitErr != nil {
+				vm.throwFromCallError(awaitErr)
+				if vm.frameCount == 0 || vm.unwindingCrossedNative {
+					return InterpretRuntimeError, vm.currentException
 				}
-				continue
+				goto reloadFrame
 			}
+			registers = frame.registers
 
-			// Get the promise object
-			awaitedPromise := awaitedValue.AsPromise()
+			// Async generator body: park the generator frame (as a yield
+			// would) and let the async generator driver resume it once the
+			// promise settles.
+			if frame.promiseObj == nil && frame.generatorObj != nil && frame.generatorObj.isAsync {
+				genObj := frame.generatorObj
+				vm.saveGeneratorFrame(genObj, frame, registers, ip, ip-2, resultReg)
+				genObj.State = GeneratorSuspendedYield
+				genObj.asyncAwaiting = awaitedPromise
+				return InterpretOK, Undefined
+			}
 
 			// Per ECMAScript spec, await ALWAYS suspends and schedules resumption as microtask
 			// even when the promise is already settled
 
 			// Check if we're in top-level await (no async function context)
 			if frame.promiseObj == nil {
-				// Top-level await - drain microtasks until settled for pending promises
-				if awaitedPromise.State == PromisePending {
+				// Top-level await must resume only via a proper microtask
+				// hop, even when awaitedPromise is ALREADY settled - the
+				// comment above ("await ALWAYS suspends and schedules
+				// resumption as microtask even when the promise is already
+				// settled") is exactly what this used to violate: it used
+				// to read snapshot() directly and, if not Pending, resume
+				// immediately inline. That let an earlier-queued microtask
+				// (e.g. a ReadableStream pull() that defers
+				// controller.close() via queueMicrotask(), scheduled just
+				// before this await runs) get skipped over entirely,
+				// because nothing here ever drained the microtask queue for
+				// the "already settled" case - so this await's own
+				// resumption jumped the FIFO line ahead of jobs queued
+				// before it (#393: a ReadableStream source deferring its
+				// close() this way saw pull() invoked again before that
+				// close() had a chance to run).
+				//
+				// addAwaitReactions+triggerPromiseReactions is exactly the
+				// mechanism the async-function branch below already uses to
+				// get this right (registering interest and dispatching
+				// through rt.ScheduleMicrotask even for an already-settled
+				// promise) - reused here instead of resuming from a direct
+				// snapshot() read. resumed/tlaState/tlaResult are plain
+				// closures with no lock of their own: the reactions that
+				// write them only ever run inside a scheduled microtask,
+				// which - like every microtask - executes exclusively on
+				// this same goroutine as the drain loop below that reads
+				// them, never concurrently with it (see PromiseObject's own
+				// mu doc comment for why settling itself, from another
+				// goroutine, stays safe regardless).
+				resumed := false
+				var tlaState PromiseState
+				var tlaResult Value
+				awaitDisposition := awaitedPromise.addAwaitReactions(
+					PromiseReaction{
+						Handler: Undefined,
+						Resolve: func(value Value) {
+							tlaState, tlaResult = PromiseFulfilled, value
+							resumed = true
+						},
+						Reject: func(Value) {},
+					},
+					PromiseReaction{
+						Handler: Undefined,
+						Resolve: func(Value) {},
+						Reject: func(reason Value) {
+							tlaState, tlaResult = PromiseRejected, reason
+							resumed = true
+						},
+					},
+				)
+				switch awaitDisposition {
+				case PromiseFulfilled:
+					vm.triggerPromiseReactions(awaitedPromise, true)
+				case PromiseRejected:
+					vm.triggerPromiseReactions(awaitedPromise, false)
+				}
+				if !resumed {
 					rt := vm.GetAsyncRuntime()
-					for awaitedPromise.State == PromisePending {
-						if !rt.RunUntilIdle() {
-							// No microtasks to run - check for pending external operations
-							hasPending := rt.HasPendingExternalOps()
-							if hasPending {
-								// Wait for an external operation to complete
-								// This will block until EndExternalOp is called
-								rt.WaitForExternalOp()
+					deadlockRetries := 0
+					for !resumed {
+						progress := false
+						if rt.RunNextTicks() {
+							progress = true
+						} else if rt.RunUntilIdle() {
+							progress = true
+						} else if rt.RunDueTimers() {
+							progress = true
+						} else if rt.RunMacrotasks() {
+							progress = true
+						} else if rt.HasPendingExternalOps() {
+							rt.WaitForExternalOp()
+							progress = true
+						} else if rt.HasPendingTimers() {
+							rt.WaitForIdleProgress()
+							progress = true
+						}
+						if !progress {
+							// Each check above locks/unlocks the runtime's
+							// mutex separately, rather than deciding "nothing
+							// is pending" from one atomic snapshot. That
+							// leaves a gap a background goroutine can land
+							// in: e.g. fetch()'s body-drain goroutine (or a
+							// Response.text()/.json()/etc drainBody
+							// goroutine) can schedule the microtask that
+							// resumes this very await *and* end its external
+							// op in the window between this loop's
+							// RunUntilIdle() call (too early to see that
+							// microtask - not scheduled yet) and its
+							// HasPendingExternalOps() call (too late - the
+							// op has already ended) - so every check above
+							// reports nothing pending even though real work
+							// is sitting in the microtask queue (#238).
+							// HasPendingWork() takes a single snapshot under
+							// the runtime's own lock, so it can't be fooled
+							// by that same race - if it says something is
+							// pending, retry instead of wrongly declaring
+							// deadlock (mirrors the identical guard in
+							// VM.DrainUntilIdle, async_runtime.go). Capped
+							// the same way, in case something really is
+							// stuck forever.
+							if rt.HasPendingWork() && deadlockRetries < 1_000_000 {
+								deadlockRetries++
 								continue
 							}
 							frame.ip = ip
@@ -13891,13 +16490,46 @@ startExecution:
 					}
 				}
 				// Promise has settled - return result or throw
-				if awaitedPromise.State == PromiseFulfilled {
-					registers[resultReg] = awaitedPromise.Result
+				if tlaState == PromiseFulfilled {
+					registers[resultReg] = tlaResult
 					continue
 				} else {
+					// A rejected top-level await must behave like a thrown exception:
+					// unwind into any enclosing try/catch in the module chunk, exactly
+					// as OpThrow does. Previously this went straight to an unconditional
+					// "Uncaught (in promise)" runtimeError, so a rejected await inside
+					// TLA try/catch skipped the catch block entirely (#102) even though
+					// the exact same rejection is caught fine inside an async function
+					// (which resumes via resumeAsyncFunction / rejectPromise instead of
+					// this top-level branch).
 					frame.ip = ip
-					status := vm.runtimeError("Uncaught (in promise): %s", awaitedPromise.Result.Inspect())
-					return status, Undefined
+					// Preserve the established "Uncaught (in promise)" wording IF this
+					// rejection turns out to have no handler at all; throwException clears
+					// this itself once consumed, and if a handler DOES exist it's simply
+					// never read (see handleUncaughtException).
+					vm.unhandledRejectionPrefix = "Uncaught (in promise)"
+					vm.throwException(tlaResult)
+
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						// No handler anywhere - genuinely uncaught. throwException already
+						// printed/reported it via handleUncaughtException.
+						return InterpretRuntimeError, vm.currentException
+					}
+					// A handler exists somewhere - the prefix override was never
+					// consumed. Clear it so a later, unrelated uncaught exception in
+					// this same run doesn't inherit stale "(in promise)" wording.
+					vm.unhandledRejectionPrefix = ""
+					// A handler was found (vm.unwinding is now false) - resync every
+					// cached local the same way OpThrow's handler does, since the
+					// handler may be in a different frame with different registers/code.
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
 				}
 			}
 
@@ -13920,68 +16552,77 @@ startExecution:
 				frame.promiseObj.Frame.homeObject = frame.homeObject // Update [[HomeObject]]
 			}
 			copy(frame.promiseObj.Frame.registers, registers)
+			// Carry this body's pending completion across the await too
+			// (enterAsyncBody puts it back on resume).
+			frame.promiseObj.asyncPending = asyncGenPending{vm.pendingAction, vm.pendingValue, vm.finallyDepth}
+			// Carry the frame's open-upvalue list across the await (not closed on suspend)
+			frame.promiseObj.Frame.openUpvalues = frame.openUpvalues
+			// Re-home any register-backed upvalue into the copy just made above,
+			// which persists for the async function's lifetime - `registers`
+			// itself is about to be handed back to vm.registerStack for reuse (#247).
+			relocateOpenUpvalues(frame.promiseObj.Frame.openUpvalues, registers, frame.promiseObj.Frame.registers)
+			// Carry the frame's spill-slot array itself across the suspend - see
+			// the identical comment on the generator suspend sites above.
+			frame.promiseObj.Frame.spillSlots = frame.spillSlots
+			frame.promiseObj.Frame.withObjects = vm.saveFrameWithObjects()
 
 			asyncPromise := frame.promiseObj
-			rt := vm.GetAsyncRuntime()
 
-			// Check promise state and schedule appropriate resumption
-			switch awaitedPromise.State {
-			case PromiseFulfilled:
-				// Promise already fulfilled - schedule resumption with value as microtask
-				fulfilledValue := awaitedPromise.Result
-				if debugAsyncAwait {
-					funcName := "?"
-					if frame.closure != nil && frame.closure.Fn != nil {
-						funcName = frame.closure.Fn.Name
-					}
-					fmt.Printf("[AWAIT-DEBUG] func=%s FULFILLED: scheduling resume with value=%s, outputReg=%d\n",
-						funcName, fulfilledValue.Inspect(), resultReg)
-				}
-				rt.ScheduleMicrotask(func() {
-					result, err := vm.resumeAsyncFunction(asyncPromise, fulfilledValue)
-					if err != nil {
-						vm.rejectPromise(asyncPromise, NewString(err.Error()))
-					} else if asyncPromise.Frame != nil {
-						// Async function hit another await and suspended again
-						// Don't resolve - the new await's handlers will take over
-					} else {
-						// Async function completed - resolve with final value
-						vm.resolvePromise(asyncPromise, result)
-					}
-				})
-				return InterpretOK, Undefined
-
-			case PromiseRejected:
-				// Promise already rejected - schedule resumption with throw as microtask
-				rejectedReason := awaitedPromise.Result
-				rt.ScheduleMicrotask(func() {
-					result, err := vm.resumeAsyncFunctionWithException(asyncPromise, rejectedReason)
-					if err != nil {
-						// Exception wasn't caught - reject the async promise
-						vm.rejectPromise(asyncPromise, rejectedReason)
-					} else if asyncPromise.Frame != nil {
-						// Async function hit another await and suspended again
-						// Don't resolve - the new await's handlers will take over
-					} else {
-						// Async function completed - resolve with final value
-						vm.resolvePromise(asyncPromise, result)
-					}
-				})
-				return InterpretOK, Undefined
-
-			case PromisePending:
-				// Promise is pending - attach handlers for when it settles
-				// Frame state already saved above
-
-				// Register fulfillment handler
-				awaitedPromise.FulfillReactions = append(awaitedPromise.FulfillReactions, PromiseReaction{
+			// addAwaitReactions atomically determines awaitedPromise's
+			// disposition and registers only the reaction(s) that can
+			// actually still fire for it, then we trigger dispatch
+			// ourselves if it turns out to already be settled.
+			//
+			// This unifies what used to be three separate branches (a
+			// `switch awaitedPromise.State` reading Fulfilled/Rejected/
+			// Pending, with the two "already settled" cases each hand-
+			// rolling their own rt.ScheduleMicrotask(...) call around the
+			// exact same resume logic the Pending case's reactions used)
+			// into one race-free path: the old `switch awaitedPromise.State`
+			// here was exactly the unsynchronized read `go test -race`
+			// flags racing against a concurrent settle (e.g. fetch()'s own
+			// request goroutine calling vm.ResolvePromise) - determining
+			// disposition and registering interest atomically under
+			// PromiseObject's own lock closes that gap, and doing so via
+			// addAwaitReactions specifically (rather than two separate
+			// addReaction calls) also avoids leaving a permanently-dead
+			// reaction of the opposite disposition attached to an
+			// already-settled promise forever (see its doc comment - that
+			// matters because a promise's disposition never changes once
+			// settled, so e.g. `for (;;) { await cachedResolvedPromise }`
+			// would otherwise leak one dead reaction per iteration).
+			// triggerPromiseReactions is itself idempotent (it atomically
+			// takes-and-clears the reaction list), so calling it here never
+			// risks double-firing the same reaction if the promise happens
+			// to settle and dispatch its reactions via resolvePromise/
+			// rejectPromise's own call to it at the same moment.
+			//
+			// Per ECMAScript spec, await always suspends and resumes via a
+			// microtask even for an already-settled promise;
+			// triggerPromiseReactions always defers through
+			// rt.ScheduleMicrotask, so that guarantee still holds here.
+			awaitState := awaitedPromise.addAwaitReactions(
+				PromiseReaction{
 					Handler: Undefined, // No user handler - internal resumption
 					Resolve: func(value Value) {
 						// Resume async function with fulfilled value
 						result, err := vm.resumeAsyncFunction(asyncPromise, value)
 						if err != nil {
-							// Resume failed - reject the async promise
-							vm.rejectPromise(asyncPromise, NewString(err.Error()))
+							// Resume failed - reject the async promise with the
+							// real thrown value, not a stringified Go error -
+							// exceptionError's Error() method is a fixed literal
+							// ("VM exception"), so a plain NewString(err.Error())
+							// here would hand the .catch()/reject handler a bare
+							// string with no .message/.stack. Mirrors the
+							// identical ExceptionError handling in promise.go's
+							// executor rejection path.
+							var reason Value
+							if ee, ok := err.(ExceptionError); ok {
+								reason = ee.GetExceptionValue()
+							} else {
+								reason = NewString(err.Error())
+							}
+							vm.rejectPromise(asyncPromise, reason)
 						} else if asyncPromise.Frame != nil {
 							// Async function hit another await and suspended again
 							// Don't resolve - the new await's handlers will take over
@@ -13994,11 +16635,9 @@ startExecution:
 						// This is called if the Resolve handler throws
 						vm.rejectPromise(asyncPromise, reason)
 					},
-				})
-
-				// Register rejection handler
+				},
 				// Note: For no-handler pass-through, triggerPromiseReactions calls Reject, not Resolve
-				awaitedPromise.RejectReactions = append(awaitedPromise.RejectReactions, PromiseReaction{
+				PromiseReaction{
 					Handler: Undefined, // No user handler - internal resumption
 					Resolve: func(reason Value) {
 						// Not called for rejection pass-through
@@ -14007,8 +16646,25 @@ startExecution:
 						// Resume async function with rejected value (it will throw)
 						result, err := vm.resumeAsyncFunctionWithException(asyncPromise, reason)
 						if err != nil {
-							// Exception wasn't caught - reject the async promise
-							vm.rejectPromise(asyncPromise, reason)
+							// Exception wasn't caught (or the async function's own
+							// catch/finally threw something new before propagating
+							// out) - reject the async promise with the value that
+							// actually reached us, not the original rejection
+							// `reason` this closure captured as its own argument.
+							// resumeAsyncFunctionWithException/vm.throwException may
+							// have replaced that value along the way (e.g. `catch
+							// (e) { throw somethingElse }` inside the resumed
+							// function), and it's err's ExceptionError, not `reason`,
+							// that carries whatever ultimately propagated. Mirrors
+							// the identical extraction the Resolve handler above
+							// already does.
+							var propagated Value
+							if ee, ok := err.(ExceptionError); ok {
+								propagated = ee.GetExceptionValue()
+							} else {
+								propagated = NewString(err.Error())
+							}
+							vm.rejectPromise(asyncPromise, propagated)
 						} else if asyncPromise.Frame != nil {
 							// Async function hit another await and suspended again
 							// Don't resolve - the new await's handlers will take over
@@ -14017,13 +16673,28 @@ startExecution:
 							vm.resolvePromise(asyncPromise, result)
 						}
 					},
-				})
+				},
+			)
 
-				// Suspend execution - return to caller
-				// The async function's promise remains pending
-				return InterpretOK, Undefined
+			if debugAsyncAwait {
+				funcName := "?"
+				if frame.closure != nil && frame.closure.Fn != nil {
+					funcName = frame.closure.Fn.Name
+				}
+				fmt.Printf("[AWAIT-DEBUG] func=%s registered reaction(s), state=%v outputReg=%d\n",
+					funcName, awaitState, resultReg)
 			}
-			continue
+
+			switch awaitState {
+			case PromiseFulfilled:
+				vm.triggerPromiseReactions(awaitedPromise, true)
+			case PromiseRejected:
+				vm.triggerPromiseReactions(awaitedPromise, false)
+			}
+
+			// Suspend execution - return to caller
+			// The async function's promise remains pending
+			return InterpretOK, Undefined
 
 		case OpDeleteProp:
 			destReg := code[ip]
@@ -14032,24 +16703,41 @@ startExecution:
 			nameConstIdxLo := code[ip+3]
 			nameConstIdx := uint16(nameConstIdxHi)<<8 | uint16(nameConstIdxLo)
 			ip += 4
+			// Sync frame IP up front: the Proxy 'deleteProperty' trap path
+			// below calls into user JS and re-throws whatever exception
+			// comes back. unwindException looks for a handler at frame.ip,
+			// so it must reflect this instruction - not a stale value left
+			// over from elsewhere - or a real surrounding try/catch is missed.
+			frame.ip = ip
 			if int(nameConstIdx) >= len(constants) {
-				frame.ip = ip
 				status := vm.runtimeError("Invalid constant index %d for property name.", nameConstIdx)
 				return status, Undefined
 			}
 			nameVal := constants[nameConstIdx]
 			if !IsString(nameVal) {
-				frame.ip = ip
 				status := vm.runtimeError("Internal Error: Property name constant %d is not a string.", nameConstIdx)
 				return status, Undefined
 			}
 			propName := AsString(nameVal)
 			obj := registers[objReg]
 
-			// Check for undefined or null base object - should throw ReferenceError
+			// Per ECMAScript delete-operator semantics, a null/undefined base
+			// fails ToObject(ref.[[Base]]) with a TypeError, not a
+			// ReferenceError (test262 language/expressions/delete/member-
+			// identifier-reference-{null,undefined}.js).
 			if obj.Type() == TypeUndefined || obj.Type() == TypeNull {
-				frame.ip = ip
-				vm.ThrowReferenceError("Cannot delete property '" + propName + "' of " + obj.Type().String())
+				vm.ThrowTypeError("Cannot convert " + obj.Type().String() + " to object (delete '" + propName + "')")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
@@ -14071,15 +16759,37 @@ startExecution:
 						excVal = NewValueFromPlainObject(eo)
 					}
 					vm.throwException(excVal)
+					if !vm.unwinding {
+						// Exception was caught by a handler, reload frame and continue
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
 					return InterpretRuntimeError, Undefined
 				}
 
 				// Check if handler has a delete trap (per spec: GetMethod treats null/undefined as absent)
-				deleteTrap, ok := proxy.handler.AsPlainObject().GetOwn("deleteProperty")
+				deleteTrap, ok := proxyGetTrap(proxy.handler, "deleteProperty")
 				if ok && deleteTrap.Type() != TypeUndefined && deleteTrap.Type() != TypeNull {
 					// Validate trap is callable
 					if !deleteTrap.IsCallable() {
 						vm.ThrowTypeError("'deleteProperty' on proxy: trap is not a function")
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 
@@ -14089,41 +16799,79 @@ startExecution:
 					if err != nil {
 						if ee, ok := err.(ExceptionError); ok {
 							vm.throwException(ee.GetExceptionValue())
+							if !vm.unwinding {
+								// Exception was caught by a handler, reload frame and continue
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
 							return InterpretRuntimeError, Undefined
 						}
 						vm.ThrowTypeError(err.Error())
+						if !vm.unwinding {
+							// Exception was caught by a handler, reload frame and continue
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
 						return InterpretRuntimeError, Undefined
 					}
 					success = result.IsTruthy()
 
 					// ECMAScript 10.5.10 invariant: can't delete non-configurable property
 					if success {
-						if targetObj := proxy.target.AsPlainObject(); targetObj != nil {
+						if proxy.target.Type() == TypeObject {
+							targetObj := proxy.target.AsPlainObject()
 							if _, _, _, c, found := targetObj.GetOwnDescriptor(propName); found && !c {
 								vm.ThrowTypeError("'deleteProperty' on proxy: trap returned truish for property '" + propName + "' which is non-configurable in the proxy target")
+								if !vm.unwinding {
+									// Exception was caught by a handler, reload frame and continue
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
 								return InterpretRuntimeError, Undefined
 							}
 						}
 					}
 				} else {
-					// No delete trap, fallback to target
-					if proxy.target.IsObject() {
-						if po := proxy.target.AsPlainObject(); po != nil {
-							success = po.DeleteOwn(propName)
-						} else if d := proxy.target.AsDictObject(); d != nil {
-							success = d.DeleteOwn(propName)
-						}
-					}
+					// No delete trap, fallback to target.[[Delete]] -
+					// proxyDeleteFallback (not a bare TypeObject/
+					// TypeDictObject-only check) so a target that is
+					// itself a Proxy (checking that inner proxy's own
+					// deleteProperty trap first) resolves correctly
+					// instead of `delete` silently doing nothing.
+					success = vm.proxyDeleteFallback(proxy.target, propName)
 				}
 			} else if obj.IsObject() {
-				if po := obj.AsPlainObject(); po != nil {
+				if obj.Type() == TypeObject {
+					po := obj.AsPlainObject()
 					// Module Namespace Exotic Object [[Delete]] behavior (ECMAScript 10.4.6.8)
 					// For string properties: if the property exists in exports, throw TypeError
 					// (Symbols are handled normally below - not applicable here since propName is string)
 					if po.IsModuleNamespace() {
 						// Check if property exists in the namespace (exports)
 						if _, exists := po.GetOwn(propName); exists {
-							// Export property exists - throw TypeError
+							// Export property exists - false in sloppy code, TypeError in strict
+							if !vm.IsInStrictMode() {
+								registers[destReg] = BooleanValue(false)
+								continue
+							}
 							frame.ip = ip
 							vm.ThrowTypeError("Cannot delete property '" + propName + "' of [object Module]")
 							if !vm.unwinding {
@@ -14229,12 +16977,59 @@ startExecution:
 					// If this is the GlobalObject, also mark the heap entry as deleted
 					if success && po == vm.GlobalObject {
 						if idx, exists := vm.heap.GetNameToIndex()[propName]; exists {
-							vm.heap.Delete(idx)
+							if vm.heap.Delete(idx) {
+								vm.unmirrorGlobalVar(idx)
+							}
 						}
 					}
-				} else if d := obj.AsDictObject(); d != nil {
+				} else if obj.Type() == TypeDictObject {
+					d := obj.AsDictObject()
 					// DictObject properties are always configurable, no strict mode check needed
 					success = d.DeleteOwn(propName)
+				} else if obj.Type() == TypeArray {
+					// Used to fall through this chain: `delete arr.x` answered
+					// false and kept x, while `delete arr["x"]` worked.
+					arr := obj.AsArray()
+					if idx, isIndex := tryParseArrayIndex(propName); isIndex {
+						success = arr.DeleteIndex(idx)
+					} else if propName == "length" {
+						success = false // non-configurable
+					} else {
+						success = arr.DeleteOwn(propName)
+					}
+					if !success && function.Chunk.IsStrict {
+						frame.ip = ip
+						vm.ThrowTypeError("Cannot delete property '" + propName + "' of [object Array]")
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
+					}
+				} else if obj.Type() == TypeArguments {
+					// Used to fall through this chain: `delete arguments.x`
+					// answered false and kept x (paserati#535).
+					success = obj.AsArguments().argumentsDelete(propName)
+					if !success && function.Chunk.IsStrict {
+						frame.ip = ip
+						vm.ThrowTypeError("Cannot delete property '" + propName + "' of #<Object>")
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
+					}
+				} else if isPlainSideTableKind(obj.Type()) || obj.Type() == TypeTypedArray {
+					// Side-table kinds used to fall through this chain - delete
+					// answered false and left the property in place
+					// (paserati#528/#529).
+					success = deleteSideTableProp(obj, keyFromString(propName))
+					if !success && function.Chunk.IsStrict {
+						frame.ip = ip
+						vm.ThrowTypeError("Cannot delete property '" + propName + "' of " + obj.TypeName())
+						if vm.frameCount == 0 || vm.unwindingCrossedNative {
+							return InterpretRuntimeError, vm.currentException
+						}
+						goto reloadFrame
+					}
 				}
 			} else if obj.Type() == TypeFunction {
 				// Delete from function's properties
@@ -14284,6 +17079,9 @@ startExecution:
 				// Handle deleting intrinsic properties (name, length) - they are configurable:true
 				if propName == "name" {
 					closureObj.Fn.DeletedName = true
+					if closureObj.Properties != nil {
+						closureObj.Properties.DeleteOwn("name")
+					}
 					success = true
 				} else if propName == "length" {
 					closureObj.Fn.DeletedLength = true
@@ -14390,9 +17188,15 @@ startExecution:
 				// Handle deleting intrinsic properties (name, length) - they are configurable:true
 				if propName == "name" {
 					nfp.DeletedName = true
+					if nfp.Properties != nil {
+						nfp.Properties.DeleteOwn("name")
+					}
 					success = true
 				} else if propName == "length" {
 					nfp.DeletedLength = true
+					if nfp.Properties != nil {
+						nfp.Properties.DeleteOwn("length")
+					}
 					success = true
 				} else if nfp.Properties != nil {
 					// In strict mode, check for non-configurable
@@ -14463,17 +17267,80 @@ startExecution:
 			obj := registers[objReg]
 			key := registers[keyReg]
 
-			// Check for undefined or null base object - should throw ReferenceError
+			// Per ECMAScript delete-operator semantics, a null/undefined base
+			// fails ToObject(ref.[[Base]]) with a TypeError, not a
+			// ReferenceError (test262 language/expressions/delete/member-
+			// computed-reference-{null,undefined}.js).
 			if obj.Type() == TypeUndefined || obj.Type() == TypeNull {
 				frame.ip = ip
 				keyStr := key.ToString()
-				vm.ThrowReferenceError("Cannot delete property '" + keyStr + "' of " + obj.Type().String())
+				vm.ThrowTypeError("Cannot convert " + obj.Type().String() + " to object (delete '" + keyStr + "')")
+				if !vm.unwinding {
+					// Exception was caught by a handler, reload frame and continue
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
 				return InterpretRuntimeError, Undefined
 			}
 
 			var success bool
-			if obj.IsObject() {
-				if po := obj.AsPlainObject(); po != nil {
+			if obj.Type() == TypeArguments {
+				// See arguments_props.go: [[Delete]] fails (returns false)
+				// for a non-configurable own property instead of always
+				// succeeding, and severs a still-mapped index's live
+				// parameter binding on a successful delete.
+				keyStr := key.ToString()
+				if key.Type() == TypeSymbol {
+					// Symbol-keyed properties on arguments (e.g. Symbol.iterator)
+					// are always configurable per spec - actually remove it so a
+					// following hasOwnProperty check (propertyHelper.js's
+					// isConfigurable) sees it gone, not just report success.
+					// A sealed/frozen symbol property is non-configurable and
+					// stays (paserati#535).
+					if a := obj.AsArguments(); a.HasOwnSymbolProp(key.AsSymbolObject()) {
+						success = a.DeleteSymbolProp(key.AsSymbolObject())
+					} else {
+						success = true
+					}
+				} else {
+					success = obj.AsArguments().argumentsDelete(keyStr)
+				}
+				if !success && function.Chunk.IsStrict {
+					frame.ip = ip
+					vm.ThrowTypeError("Cannot delete property '" + keyStr + "' of #<Object>")
+					if !vm.unwinding {
+						frame = &vm.frames[vm.frameCount-1]
+						closure = frame.closure
+						function = closure.Fn
+						code = function.Chunk.Code
+						constants = function.Chunk.Constants
+						registers = frame.registers
+						ip = frame.ip
+						continue
+					}
+					if vm.unwindingCrossedNative || vm.frameCount == 0 {
+						return InterpretRuntimeError, vm.currentException
+					}
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
+				registers[destReg] = BooleanValue(success)
+				continue
+			} else if obj.Type() == TypeObject {
+				if obj.Type() == TypeObject {
+					po := obj.AsPlainObject()
 					if key.Type() == TypeSymbol {
 						// Check if property is non-configurable
 						symKey := NewSymbolKey(key)
@@ -14483,7 +17350,11 @@ startExecution:
 						// (Namespaces only exist in module context which is always strict)
 						if po.IsModuleNamespace() {
 							if exists, nonConfig := po.IsOwnPropertyNonConfigurableByKey(symKey); exists && nonConfig {
-								// Non-configurable property on namespace - always throw TypeError
+								// Non-configurable property on namespace - false in sloppy code, TypeError in strict
+								if !vm.IsInStrictMode() {
+									registers[destReg] = BooleanValue(false)
+									continue
+								}
 								frame.ip = ip
 								vm.ThrowTypeError("Cannot delete property '" + key.ToString() + "' of [object Module]")
 								if !vm.unwinding {
@@ -14546,6 +17417,47 @@ startExecution:
 						}
 					} else {
 						propName := key.ToString()
+						// Module Namespace Exotic Object [[Delete]] behavior (ECMAScript
+						// 10.4.6.8), string-key path. Mirrors OpDeleteProp's dot-notation
+						// dispatch (which had this check) - OpDeleteIndex's computed
+						// `delete ns[key]` lacked it entirely, so a non-configurable
+						// exported binding's delete silently "succeeded" instead of
+						// throwing TypeError (namespaces only exist in module context,
+						// which is always strict).
+						if po.IsModuleNamespace() {
+							if _, exists := po.GetOwn(propName); exists {
+								if !vm.IsInStrictMode() {
+									registers[destReg] = BooleanValue(false)
+									continue
+								}
+								frame.ip = ip
+								vm.ThrowTypeError("Cannot delete property '" + propName + "' of [object Module]")
+								if !vm.unwinding {
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
+								if vm.unwindingCrossedNative || vm.frameCount == 0 {
+									return InterpretRuntimeError, vm.currentException
+								}
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							// Property doesn't exist in exports - delete succeeds
+							registers[destReg] = BooleanValue(true)
+							continue
+						}
 						// For GlobalObject, check the heap's configurable flag first
 						// Global var declarations are non-configurable (DontDelete) per ECMAScript
 						if po == vm.GlobalObject {
@@ -14584,23 +17496,97 @@ startExecution:
 								}
 							}
 						}
+						// In strict mode, throw TypeError for non-configurable properties
+						// on regular objects. Mirrors OpDeleteProp's dot-notation dispatch,
+						// which already had this check for the computed-index path.
+						if function.Chunk.IsStrict {
+							exists, nonConfig := po.IsOwnPropertyNonConfigurable(propName)
+							if exists && nonConfig {
+								frame.ip = ip
+								vm.ThrowTypeError("Cannot delete property '" + propName + "' of #<Object>")
+								if !vm.unwinding {
+									frame = &vm.frames[vm.frameCount-1]
+									closure = frame.closure
+									function = closure.Fn
+									code = function.Chunk.Code
+									constants = function.Chunk.Constants
+									registers = frame.registers
+									ip = frame.ip
+									continue
+								}
+								if vm.unwindingCrossedNative || vm.frameCount == 0 {
+									return InterpretRuntimeError, vm.currentException
+								}
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+						}
 						success = po.DeleteOwn(propName)
 						// GlobalThis special case: keep heap in sync
 						if success && po == vm.GlobalObject {
 							if idx, exists := vm.heap.GetNameToIndex()[propName]; exists {
-								vm.heap.Delete(idx)
+								if vm.heap.Delete(idx) {
+									vm.unmirrorGlobalVar(idx)
+								}
 							}
 						}
 					}
-				} else if d := obj.AsDictObject(); d != nil {
-					if key.Type() == TypeSymbol {
-						success = false
-					} else {
-						success = d.DeleteOwn(key.ToString())
-					}
-				} else if a := obj.AsArray(); a != nil {
-					// Not supporting element deletion yet
+				}
+			} else if obj.Type() == TypeDictObject {
+				// Note: this branch (and the TypeArray one below) used to be
+				// nested inside the TypeObject case above via `obj.AsPlainObject()`
+				// falling through to an `else if` - but AsPlainObject() panics
+				// for any non-TypeObject value instead of returning nil, so
+				// they were unreachable dead code and `delete dictObj[computed]`/
+				// `delete arr[computed]` panicked instead. Promoted to their own
+				// top-level branches, guarded by Type() like every other case
+				// here, so they're actually reached instead of panicking.
+				if key.Type() == TypeSymbol {
 					success = false
+				} else {
+					success = obj.AsDictObject().DeleteOwn(key.ToString())
+				}
+			} else if obj.Type() == TypeArray {
+				// [[Delete]] for the Array exotic object (ECMA-262 10.4.2.1
+				// defers to OrdinaryDelete 10.1.7 for non-"length" keys).
+				// See ArrayObject.DeleteIndex's doc comment for why a
+				// numeric index's configurability comes from the array-wide
+				// `frozen` flag rather than a per-element bit.
+				arr := obj.AsArray()
+				if key.Type() == TypeSymbol {
+					// Symbol-keyed properties can now be explicitly defined
+					// non-configurable via Object.defineProperty (see
+					// ArrayDefineOwnSymbolProperty, array_props.go) - route
+					// through DeleteSymbolProp so a `delete arr[sym]` both
+					// respects that and actually removes the entry (data,
+					// accessor, and descriptor alike) rather than
+					// unconditionally reporting success while leaving the
+					// property in place, which used to be safe only because
+					// every symbol property was implicitly configurable.
+					success = arr.DeleteSymbolProp(key.AsSymbolObject())
+				} else {
+					keyStr := key.ToString()
+					if idx, isNumeric := tryParseArrayIndex(keyStr); isNumeric {
+						success = arr.DeleteIndex(idx)
+					} else if keyStr == "length" {
+						success = false // non-configurable
+					} else {
+						success = arr.DeleteOwn(keyStr)
+					}
+				}
+				if !success && function.Chunk.IsStrict {
+					frame.ip = ip
+					vm.ThrowTypeError("Cannot delete property '" + key.ToString() + "' of [object Array]")
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
 				}
 			} else if obj.Type() == TypeString {
 				// String primitives: indices within length are non-configurable
@@ -14623,6 +17609,18 @@ startExecution:
 					// Other properties don't exist on string primitives
 					success = true
 				}
+			} else if key.Type() == TypeSymbol && CallableDeleteHook != nil && (obj.Type() == TypeClosure || obj.Type() == TypeFunction || obj.Type() == TypeNativeFunction || obj.Type() == TypeNativeFunctionWithProps || obj.Type() == TypeBoundFunction) {
+				// A symbol-keyed property of a function (e.g. the
+				// @@species accessor of a built-in constructor).
+				success = CallableDeleteHook(obj, key)
+				if !success && function.Chunk.IsStrict {
+					frame.ip = ip
+					vm.ThrowTypeError("Cannot delete property '" + key.ToString() + "' of function")
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
 			} else if obj.Type() == TypeClosure {
 				// Delete from closure's properties
 				closureObj := obj.AsClosure()
@@ -14630,6 +17628,9 @@ startExecution:
 				// Handle deleting intrinsic properties (name, length) - they are configurable:true
 				if propName == "name" {
 					closureObj.Fn.DeletedName = true
+					if closureObj.Properties != nil {
+						closureObj.Properties.DeleteOwn("name")
+					}
 					success = true
 				} else if propName == "length" {
 					closureObj.Fn.DeletedLength = true
@@ -14663,9 +17664,15 @@ startExecution:
 				propName := key.ToString()
 				if propName == "name" {
 					nfp.DeletedName = true
+					if nfp.Properties != nil {
+						nfp.Properties.DeleteOwn("name")
+					}
 					success = true
 				} else if propName == "length" {
 					nfp.DeletedLength = true
+					if nfp.Properties != nil {
+						nfp.Properties.DeleteOwn("length")
+					}
 					success = true
 				} else if nfp.Properties != nil && nfp.Properties.HasOwn(propName) {
 					success = nfp.Properties.DeleteOwn(propName)
@@ -14694,6 +17701,49 @@ startExecution:
 				} else {
 					success = true
 				}
+			} else if isPlainSideTableKind(obj.Type()) || obj.Type() == TypeTypedArray {
+				// See OpDeleteProp (paserati#528/#529).
+				var pk PropertyKey
+				if key.Type() == TypeSymbol {
+					pk = NewSymbolKey(key)
+				} else {
+					pk = keyFromString(key.ToString())
+				}
+				success = deleteSideTableProp(obj, pk)
+				if !success && function.Chunk.IsStrict {
+					frame.ip = ip
+					vm.ThrowTypeError("Cannot delete property '" + pk.debugName() + "' of " + obj.TypeName())
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
+			} else if obj.Type() == TypeProxy {
+				// [[Delete]] of a Proxy runs its deleteProperty trap, the same
+				// operation Reflect.deleteProperty performs.
+				frame.ip = ip
+				reflectObj, _ := vm.GetGlobal("Reflect")
+				deleteFn, _ := vm.GetProperty(reflectObj, "deleteProperty")
+				result, err := vm.Call(deleteFn, Undefined, []Value{obj, key})
+				if err != nil {
+					if ee, ok := err.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+					} else {
+						vm.ThrowTypeError(err.Error())
+					}
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
+				success = result.IsTruthy()
+				if !success && function.Chunk.IsStrict {
+					vm.ThrowTypeError("'deleteProperty' on proxy: trap returned falsish for property '" + key.ToString() + "'")
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					goto reloadFrame
+				}
 			} else {
 				// For other primitives (number, boolean), properties don't exist
 				success = true
@@ -14708,7 +17758,38 @@ startExecution:
 
 			// Try to delete from heap - returns false if non-configurable
 			success := vm.heap.Delete(int(heapIdx))
+			if success {
+				vm.unmirrorGlobalVar(int(heapIdx))
+			}
 			registers[destReg] = BooleanValue(success)
+
+		case OpPushPrivateEnv:
+			vm.pushPrivateEnv(closure, int(uint16(code[ip])<<8|uint16(code[ip+1])))
+			ip += 2
+
+		case OpPopPrivateEnv:
+			vm.popPrivateEnv()
+
+		case OpDeclareGlobal:
+			globalIdx := int(uint16(code[ip])<<8 | uint16(code[ip+1]))
+			nameIdx := int(uint16(code[ip+2])<<8 | uint16(code[ip+3]))
+			flags := code[ip+4]
+			srcReg := code[ip+5]
+			ip += 6
+			name := constants[nameIdx].AsString()
+			if flags&DeclareGlobalCheck != 0 {
+				isFunc := flags&DeclareGlobalFunction != 0
+				if (isFunc && !vm.canDeclareGlobalFunction(name)) || (!isFunc && !vm.canDeclareGlobalVar(globalIdx, name)) {
+					frame.ip = ip
+					vm.ThrowTypeError(fmt.Sprintf("Cannot declare global binding '%s'", name))
+					if vm.unwinding {
+						return InterpretRuntimeError, Undefined
+					}
+					goto reloadFrame
+				}
+				continue
+			}
+			vm.declareGlobal(globalIdx, name, flags, registers[srcReg])
 
 		case OpToPropertyKey:
 			// OpToPropertyKey: Rx Ry: Rx = ToPropertyKey(Ry)
@@ -14749,6 +17830,7 @@ startExecution:
 		case OpDirectEval:
 			// OpDirectEval: Rx CodeReg - Execute direct eval with code string in CodeReg, result in Rx
 			// Direct eval inherits strict mode from the caller and (in future) can access caller's scope
+			evalSite := ip - 1
 			destReg := code[ip]
 			codeReg := code[ip+1]
 			ip += 2
@@ -14810,7 +17892,21 @@ startExecution:
 
 				// Use DirectEvalCode for direct eval with scope access
 				// Pass the caller's 'this' value and homeObject so they're inherited by the eval code
-				result, evalErrs = vm.evalDriver.DirectEvalCode(codeStr, callerIsStrict, function.Chunk.ScopeDesc, registers, callerThis, frame.homeObject)
+				if !function.Chunk.ScopeDesc.InClassFieldInitializer {
+					vm.evalCallerNewTarget = frame.newTarget()
+				}
+				// The lexical names between this call and the var environment
+				// depend on the call site, not just the function.
+				scopeDesc := function.Chunk.ScopeDesc
+				if lex := function.Chunk.EvalSiteLexicals[evalSite]; lex != nil {
+					siteDesc := *scopeDesc
+					siteDesc.LexicalBindings = lex
+					scopeDesc = &siteDesc
+				}
+				vm.pendingEvalUpvalues = closure.Upvalues
+				result, evalErrs = vm.evalDriver.DirectEvalCode(codeStr, callerIsStrict, scopeDesc, registers, callerThis, frame.homeObject)
+				vm.pendingEvalUpvalues = nil
+				vm.evalCallerNewTarget = Undefined
 			} else {
 				// Use regular EvalCode (no local scope access)
 				result, evalErrs = vm.evalDriver.EvalCode(codeStr, callerIsStrict)
@@ -14818,9 +17914,14 @@ startExecution:
 
 			// Check if eval threw a runtime exception that should propagate to caller
 			// This happens when vm.currentException is set from eval's OpThrow
-			if vm.currentException.Type() != TypeUndefined && vm.currentException.Type() != TypeNull {
+			if vm.hasException {
 				// Re-throw the exception from eval so it can be caught by caller's try/catch
 				vm.throwException(vm.currentException)
+				// Still unwinding: uncaught, or stopped at a native boundary.
+				// The frames we'd reload may be gone (#559).
+				if vm.unwinding {
+					return InterpretRuntimeError, vm.currentException
+				}
 				// After exception unwinding, reload frame state
 				if vm.frameCount > 0 {
 					frame = &vm.frames[vm.frameCount-1]
@@ -14835,25 +17936,53 @@ startExecution:
 			}
 
 			if len(evalErrs) > 0 {
-				// Compile/parse error occurred - throw as SyntaxError exception
 				// Check if we're already unwinding
 				if vm.unwinding {
 					return InterpretRuntimeError, Undefined
 				}
-				// Create a SyntaxError object and throw it
-				errMsg := evalErrs[0].Error()
+				// A genuine runtime exception from the eval'd code (as
+				// opposed to a parse/compile failure) comes back wrapped so
+				// the original thrown value survives - see vm.Interpret's
+				// InterpretRuntimeError handling. Unwrap and re-throw that
+				// value as-is, so e.g. a ReferenceError thrown by eval'd code
+				// is still a ReferenceError (and catchable here) rather than
+				// every eval failure collapsing into a SyntaxError.
 				var errObj Value
-				if ctor, ok := vm.GetGlobal("SyntaxError"); ok {
-					msg := NewString(errMsg)
-					errObj, _ = vm.Call(ctor, Undefined, []Value{msg})
-				} else {
-					// Fallback to plain error object
-					plainErr := NewObject(vm.ErrorPrototype).AsPlainObject()
-					plainErr.SetOwn("name", NewString("SyntaxError"))
-					plainErr.SetOwn("message", NewString(errMsg))
-					errObj = NewValueFromPlainObject(plainErr)
+				gotExc := false
+				if unwrapper, ok := evalErrs[0].(interface{ Unwrap() error }); ok {
+					if cause := unwrapper.Unwrap(); cause != nil {
+						if exc, ok := cause.(ExceptionError); ok {
+							// GetExceptionValue() can legitimately be
+							// Undefined (`throw undefined` inside the eval'd
+							// code) or Null (`throw null`) - gotExc, not
+							// errObj's type, is what distinguishes "found a
+							// real thrown value" from "no wrapped exception,
+							// this is a parse/compile error" below.
+							errObj = exc.GetExceptionValue()
+							gotExc = true
+						}
+					}
+				}
+				if !gotExc {
+					// Compile/parse error - create a SyntaxError object and throw it
+					errMsg := evalErrs[0].Error()
+					if ctor, ok := vm.GetGlobal("SyntaxError"); ok {
+						msg := NewString(errMsg)
+						errObj, _ = vm.Call(ctor, Undefined, []Value{msg})
+					} else {
+						// Fallback to plain error object
+						plainErr := NewObject(vm.ErrorPrototype).AsPlainObject()
+						plainErr.SetOwn("name", NewString("SyntaxError"))
+						plainErr.SetOwn("message", NewString(errMsg))
+						errObj = NewValueFromPlainObject(plainErr)
+					}
 				}
 				vm.throwException(errObj)
+				// Still unwinding: uncaught, or stopped at a native boundary.
+				// The frames we'd reload may be gone (#559).
+				if vm.unwinding {
+					return InterpretRuntimeError, vm.currentException
+				}
 				// After exception unwinding, reload frame state
 				// because frames may have been popped during exception handling
 				if vm.frameCount > 0 {
@@ -14908,6 +18037,52 @@ startExecution:
 			}
 			vm.evalCallerRegs[callerRegIdx] = registers[srcReg]
 
+		case OpGetCallerUpvalue, OpSetCallerUpvalue:
+			// OpGetCallerUpvalue Rx UpvalIdx(16) / OpSetCallerUpvalue UpvalIdx(16) Rx:
+			// read or write the eval caller's upvalue, with the same TDZ check
+			// as OpLoadFree/OpSetUpvalue.
+			isGet := opcode == OpGetCallerUpvalue
+			var reg byte
+			var upIdx int
+			if isGet {
+				reg = code[ip]
+				upIdx = int(code[ip+1])<<8 | int(code[ip+2])
+			} else {
+				upIdx = int(code[ip])<<8 | int(code[ip+1])
+				reg = code[ip+2]
+			}
+			ip += 3
+			if upIdx >= len(vm.evalCallerUpvalues) {
+				frame.ip = ip
+				status := vm.runtimeError("caller upvalue index %d out of range (have %d)", upIdx, len(vm.evalCallerUpvalues))
+				return status, Undefined
+			}
+			upvalue := vm.evalCallerUpvalues[upIdx]
+			slot := &upvalue.Closed
+			if upvalue.Location != nil {
+				slot = upvalue.Location
+			}
+			if slot.typ == TypeUninitialized {
+				frame.ip = ip
+				vm.ThrowReferenceError("Cannot access variable before initialization")
+				if !vm.unwinding {
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+					continue
+				}
+				return InterpretRuntimeError, Undefined
+			}
+			if isGet {
+				registers[reg] = *slot
+			} else {
+				*slot = registers[reg]
+			}
+
 		case OpMakeAddInitializer:
 			// OpMakeAddInitializer: Rx Ry
 			// Create a native function in Rx that pushes its argument onto the array in Ry
@@ -14920,7 +18095,7 @@ startExecution:
 
 			addInitFn := NewNativeFunction(1, false, "addInitializer", func(args []Value) (Value, error) {
 				if len(args) < 1 || !args[0].IsCallable() {
-					return Undefined, fmt.Errorf("addInitializer requires a callable argument")
+					return Undefined, vm.NewTypeError("addInitializer: initializer must be a function")
 				}
 				// Push the function onto the array
 				arr := arrayVal.AsArray()
@@ -14944,12 +18119,15 @@ startExecution:
 				for i := 0; i < arr.Length(); i++ {
 					initFn := arr.Get(i)
 					if initFn.IsCallable() {
-						_, callErr := vm.Call(initFn, thisVal, nil)
-						if callErr != nil {
-							return InterpretRuntimeError, Undefined
-						}
-						if vm.unwinding {
-							return InterpretRuntimeError, Undefined
+						// An initializer's exception propagates like any
+						// other throw; it used to end the script silently
+						// (#617).
+						if _, callErr := vm.Call(initFn, thisVal, nil); callErr != nil {
+							vm.throwFromCallError(callErr)
+							if vm.frameCount == 0 || vm.unwindingCrossedNative {
+								return InterpretRuntimeError, vm.currentException
+							}
+							goto reloadFrame
 						}
 					}
 				}
@@ -15069,12 +18247,241 @@ startExecution:
 				vm.pendingValue = Undefined
 				// fmt.Printf("[DEBUG] Re-throwing saved exception: %s\n", savedValue.ToString())
 				vm.throwException(savedValue)
+				// Same shape as OpThrow/OpHandlePending's ActionThrow: a
+				// fully-unwound (uncaught) exception or a native-boundary
+				// crossing leaves no valid frame to resync into or keep
+				// executing against - return immediately rather than
+				// `continue`ing with a stale frame/code/ip.
+				if vm.unwinding {
+					if vm.frameCount == 0 || vm.unwindingCrossedNative {
+						return InterpretRuntimeError, vm.currentException
+					}
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+				} else {
+					frame = &vm.frames[vm.frameCount-1]
+					closure = frame.closure
+					function = closure.Fn
+					code = function.Chunk.Code
+					constants = function.Chunk.Constants
+					registers = frame.registers
+					ip = frame.ip
+				}
 				continue // Let exception unwinding take over
 			case ActionReturn:
-				// Resume the return with saved value
+				// Resume the return with saved value. This mirrors
+				// OpHandlePending's ActionReturn arm exactly (#401/B1): that
+				// opcode is the normal, compiler-emitted way a pending return
+				// gets completed after a finally block, and this generic
+				// fallback only exists in case some compiled shape reaches
+				// finallyDepth==0 without an OpHandlePending having run first.
+				// TODO(#401): factor this and OpHandlePending's/OpReturnFinally's
+				// near-identical pop-and-resume logic into one shared helper
+				// instead of three copies.
+
+				// Check if we have more finally or iterator cleanup handlers
+				// that need to run BEFORE completing the return.
+				if nextHandler := vm.findPendingHandler(frame.ip, true); nextHandler != nil {
+					// Keep pendingAction as ActionReturn so the chain continues.
+					frame.ip = nextHandler.HandlerPC
+					ip = nextHandler.HandlerPC
+					vm.finallyDepth++
+					continue
+				}
+
+				// No more handlers - execute the pending return.
+				result := vm.pendingValue
 				vm.pendingAction = ActionNone
-				_ = vm.pendingValue // TODO: Implement return logic
 				vm.pendingValue = Undefined
+
+				// Close upvalues for the returning frame (only if this function has captured locals)
+				if frame.openUpvalues != nil {
+					vm.closeFrameUpvalues(frame)
+				}
+
+				// Check if this is a generator function returning
+				if frame.generatorObj != nil {
+					frame.generatorObj.State = GeneratorCompleted
+					frame.generatorObj.Done = true
+					frame.generatorObj.ReturnValue = result
+					frame.generatorObj.Frame = nil
+					iterResult := NewObject(vm.ObjectPrototype).AsPlainObject()
+					iterResult.SetOwn("value", result)
+					iterResult.SetOwn("done", BooleanValue(true))
+					result = NewValueFromPlainObject(iterResult)
+				}
+
+				// Pop the current frame. Use allocatedRegSize (not
+				// function.RegisterSize): see the matching comment on
+				// OpReturn/OpReturnUndefined/OpReturnFinally (#399/B1).
+				returningFrameRegSize := frame.allocatedRegSize
+				callerTargetRegister := frame.targetRegister
+				isConstructor := frame.isConstructorCall
+				constructorThisValue := frame.thisValue
+				isDerivedConstructor := frame.closure != nil && frame.closure.Fn.IsDerivedConstructor
+
+				vm.frameCount--
+				if StrictRegWindowChecks {
+					vm.checkRegWindowRelease(frame, returningFrameRegSize, "ActionReturn-fallback")
+				}
+				vm.regDir.popTo(frame.regSlotBeforePush)
+
+				if vm.frameCount == 0 {
+					return InterpretOK, result
+				}
+
+				// Check if we hit a sentinel frame - if so, return immediately with the result
+				if vm.frames[vm.frameCount-1].isSentinelFrame {
+					if isConstructor {
+						if result.IsObject() || result.IsCallable() {
+							// Return the explicit object
+						} else if !isDerivedConstructor {
+							result = constructorThisValue
+						} else if result.Type() != TypeUndefined {
+							vm.ThrowTypeError("Derived constructors may only return object or undefined")
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, vm.currentException
+						} else if constructorThisValue.typ == TypeUninitialized {
+							vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, vm.currentException
+						} else {
+							result = constructorThisValue
+						}
+					}
+					sentinelFrame := &vm.frames[vm.frameCount-1]
+					if sentinelFrame.registers != nil && int(callerTargetRegister) < len(sentinelFrame.registers) {
+						sentinelFrame.registers[callerTargetRegister] = result
+					}
+					vm.frameCount--
+					if vm.finallyDepth > 0 {
+						vm.finallyDepth--
+					}
+					return InterpretOK, result
+				}
+
+				// Handle the return value in the caller frame
+				if frame.isDirectCall {
+					var finalResult Value
+					if isConstructor {
+						if result.IsObject() || result.IsCallable() {
+							finalResult = result
+						} else if !isDerivedConstructor {
+							finalResult = constructorThisValue
+						} else if result.Type() != TypeUndefined {
+							vm.ThrowTypeError("Derived constructors may only return object or undefined")
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, vm.currentException
+						} else if constructorThisValue.typ == TypeUninitialized {
+							vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+							if !vm.unwinding {
+								frame = &vm.frames[vm.frameCount-1]
+								closure = frame.closure
+								function = closure.Fn
+								code = function.Chunk.Code
+								constants = function.Chunk.Constants
+								registers = frame.registers
+								ip = frame.ip
+								continue
+							}
+							return InterpretRuntimeError, vm.currentException
+						} else {
+							finalResult = constructorThisValue
+						}
+					} else {
+						finalResult = result
+					}
+					return InterpretOK, finalResult
+				}
+
+				// Get the caller frame
+				callerFrame := &vm.frames[vm.frameCount-1]
+
+				var finalResult Value
+				if isConstructor {
+					if result.IsObject() || result.IsCallable() {
+						finalResult = result
+					} else if !isDerivedConstructor {
+						finalResult = constructorThisValue
+					} else if result.Type() != TypeUndefined {
+						vm.ThrowTypeError("Derived constructors may only return object or undefined")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
+					} else if constructorThisValue.typ == TypeUninitialized {
+						vm.ThrowReferenceError("Must call super constructor in derived class before returning from derived constructor")
+						if !vm.unwinding {
+							frame = &vm.frames[vm.frameCount-1]
+							closure = frame.closure
+							function = closure.Fn
+							code = function.Chunk.Code
+							constants = function.Chunk.Constants
+							registers = frame.registers
+							ip = frame.ip
+							continue
+						}
+						return InterpretRuntimeError, Undefined
+					} else {
+						finalResult = constructorThisValue
+					}
+				} else {
+					finalResult = result
+				}
+
+				if int(callerTargetRegister) < len(callerFrame.registers) {
+					callerFrame.registers[callerTargetRegister] = finalResult
+				} else {
+					status := vm.runtimeError("Internal Error: Invalid target register %d for pending return.", callerTargetRegister)
+					return status, Undefined
+				}
+
+				frame = &vm.frames[vm.frameCount-1]
+				closure = frame.closure
+				function = closure.Fn
+				code = function.Chunk.Code
+				constants = function.Chunk.Constants
+				registers = frame.registers
+				ip = frame.ip
 				continue
 			default:
 				// Clear unknown pending action
@@ -15090,7 +18497,7 @@ startExecution:
 	// 2. Completed exception handling (vm.unwinding == false) - resume execution at handler
 
 	// CAUTION: this is commented out because apparently it's unreachable according to Go compiler
-	// if vm.frameCount == 0 {
+	// if vm.frameCount == 0 || vm.unwindingCrossedNative {
 	// 	// No frames left - either uncaught exception or completed execution
 	// 	if vm.unwinding {
 	// 		return InterpretRuntimeError, vm.currentException
@@ -15110,92 +18517,162 @@ reloadFrame:
 	goto startExecution // Continue the execution loop with updated frame
 }
 
-// captureUpvalue creates a new Upvalue object for a local variable at the given stack location.
-// It checks if an upvalue for this location already exists using a map for O(1) lookup.
+// captureUpvalue returns the Upvalue for a local variable at the given stack location,
+// creating one if this is the first closure to capture it.
+//
 // Callers MUST ensure location points into the currently-active frame's registers or
-// spill slots; this is relied on for the hasOwnUpvalues flag below.
+// spill slots. Given that invariant, dedup (sibling closures over the same local must
+// share one Upvalue) is a walk of the active frame's short open-upvalue list, and a
+// fresh Upvalue is prepended onto that same list so the frame can close it on return.
 func (vm *VM) captureUpvalue(location *Value) *Upvalue {
-	// O(1) lookup using map
-	if upvalue, exists := vm.openUpvalueMap[location]; exists {
-		return upvalue
+	if vm.frameCount == 0 {
+		// No active frame to own the upvalue; should not happen for real captures.
+		return &Upvalue{Location: location}
 	}
-
-	// If not found, create a new one
-	newUpvalue := &Upvalue{Location: location} // Closed field is zero-value (Undefined)
-	vm.openUpvalues = append(vm.openUpvalues, newUpvalue)
-	vm.openUpvalueMap[location] = newUpvalue // Add to map for future lookups
-	// Mark the active frame as owning at least one upvalue. This lets closeUpvalues
-	// skip the full-list scan entirely for frames that never actually captured a
-	// local (even if their bytecode's HasLocalCaptures flag is true due to an
-	// unexecuted branch).
-	if vm.frameCount > 0 {
-		vm.frames[vm.frameCount-1].hasOwnUpvalues = true
+	frame := &vm.frames[vm.frameCount-1]
+	for uv := frame.openUpvalues; uv != nil; uv = uv.next {
+		if uv.Location == location {
+			return uv
+		}
 	}
+	newUpvalue := &Upvalue{Location: location, next: frame.openUpvalues}
+	frame.openUpvalues = newUpvalue
 	return newUpvalue
 }
 
-// closeUpvalues closes all open upvalues that point to stack slots within the given
-// frame's registers (which are about to become invalid).
-// It takes the slice representing the frame's registers as input.
-func (vm *VM) closeUpvalues(frameRegisters []Value) {
-	if debugVM {
-		fmt.Printf("[DBG closeUpvalues] ENTER: frameRegs=%d, openUpvalues=%d\n", len(frameRegisters), len(vm.openUpvalues))
+// closeCompletedGeneratorUpvalues closes the open upvalues of genObj's live
+// frame when it is on top of the frame stack and the generator has just
+// completed, before a caller pops that frame by hand rather than through
+// OpReturn. A suspended generator keeps its list: the suspend re-homed it
+// into the save buffer.
+func (vm *VM) closeCompletedGeneratorUpvalues(genObj *GeneratorObject) {
+	if vm.frameCount == 0 {
+		return
 	}
-	if len(frameRegisters) == 0 || len(vm.openUpvalues) == 0 {
-		if debugVM {
-			fmt.Printf("[DBG closeUpvalues] EXIT early: nothing to close\n")
-		}
-		return // Nothing to close or no registers in frame
+	if f := &vm.frames[vm.frameCount-1]; f.generatorObj == genObj && f.openUpvalues != nil {
+		vm.closeFrameUpvalues(f)
 	}
+}
 
-	// Get the memory address range of the frame's register slice.
-	// This is somewhat fragile if the underlying array is reallocated,
-	// but should be okay as registerStack has fixed size.
-	frameStartPtr := uintptr(unsafe.Pointer(&frameRegisters[0]))
-	// Address of one past the last element
-	frameEndPtr := frameStartPtr + uintptr(len(frameRegisters))*unsafe.Sizeof(Value{})
-
-	if debugVM {
-		fmt.Printf("[DBG closeUpvalues] About to iterate %d upvalues\n", len(vm.openUpvalues))
+// closeFrameUpvalues closes every open upvalue owned by the given frame - its
+// registers AND spill slots - and clears the frame's list. O(this frame's captures);
+// callers gate on frame.openUpvalues != nil.
+func (vm *VM) closeFrameUpvalues(frame *CallFrame) {
+	for uv := frame.openUpvalues; uv != nil; {
+		next := uv.next
+		if uv.Location != nil {
+			uv.Closed = *uv.Location
+			uv.Location = nil
+		}
+		uv.next = nil // don't pin sibling upvalues via a dead frame list
+		uv = next
 	}
+	frame.openUpvalues = nil
+}
 
-	// Iterate through openUpvalues and close those pointing into the frame.
-	// We also filter the openUpvalues list, removing the closed ones.
-	newOpenUpvalues := vm.openUpvalues[:0] // Reuse underlying array
-	for i, upvalue := range vm.openUpvalues {
-		if debugVM {
-			fmt.Printf("[DBG closeUpvalues] Processing upvalue %d/%d\n", i+1, len(vm.openUpvalues))
-		}
-		if upvalue.Location == nil { // Skip already closed upvalues
-			if debugVM {
-				fmt.Printf("[DBG closeUpvalues]   Skipping already-closed upvalue\n")
-			}
-			continue
-		}
-		upvaluePtr := uintptr(unsafe.Pointer(upvalue.Location))
-		// Check if the upvalue's location points within the memory range of frameRegisters
-		if upvaluePtr >= frameStartPtr && upvaluePtr < frameEndPtr {
-			// This upvalue points into the frame being popped, close it.
-			if debugVM {
-				fmt.Printf("[DBG closeUpvalues]   Closing upvalue (in frame range)\n")
-			}
-			location := upvalue.Location        // Save location for map removal
-			closedValue := *upvalue.Location    // Copy the value from the stack
-			upvalue.Closed = closedValue        // Store the value
-			upvalue.Location = nil              // Mark as closed
-			delete(vm.openUpvalueMap, location) // Remove from map
-			// Do NOT add it back to newOpenUpvalues
-		} else {
-			// This upvalue points elsewhere (e.g., higher up the stack), keep it open.
-			if debugVM {
-				fmt.Printf("[DBG closeUpvalues]   Keeping upvalue open (outside frame range)\n")
-			}
-			newOpenUpvalues = append(newOpenUpvalues, upvalue)
-		}
+// popTopLevelScriptFrame retires the outermost "<script>" frame once its
+// chunk has run to completion (OpReturn/OpReturnUndefined at frameCount==1).
+//
+// Those two fast paths used to `return InterpretOK` with the frame still on
+// vm.frames and its register window still reserved (#298). Every completed
+// top-level Interpret therefore left one dead frame behind, so the NEXT
+// Interpret on the same VM - a second RunCode/EvalCode on a persistent
+// driver.Paserati, the REPL, a host installing globals via a helper script -
+// saw frameCount > 0 and pushed its own script frame as a *nested*,
+// isDirectCall=true frame. unwindException treats such a frame as a native
+// boundary: a throw that crossed a native call (vm.Call from a Go builtin)
+// and was re-thrown into that script stopped there on its "first pass",
+// reporting the exception as handled, and handleUncaughtException never ran.
+// The script ended with InterpretRuntimeError but an empty vm.errors, so the
+// caller saw a clean, error-free run with the throw silently dropped. The
+// leak also grew vm.frames/vm.registerStack by one window per run.
+//
+// Closing the frame's open upvalues first is what keeps closures created by
+// the script (a callback stored on globalThis, a promise reaction that runs
+// in DrainUntilIdle) working once the window is handed back: an open upvalue
+// aliases a register slot, and the next run's frame will reuse that slot.
+func (vm *VM) popTopLevelScriptFrame(frame *CallFrame) {
+	if frame.openUpvalues != nil {
+		vm.closeFrameUpvalues(frame)
 	}
-	vm.openUpvalues = newOpenUpvalues
-	if debugVM {
-		fmt.Printf("[DBG closeUpvalues] EXIT: newOpenUpvalues=%d\n", len(vm.openUpvalues))
+	vm.frameCount--
+	if StrictRegWindowChecks {
+		vm.checkRegWindowRelease(frame, frame.allocatedRegSize, "popTopLevelScriptFrame")
+	}
+	vm.regDir.popTo(frame.regSlotBeforePush)
+}
+
+// relocateOpenUpvalues redirects every open upvalue in the list that
+// currently points somewhere inside `from` to the corresponding index inside
+// `to`, leaving everything else (closed upvalues, and upvalues captured from
+// a spill slot rather than a register - captureUpvalue's callers only ever
+// pass a register or a spill-slot location) untouched.
+//
+// Why this is needed (#247): a generator/async frame's open upvalues are
+// deliberately NOT closed across a yield/await - a suspended closure over a
+// `let` must keep observing later writes to that binding once the function
+// resumes, so closeFrameUpvalues (which permanently detaches Location) is
+// wrong here. But `frame.registers` is a slice of the single shared
+// vm.registerStack, and suspending immediately hands that exact stack region
+// back for reuse by whatever unrelated code runs next (see
+// executeAsyncFunctionBody/resumeGenerator's savedNextRegSlot restore) - an
+// upvalue whose Location still points into it silently starts reading and
+// writing that unrelated code's data instead of the paused function's own
+// variable the moment anything else reuses the slot, without the paused
+// function ever being touched again. (A spill-slot capture's Location
+// pointer needs no such relocation: frame.spillSlots is a separate
+// make([]Value, n) per call, not part of vm.registerStack, so the pointer
+// stays valid via the Go GC even after the CallFrame struct slot that made
+// it is reused by an unrelated call - the same array just has to be
+// re-attached to frame.spillSlots on resume, which every suspend/resume site
+// below does right alongside its openUpvalues save/restore.)
+//
+// The fix relocates each register-backed upvalue's Location in lockstep with
+// the register VALUES already being copied at every suspend/resume boundary:
+// on suspend, from the live (about-to-be-reclaimed) registers into the
+// GeneratorFrame/SuspendedFrame's own persistently-owned save buffer (stable
+// for the lifetime of the generator/promise object, so nothing else can ever
+// reuse it); on resume, back out of that save buffer into the freshly
+// allocated live register window, so this run's direct register reads/writes
+// stay coherent with anything closed over the same binding.
+func relocateOpenUpvalues(openUpvalues *Upvalue, from, to []Value) {
+	if openUpvalues == nil || len(from) == 0 {
+		return
+	}
+	// Everything here converts an already-valid pointer (&from[0], or an open
+	// upvalue's own live Location) to a uintptr for pure arithmetic and back;
+	// it never materializes an unsafe.Pointer to an address that isn't itself
+	// a real element of an existing allocation (in particular, never a
+	// one-past-the-end sentinel) - `go test -race`'s checkptr instrumentation
+	// flags that pattern even though the resulting pointer is never
+	// dereferenced.
+	baseAddr := uintptr(unsafe.Pointer(&from[0]))
+	span := uintptr(len(from)) * unsafe.Sizeof(Value{})
+	for uv := openUpvalues; uv != nil; uv = uv.next {
+		if uv.Location == nil {
+			continue // already closed (shouldn't normally appear in an open list)
+		}
+		locAddr := uintptr(unsafe.Pointer(uv.Location))
+		// Unsigned subtraction: if locAddr < baseAddr, this wraps around to a
+		// huge value, which the >= span check below rejects the same as any
+		// other out-of-range offset - no separate "before base" check needed.
+		offset := locAddr - baseAddr
+		if offset >= span {
+			continue // not inside `from` - e.g. a spill-slot capture
+		}
+		idx := offset / unsafe.Sizeof(Value{})
+		// `to` should always be at least as long as `from`: both the save
+		// buffer and the live register window for a given generator/async
+		// call are sized to funcObj.RegisterSize (TCO, the one thing that can
+		// give a frame a different allocatedRegSize, is unconditionally
+		// disabled for generator and async functions - see the
+		// canPerformTCO checks in OpTailCall/OpTailCallMethod). This bounds
+		// check is defensive only; if it is ever false the relocation is
+		// silently skipped and the upvalue is left pointing at `from`; letting
+		// its lifetime run out that way is preferable to a panic here.
+		if int(idx) < len(to) {
+			uv.Location = &to[idx]
+		}
 	}
 }
 
@@ -15210,6 +18687,55 @@ func (vm *VM) hasFunctionPrototypeProperty(propKey string) bool {
 		if fp.Properties != nil {
 			return fp.Properties.Has(propKey)
 		}
+	}
+	return false
+}
+
+// functionPrototypeOwnTable returns the PlainObject actually holding
+// FunctionPrototype's own properties - see hasFunctionPrototypeProperty's
+// doc comment for why this isn't just vm.FunctionPrototype.AsPlainObject().
+// At runtime Function.prototype is created as a callable
+// TypeNativeFunctionWithProps (pkg/builtins/function_init.go, so that
+// Function.prototype() itself is a valid no-op call per spec), and its own
+// properties - including call/apply/bind/toString and
+// Symbol.hasInstance - live in that value's Properties side table, not in
+// vm.FunctionPrototype itself. Returns nil if FunctionPrototype is neither
+// shape (shouldn't happen once initialized) or its table isn't allocated.
+func (vm *VM) functionPrototypeOwnTable() *PlainObject {
+	switch vm.FunctionPrototype.Type() {
+	case TypeObject:
+		return vm.FunctionPrototype.AsPlainObject()
+	case TypeNativeFunctionWithProps:
+		if fp := vm.FunctionPrototype.AsNativeFunctionWithProps(); fp != nil {
+			return fp.Properties
+		}
+	}
+	return nil
+}
+
+// hasFunctionPrototypeSymbolProperty is hasFunctionPrototypeProperty for a
+// symbol key, used by OpIn's TypeFunction/TypeClosure/TypeBoundFunction/
+// TypeNativeFunction/TypeNativeFunctionWithProps cases to find an inherited
+// symbol property (e.g. Function.prototype[Symbol.hasInstance]) once a
+// callable's own Properties table doesn't have it. Before this existed,
+// each of those cases open-coded `vm.FunctionPrototype.AsPlainObject()`
+// directly - which is nil whenever FunctionPrototype is (as it always is
+// at runtime) a TypeNativeFunctionWithProps rather than a TypeObject, so
+// `vm.FunctionPrototype.IsObject()` was false and the walk never even
+// started. `Symbol.hasInstance in someFunction` answered false even though
+// `Symbol.hasInstance in Function.prototype` (addressed directly, going
+// through OpIn's own TypeNativeFunctionWithProps-aware handling) correctly
+// answered true, and even though the property demonstrably exists.
+func (vm *VM) hasFunctionPrototypeSymbolProperty(key PropertyKey) bool {
+	for cur := vm.functionPrototypeOwnTable(); cur != nil; {
+		if _, ok := cur.GetOwnByKey(key); ok {
+			return true
+		}
+		pv := cur.GetPrototype()
+		if !pv.IsObject() {
+			return false
+		}
+		cur = pv.AsPlainObject()
 	}
 	return false
 }
@@ -15242,7 +18768,7 @@ func (vm *VM) isUnscopable(withObj Value, propName string) (bool, bool) {
 		}
 
 		// Check if handler has a 'get' trap
-		getTrap, hasGetTrap := proxy.handler.AsPlainObject().GetOwn("get")
+		getTrap, hasGetTrap := proxyGetTrap(proxy.handler, "get")
 		if hasGetTrap && getTrap.IsCallable() {
 			// Call handler.get(target, Symbol.unscopables, receiver)
 			trapArgs := []Value{proxy.target, vm.SymbolUnscopables, withObj}
@@ -15261,17 +18787,31 @@ func (vm *VM) isUnscopable(withObj Value, propName string) (bool, bool) {
 			unscopablesVal = result
 			hasUnscopables = result.Type() != TypeUndefined
 		} else {
-			// No get trap, fallback to target
-			if proxy.target.Type() == TypeObject {
-				var err error
-				unscopablesVal, hasUnscopables, err = vm.GetSymbolPropertyWithGetter(proxy.target, vm.SymbolUnscopables)
-				if err != nil {
-					return false, true
-				}
-				if vm.unwinding {
-					return false, true
-				}
+			// No get trap, fallback to target.[[Get]] - via
+			// getSymbolPropertyWithReceiver (pkg/vm/vm_init.go, the
+			// symbol-key twin of getPropertyWithReceiver), not
+			// GetSymbolPropertyWithGetter, which - despite its name
+			// suggesting general symbol-property support - only ever
+			// handles a TypeObject or TypeRegExp obj directly and falls
+			// to "For non-objects, just return undefined" for anything
+			// else, TypeProxy included; it was ALSO wrongly assumed
+			// (by an earlier version of this fix, based on misreading an
+			// unrelated function's switch case while grepping the whole
+			// file) to already have Proxy support, so simply dropping the
+			// old `if proxy.target.Type() == TypeObject` guard here
+			// wasn't enough on its own - it still needed a helper that
+			// actually recurses through a further-nested Proxy target,
+			// which getSymbolPropertyWithReceiver already does (mirrors
+			// getPropertyWithReceiver's own TypeProxy case).
+			result, err := vm.getSymbolPropertyWithReceiver(proxy.target, vm.SymbolUnscopables, withObj)
+			if err != nil {
+				return false, true
 			}
+			if vm.unwinding {
+				return false, true
+			}
+			unscopablesVal = result
+			hasUnscopables = result.Type() != TypeUndefined
 		}
 
 	default:
@@ -15287,7 +18827,24 @@ func (vm *VM) isUnscopable(withObj Value, propName string) (bool, bool) {
 	// This must trigger getters on the unscopables object
 	excludeVal, err := vm.GetProperty(unscopablesVal, propName)
 	if err != nil {
-		// Error thrown during getter execution - propagate it
+		// Error thrown during getter execution - re-throw so the exception is
+		// actually in flight, then report hadError, the same way the Proxy
+		// get-trap branch above does. Returning a bare hadError=true used to
+		// be enough only because vm.Call left vm.unwinding set after handing
+		// the exception off as a Go error, and this function's contract is
+		// "if hadError, check vm.unwinding" (see the doc comment). Once
+		// vm.Call clears that flag (#142), a throwing getter on the
+		// unscopables object was silently swallowed instead - caught by
+		// language/statements/with/unscopables-prop-get-err.js.
+		//
+		// Do NOT add the same re-throw to the two GetSymbolPropertyWithGetter
+		// error paths above: that function already puts the exception in
+		// flight itself, so re-throwing there double-throws and breaks
+		// language/statements/with/unscopables-get-err.js. Only this
+		// vm.GetProperty path needs it.
+		if ee, ok := err.(ExceptionError); ok {
+			vm.throwException(ee.GetExceptionValue())
+		}
 		return false, true
 	}
 	if vm.unwinding {
@@ -15298,12 +18855,59 @@ func (vm *VM) isUnscopable(withObj Value, propName string) (bool, bool) {
 	return excludeVal.IsTruthy(), false
 }
 
+// runtimeErrorAt is runtimeError with a real source position supplied by the
+// caller, for the cases where one is actually known.
+//
+// runtimeError below can only synthesize a position from the *currently
+// executing* frame, which is the right answer for an error raised by the code
+// in that frame and the wrong answer whenever the failure is really about some
+// other source entirely - a module that failed to compile, say, whose own
+// diagnostic already knows its exact line, column and file (#148). Passing
+// that position through means errors.DisplayErrors renders the caret and
+// snippet against the file that actually failed instead of falling back to
+// whatever source the embedder happened to hand it.
+//
+// FileName is re-pointed at the supplied position's own source when it has
+// one, so RuntimeError.Error()'s "file:line:column" triple stays internally
+// consistent rather than labelling another file's line with "<script>".
+// FunctionName is left at the synthesized frame's value: the executing
+// function genuinely is the frame's, it just isn't where the failure lives.
+func (vm *VM) runtimeErrorAt(pos errors.Position, format string, args ...interface{}) InterpretResult {
+	result := vm.runtimeError(format, args...)
+	if len(vm.errors) > 0 {
+		if re, ok := vm.errors[len(vm.errors)-1].(*errors.RuntimeError); ok {
+			re.Position = pos
+			if pos.Source != nil {
+				re.FileName = pos.Source.DisplayPath()
+			}
+		}
+	}
+	return result
+}
+
+// runtimeErrorFrom is runtimeErrorAt when the real position has to be dug out
+// of an opaque error first, falling back to runtimeError's frame synthesis when
+// the error carries no position at all.
+func (vm *VM) runtimeErrorFrom(cause error, format string, args ...interface{}) InterpretResult {
+	if pos, ok := errors.PositionOf(cause); ok {
+		return vm.runtimeErrorAt(pos, format, args...)
+	}
+	return vm.runtimeError(format, args...)
+}
+
 // runtimeError formats a runtime error message, appends it to the VM's error list,
 // and returns the InterpretRuntimeError status.
 func (vm *VM) runtimeError(format string, args ...interface{}) InterpretResult {
 
-	// Get the current frame to access chunk and IP
-	if vm.frameCount == 0 {
+	// Get the current frame to access chunk and IP.
+	//
+	// `< 1`, not `== 0`: this is the *reporting* path, reached from the panic
+	// recovery in run(), so it must stay safe even when frame bookkeeping is
+	// already broken. With `== 0` a negative frameCount fell through to
+	// vm.frames[frameCount-1] and panicked a second time, which is how #156
+	// printed "runtimeError itself panicked while reporting the above" and
+	// buried the original diagnostic.
+	if vm.frameCount < 1 {
 		// Should not happen if called during run()
 		// Create a generic error if no frame context
 		runtimeErr := &errors.RuntimeError{
@@ -15320,6 +18924,7 @@ func (vm *VM) runtimeError(format string, args ...interface{}) InterpretResult {
 	// ip points to the *next* instruction, error occurred at ip-1
 	instructionPos := frame.ip - 1
 	line := 0
+	column := 0
 	funcName := "<script>"
 
 	// Safety check for chunk and bounds before calling GetLine
@@ -15334,34 +18939,66 @@ func (vm *VM) runtimeError(format string, args ...interface{}) InterpretResult {
 			funcName = "<anonymous>"
 		}
 
-		// Ensure instructionPos is valid (non-negative and within bounds)
-		if instructionPos >= 0 && instructionPos < len(chunk.Lines) {
+		// Ensure instructionPos is valid (non-negative and within bounds).
+		// lineOffset tracks whichever offset actually supplied the line, so
+		// the column lookup below (#153) points at the same instruction
+		// rather than possibly-mismatched fallback offsets.
+		lineOffset := -1
+		if instructionPos >= 0 && instructionPos < chunk.LineBytes() {
 			line = chunk.GetLine(instructionPos)
-		} else if frame.ip >= 0 && frame.ip < len(chunk.Lines) {
+			lineOffset = instructionPos
+		} else if frame.ip >= 0 && frame.ip < chunk.LineBytes() {
 			// If ip-1 is invalid, try using ip itself
 			line = chunk.GetLine(frame.ip)
-		} else if len(chunk.Lines) > 0 {
+			lineOffset = frame.ip
+		} else if chunk.LineBytes() > 0 {
 			// Fallback: use the first line if available
-			line = chunk.Lines[0]
+			line = chunk.GetLine(0)
+			lineOffset = 0
 		}
 		// If line is still 0 and we have code, default to line 1
 		if line == 0 && len(chunk.Code) > 0 {
 			line = 1
 		}
+		// Column comes from the chunk's sparse Columns table (#153) - only
+		// approximate (the start of whichever source line the compiler most
+		// recently entered at or before lineOffset, not necessarily the exact
+		// token), but real position data beats a hardcoded column 1. Chunks
+		// compiled before this table existed, or with no line data at all,
+		// leave column at 0 and fall through to the column-1 default below.
+		if lineOffset >= 0 {
+			column = chunk.GetColumn(lineOffset)
+		}
+	}
+	if column == 0 {
+		column = 1
 	}
 
 	msg := fmt.Sprintf(format, args...)
 
+	// Attach the executing frame's own source file. The line above came out of
+	// that frame's line table, so reporting it against any other file - which is
+	// what a nil Source does, since DisplayErrors then falls back to whatever
+	// the embedder passed, i.e. the entry script - underlines an unrelated line
+	// of an unrelated file (#148). column above came out of the chunk's sparse
+	// Columns table (#153); it's only approximate, and falls back to 1 for
+	// chunks with no recorded column data.
+	src := frameSource(frame)
+	fileName := "<script>" // TODO: name host-built chunks better
+	if src != nil {
+		fileName = src.DisplayPath()
+	}
 	runtimeErr := &errors.RuntimeError{
 		Position: errors.Position{
 			Line:     line,
-			Column:   1, // Default to column 1
+			Column:   column,
 			StartPos: 0,
 			EndPos:   0,
+			Source:   src,
 		},
 		Msg:          msg,
 		FunctionName: funcName,
-		FileName:     "<script>", // TODO: Add actual filename tracking
+		FileName:     fileName,
 	}
 	vm.errors = append(vm.errors, runtimeErr)
 
@@ -15517,18 +19154,127 @@ func (vm *VM) parseArrayIndex(key string) (int, bool) {
 func (vm *VM) extractSpreadArguments(iterableVal Value) ([]Value, error) {
 	switch iterableVal.Type() {
 	case TypeArray:
-		// Fast path for arrays
+		// A real spread reads the source through its default iterator
+		// (%Array.prototype%[Symbol.iterator]), which reads each index via
+		// ordinary [[Get]]:
+		//  - [[Get]] on a hole (from `delete arr[i]`, a literal elision
+		//    `[1,,3]`, or `new Array(n)`) always yields a genuine, PRESENT
+		//    `undefined`, never "no property at all" - so the spread result
+		//    must never itself contain a hole, and it must go all the way to
+		//    the array's actual `.length` rather than stopping at
+		//    `len(elements)` (e.g. `new Array(6)`, or `arr.length = 6` on a
+		//    3-element array - see ArrayObject.SetLength, which deliberately
+		//    never grows the elements slice on its own) (paserati#309).
+		//  - an own accessor installed via Object.defineProperty (at any
+		//    index, including a plain in-bounds one; DefineAccessorProperty
+		//    never touches `elements`, it only ever writes to
+		//    getters/setters/propertyDesc, so an accessor index's raw
+		//    backing slot is stale or a leftover Hole) must have its getter
+		//    invoked, exactly like plain property access (`a[i]`) or the
+		//    generic Array.prototype methods already do via arrayLikeGet
+		//    (pkg/builtins/array_generic.go - this can't call that helper
+		//    directly, since pkg/builtins imports pkg/vm, not the other way
+		//    around, so the same accessor-first precedence is duplicated
+		//    here instead). A getter that throws propagates as this
+		//    function's error, matching a thrown exception during a real
+		//    spread (paserati#314).
 		arrayObj := AsArray(iterableVal)
-		args := make([]Value, len(arrayObj.elements))
-		copy(args, arrayObj.elements)
+		length := arrayObj.length
+		args := make([]Value, length)
+		if !arrayObj.HasAccessors() && vm.arrayMissingIndexIsUndefined(arrayObj) {
+			// Fast path for the common case: no own accessor anywhere on
+			// the array, so ordinary [[Get]] never needs to call into
+			// script. arrayObj.Get(i) already resolves a Hole to Undefined
+			// and returns Undefined for any out-of-slice index up to
+			// length, and re-reads the live slice on every call, so it's
+			// safe even though nothing here can mutate the array mid-loop.
+			for i := 0; i < length; i++ {
+				args[i] = arrayObj.Get(i)
+			}
+			return args, nil
+		}
+		// Slow path: an own accessor, or an index property on the prototype
+		// chain that a hole reads through to (full [[Get]]). A getter is
+		// arbitrary script: it can shrink (or replace) `elements` out from
+		// under this loop (`a.length = 0`, `a.pop()`, ...) before a later
+		// iteration's read runs. arrayObj.Get(i) re-checks the live slice
+		// length on every non-accessor read rather than trusting a
+		// snapshot - an index the getter invalidated reads as Undefined
+		// (consistent with arr.Get/HasIndex's own out-of-bounds behavior)
+		// instead of a Go slice-bounds panic.
+		for i := 0; i < length; i++ {
+			v, err := vm.arrayGetIndex(arrayObj, i)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = v
+		}
+		return args, nil
+
+	case TypeTypedArray:
+		// TypedArrays are iterable via %TypedArray%.prototype[Symbol.iterator],
+		// which is exactly why for-of/destructuring/Array.from already spread
+		// them correctly (paserati#498) - but this switch's default branch's
+		// prototype-chain walk only knows TypeObject/TypeGenerator/
+		// TypeAsyncGenerator/TypeDictObject, and a raw TypedArrayObject value
+		// is none of those, so it always fell straight to "is not iterable"
+		// before reaching here. Read elements directly, mirroring the
+		// TypeArray fast path above.
+		ta := iterableVal.AsTypedArray()
+		length := ta.GetLength()
+		args := make([]Value, length)
+		for i := 0; i < length; i++ {
+			args[i] = ta.GetElement(i)
+		}
+		return args, nil
+
+	case TypeArguments:
+		// Fast path for the arguments object (paserati#182). It's genuinely
+		// iterable - argsObj[Symbol.iterator] is set as a real own property
+		// at creation time (see OpLoadArguments), which is exactly why
+		// for-of/Array.from/destructuring already work on it - but this
+		// switch's default branch below only walks a hand-picked list of
+		// types (TypeObject/TypeGenerator/TypeAsyncGenerator/TypeDictObject)
+		// looking for Symbol.iterator via their *prototype chain*, and
+		// TypeArguments was never one of them, so it always fell through to
+		// "is not iterable". Read each index through argumentsGet (not the
+		// raw args/mapped parameter slots directly) so a live-mapped parameter
+		// register, a deleted index, or a defineProperty-installed accessor
+		// on some index is honored exactly the way plain property access on
+		// arguments already respects it elsewhere. Likewise for "length"
+		// itself: `arguments.length = n` stores an override in namedProps
+		// rather than the raw length field (see op_setprop.go's TypeArguments
+		// case) - check it first, matching the same "check GetNamedProp
+		// before the raw field" pattern property_helpers.go's own
+		// "length" lookup already uses for arguments.
+		argsObj := AsArguments(iterableVal)
+		length := argsObj.length
+		if v, ok := argsObj.GetNamedProp("length"); ok {
+			length = int(v.ToFloat())
+		}
+		args := make([]Value, 0, length)
+		for i := 0; i < length; i++ {
+			val, err := vm.argumentsGet(argsObj, strconv.Itoa(i))
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, val)
+		}
 		return args, nil
 
 	case TypeString:
-		// Strings are iterable - spread into individual characters
-		str := AsString(iterableVal)
-		args := make([]Value, 0, len(str))
-		for _, char := range str {
-			args = append(args, NewString(string(char)))
+		// Strings are iterable by code point over their UTF-16 view (the same
+		// elements String.prototype[Symbol.iterator] yields): a surrogate pair is
+		// one element, a lone surrogate is one element kept as WTF-8.
+		units := StringToUTF16(AsString(iterableVal))
+		args := make([]Value, 0, len(units))
+		for i := 0; i < len(units); i++ {
+			n := 1
+			if units[i] >= 0xD800 && units[i] <= 0xDBFF && i+1 < len(units) && units[i+1] >= 0xDC00 && units[i+1] <= 0xDFFF {
+				n = 2
+			}
+			args = append(args, NewString(UTF16ToString(units[i:i+n])))
+			i += n - 1
 		}
 		return args, nil
 
@@ -15586,7 +19332,8 @@ func (vm *VM) extractSpreadArguments(iterableVal Value) ([]Value, error) {
 			// Each entry is a [key, value] pair
 			pairVal := NewArray()
 			pairArr := pairVal.AsArray()
-			pairArr.elements = []Value{key, value}
+			pairArr.Append(key)
+			pairArr.Append(value)
 			args = append(args, pairVal)
 		})
 		return args, nil
@@ -15627,21 +19374,19 @@ func (vm *VM) extractSpreadArguments(iterableVal Value) ([]Value, error) {
 
 				current = obj.prototype
 			} else if current.Type() == TypeGenerator {
-				// Generator objects delegate to their prototype
+				// Generator objects delegate to their prototype - a plain
+				// Value now (not always a *PlainObject; see GeneratorObject's
+				// Prototype field, changed for #418), so an explicit
+				// Object.setPrototypeOf(gen, null) correctly ends the walk
+				// here via the loop's own Null/Undefined check below, rather
+				// than needing its own nil guard.
 				genObj := current.AsGenerator()
-				if genObj.Prototype != nil {
-					current = NewValueFromPlainObject(genObj.Prototype)
-				} else {
-					break
-				}
+				current = genObj.Prototype
 			} else if current.Type() == TypeAsyncGenerator {
-				// AsyncGenerator objects delegate to their prototype
+				// AsyncGenerator objects delegate to their prototype - see
+				// the TypeGenerator case just above.
 				genObj := current.AsAsyncGenerator()
-				if genObj.Prototype != nil {
-					current = NewValueFromPlainObject(genObj.Prototype)
-				} else {
-					break
-				}
+				current = genObj.Prototype
 			} else if current.Type() == TypeDictObject {
 				// DictObject support (simplified)
 				// DictObjects don't typically use Symbols or complex prototype chains in this VM
@@ -15664,7 +19409,7 @@ func (vm *VM) extractSpreadArguments(iterableVal Value) ([]Value, error) {
 			return nil, err
 		}
 
-		if iterator.Type() != TypeObject && iterator.Type() != TypeDictObject {
+		if !iterator.IsObject() && !iterator.IsCallable() { // a generator object is an iterator too
 			return nil, vm.NewTypeError("Iterator is not an object")
 		}
 
@@ -15742,21 +19487,21 @@ func (vm *VM) IsInStrictMode() bool {
 // NewBooleanObject creates a Boolean wrapper object with the given primitive value
 func (vm *VM) NewBooleanObject(primitiveValue bool) Value {
 	obj := NewObject(vm.BooleanPrototype).AsPlainObject()
-	obj.SetOwnNonEnumerable("[[PrimitiveValue]]", BooleanValue(primitiveValue))
+	obj.SetInternal("[[PrimitiveValue]]", BooleanValue(primitiveValue))
 	return NewValueFromPlainObject(obj)
 }
 
 // NewNumberObject creates a Number wrapper object with the given primitive value
 func (vm *VM) NewNumberObject(primitiveValue float64) Value {
 	obj := NewObject(vm.NumberPrototype).AsPlainObject()
-	obj.SetOwnNonEnumerable("[[PrimitiveValue]]", NumberValue(primitiveValue))
+	obj.SetInternal("[[PrimitiveValue]]", NumberValue(primitiveValue))
 	return NewValueFromPlainObject(obj)
 }
 
 // NewStringObject creates a String wrapper object with the given primitive value
 func (vm *VM) NewStringObject(primitiveValue string) Value {
 	obj := NewObject(vm.StringPrototype).AsPlainObject()
-	obj.SetOwnNonEnumerable("[[PrimitiveValue]]", NewString(primitiveValue))
+	obj.SetInternal("[[PrimitiveValue]]", NewString(primitiveValue))
 
 	// Add indexed character properties per ECMAScript String exotic object
 	// Each character is enumerable, non-writable, non-configurable
@@ -15764,9 +19509,11 @@ func (vm *VM) NewStringObject(primitiveValue string) Value {
 	wFalse := false
 	eTrue := true
 	cFalse := false
-	for i, ch := range utf16 {
+	for i := range utf16 {
 		key := strconv.Itoa(i)
-		obj.DefineOwnProperty(key, NewString(string(rune(ch))), &wFalse, &eTrue, &cFalse)
+		// UTF16ToString keeps a lone surrogate half (WTF-8); string(rune(ch))
+		// would turn it into U+FFFD.
+		obj.DefineOwnProperty(key, NewString(UTF16ToString(utf16[i:i+1])), &wFalse, &eTrue, &cFalse)
 	}
 
 	// Add length property (number of UTF-16 code units)
@@ -15779,7 +19526,7 @@ func (vm *VM) NewStringObject(primitiveValue string) Value {
 // NewSymbolObject creates a Symbol wrapper object with the given primitive value
 func (vm *VM) NewSymbolObject(symbolValue Value) Value {
 	obj := NewObject(vm.SymbolPrototype).AsPlainObject()
-	obj.SetOwnNonEnumerable("[[PrimitiveValue]]", symbolValue)
+	obj.SetInternal("[[PrimitiveValue]]", symbolValue)
 	return NewValueFromPlainObject(obj)
 }
 
@@ -16012,6 +19759,10 @@ func stringNeedsUTF16Comparison(s string) bool {
 	return false
 }
 
+// CompareStringsUTF16 orders two strings by UTF-16 code units (IsLessThan on
+// strings): -1, 0 or 1.
+func CompareStringsUTF16(a, b string) int { return compareStringsUTF16(a, b) }
+
 // compareStringsUTF16 compares two strings using UTF-16 code unit ordering
 // Returns -1 if a < b, 0 if a == b, 1 if a > b
 func compareStringsUTF16(a, b string) int {
@@ -16062,77 +19813,8 @@ func compareStrings(a, b string) int {
 	return compareStringsUTF16(a, b)
 }
 
-// UTF16Length returns the number of UTF-16 code units in a string
-// This is the correct length for JavaScript string.length property
-func UTF16Length(s string) int {
-	return len(StringToUTF16(s))
-}
-
-// StringToUTF16 converts a Go string (UTF-8/WTF-8) to UTF-16 code units
-// This handles WTF-8 encoded lone surrogates that our lexer produces
-func StringToUTF16(s string) []uint16 {
-	result := make([]uint16, 0, len(s))
-	bytes := []byte(s)
-	i := 0
-
-	for i < len(bytes) {
-		b := bytes[i]
-		if b < 0x80 {
-			// ASCII
-			result = append(result, uint16(b))
-			i++
-		} else if b < 0xC0 {
-			// Invalid leading byte, treat as single byte
-			result = append(result, uint16(b))
-			i++
-		} else if b < 0xE0 {
-			// 2-byte sequence
-			if i+1 < len(bytes) {
-				r := rune(b&0x1F)<<6 | rune(bytes[i+1]&0x3F)
-				result = append(result, uint16(r))
-				i += 2
-			} else {
-				result = append(result, uint16(b))
-				i++
-			}
-		} else if b < 0xF0 {
-			// 3-byte sequence - check for WTF-8 surrogate encoding
-			if i+2 < len(bytes) {
-				b2 := bytes[i+1]
-				b3 := bytes[i+2]
-				// Decode the code point
-				r := rune(b&0x0F)<<12 | rune(b2&0x3F)<<6 | rune(b3&0x3F)
-				// This handles both regular BMP chars and WTF-8 surrogates
-				result = append(result, uint16(r))
-				i += 3
-			} else {
-				result = append(result, uint16(b))
-				i++
-			}
-		} else if b < 0xF8 {
-			// 4-byte sequence - supplementary character
-			if i+3 < len(bytes) {
-				r := rune(b&0x07)<<18 | rune(bytes[i+1]&0x3F)<<12 |
-					rune(bytes[i+2]&0x3F)<<6 | rune(bytes[i+3]&0x3F)
-				// Convert to surrogate pair
-				r -= 0x10000
-				high := uint16(0xD800 + (r >> 10))
-				low := uint16(0xDC00 + (r & 0x3FF))
-				result = append(result, high, low)
-				i += 4
-			} else {
-				result = append(result, uint16(b))
-				i++
-			}
-		} else {
-			// Invalid UTF-8 leading byte
-			result = append(result, uint16(b))
-			i++
-		}
-	}
-
-	return result
-}
+// UTF16Length, StringToUTF16, UTF16CodeUnitAt, UTF16CodePointAt and the string
+// classification cache that backs them live in string_utf16.go.
 
 // UTF16ToString converts a slice of UTF-16 code units back to a Go string
 // This preserves lone surrogates using WTF-8 encoding (same as lexer)
@@ -16223,6 +19905,17 @@ func (vm *VM) stringToBigInt(str string) (*big.Int, bool) {
 	return result, true
 }
 
+// exceptionPending reports whether a helper-context property lookup left an
+// exception in flight. opGetProp/opGetPropSymbol signal a throw three different
+// ways depending on where the handler lives: InterpretRuntimeError when nothing
+// caught it, vm.unwinding while it is still propagating outward, and
+// vm.handlerFound (with status InterpretOK and unwinding already cleared) when a
+// catch block in the *current* frame claimed it. Only the last one is easy to
+// miss, and it is exactly the shape a throwing getter inside a try block takes.
+func (vm *VM) exceptionPending(status InterpretResult) bool {
+	return status == InterpretRuntimeError || vm.unwinding || vm.handlerFound
+}
+
 // toPrimitive implements JavaScript ToPrimitive abstract operation
 // hint can be "string", "number", or "default"
 func (vm *VM) toPrimitive(val Value, hint string) Value {
@@ -16241,7 +19934,13 @@ func (vm *VM) toPrimitive(val Value, hint string) Value {
 	if hint == "default" {
 		// Check if this is a Date object by looking for getTime method
 		var getTimeMethod Value
-		if ok, _, _ := vm.opGetProp(nil, 0, &val, "getTime", &getTimeMethod); ok {
+		ok, status, _ := vm.opGetProp(nil, 0, &val, "getTime", &getTimeMethod)
+		// A "getTime" accessor that throws leaves an exception pending; report it
+		// to the caller instead of probing on. See exceptionPending below.
+		if vm.exceptionPending(status) {
+			return Undefined
+		}
+		if ok {
 			if getTimeMethod.Type() == TypeNativeFunction || getTimeMethod.Type() == TypeNativeFunctionWithProps {
 				// This looks like a Date object - use "string" hint
 				hint = "string"
@@ -16254,8 +19953,8 @@ func (vm *VM) toPrimitive(val Value, hint string) Value {
 	var toPrimMethod Value
 	if vm.SymbolToPrimitive.Type() != TypeUndefined {
 		ok, status, _ := vm.opGetPropSymbol(nil, 0, &val, vm.SymbolToPrimitive, &toPrimMethod)
-		// If getter threw an error, return undefined (exception is already set)
-		if status == InterpretRuntimeError {
+		// If the lookup threw, return undefined (the exception is already pending).
+		if vm.exceptionPending(status) {
 			return Undefined
 		}
 		if ok {
@@ -16308,9 +20007,19 @@ func (vm *VM) toPrimitive(val Value, hint string) Value {
 	}
 
 	for _, methodName := range methods {
-		// Try to get the method
+		// Try to get the method. A throwing accessor for valueOf/toString
+		// propagates: the exception is already set, so stop here (mirrors the
+		// @@toPrimitive lookup above).
 		var methodVal Value
-		if ok, _, _ := vm.opGetProp(nil, 0, &val, methodName, &methodVal); ok {
+		ok, status, _ := vm.opGetProp(nil, 0, &val, methodName, &methodVal)
+		// A throwing accessor (e.g. `{ get toString() { throw ... } }`) leaves an
+		// exception pending and reports ok == false. Without this check the loop
+		// would treat it as "no such method", fall through to step 6 and throw a
+		// bogus "Cannot convert object to primitive value" over the real error.
+		if vm.exceptionPending(status) {
+			return Undefined
+		}
+		if ok {
 			// Check if it's a function
 			if methodVal.Type() == TypeFunction || methodVal.Type() == TypeClosure ||
 				methodVal.Type() == TypeNativeFunction || methodVal.Type() == TypeNativeFunctionWithProps {
@@ -16577,10 +20286,14 @@ func (vm *VM) executeGeneratorPrologue(genObj *GeneratorObject) InterpretResult 
 	// Set generator state to GeneratorStart to indicate prologue execution
 	logGeneratorStateTransition(genObj, GeneratorStart, "executeGeneratorPrologue")
 
-	// Save register size for cleanup
+	// Save register size and window start for cleanup - captured now because
+	// the "zero out the generator frame" step below (success path) wipes
+	// regSlotBeforePush before the frame is actually popped.
 	regSize := 0
+	var regMark registerMark
 	if vm.frameCount > 0 {
 		regSize = len(vm.frames[vm.frameCount-1].registers)
+		regMark = vm.frames[vm.frameCount-1].regSlotBeforePush
 	}
 
 	if debugGeneratorStates {
@@ -16600,11 +20313,12 @@ func (vm *VM) executeGeneratorPrologue(genObj *GeneratorObject) InterpretResult 
 	if status != InterpretOK {
 		// Prologue failed - save the exception before cleaning up
 		savedException := vm.currentException
-		if savedException.Type() == TypeUndefined {
-			savedException = vm.lastThrownException
-		}
-		if savedException.Type() == TypeUndefined {
-			savedException = NewString("Generator initialization failed")
+		if !vm.hasException {
+			if vm.unwinding {
+				savedException = vm.lastThrownException
+			} else {
+				savedException = NewString("Generator initialization failed")
+			}
 		}
 
 		if debugGeneratorStates {
@@ -16627,7 +20341,7 @@ func (vm *VM) executeGeneratorPrologue(genObj *GeneratorObject) InterpretResult 
 				fmt.Printf("[GEN STATE] executeGeneratorPrologue: Frame not popped by unwinding, popping it now\n")
 			}
 			vm.frameCount--
-			vm.nextRegSlot -= regSize
+			vm.regDir.popTo(regMark)
 		} else {
 			if debugGeneratorStates {
 				fmt.Printf("[GEN STATE] executeGeneratorPrologue: Frame was already popped by exception unwinding\n")
@@ -16637,7 +20351,7 @@ func (vm *VM) executeGeneratorPrologue(genObj *GeneratorObject) InterpretResult 
 		// Clear VM exception state - the prologue execution is now "erased"
 		vm.unwinding = false
 		vm.unwindingCrossedNative = false
-		vm.currentException = Null
+		vm.clearException()
 
 		// Return error with saved exception in lastThrownException
 		vm.lastThrownException = savedException
@@ -16661,7 +20375,7 @@ func (vm *VM) executeGeneratorPrologue(genObj *GeneratorObject) InterpretResult 
 	// Clean up frame (only on success)
 	if vm.frameCount > 0 {
 		vm.frameCount--
-		vm.nextRegSlot -= regSize
+		vm.regDir.popTo(regMark)
 		if debugGeneratorStates {
 			fmt.Printf("[GEN STATE] executeGeneratorPrologue: Cleaned up frame, frameCount now=%d\n", vm.frameCount)
 		}
@@ -16748,8 +20462,10 @@ func (vm *VM) startGenerator(genObj *GeneratorObject, sentValue Value) (Value, e
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Use prepareCall to set up the generator function call with the stored arguments and 'this' value
@@ -16786,10 +20502,12 @@ func (vm *VM) startGenerator(genObj *GeneratorObject, sentValue Value) (Value, e
 	// Initialize generator state
 	genObj.State = GeneratorExecuting
 
-	// Get register size for cleanup
+	// Get register size/window for cleanup
 	regSize := 0
+	var regMark registerMark
 	if vm.frameCount > 1 {
 		regSize = len(vm.frames[vm.frameCount-1].registers)
+		regMark = vm.frames[vm.frameCount-1].regSlotBeforePush
 	}
 
 	// Execute the VM run loop - it will return when the generator yields or the sentinel frame is hit
@@ -16805,16 +20523,29 @@ func (vm *VM) startGenerator(genObj *GeneratorObject, sentValue Value) (Value, e
 		// During exception, frames may still be on the stack
 		vm.frameCount-- // Pop generator frame (or already popped during unwind)
 		if vm.frameCount > 0 && regSize > 0 {
-			vm.nextRegSlot -= regSize
+			vm.regDir.popTo(regMark)
 		}
 		// Pop the sentinel frame if present
 		if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
 			vm.frameCount--
 		}
 
-		if vm.unwinding && vm.currentException != Null {
-			return Undefined, exceptionError{exception: vm.currentException}
+		// See the matching comment in resumeGenerator: we just manually popped
+		// past our own native boundary (the generator frame was isDirectCall=true
+		// and unwindException stopped there without popping it) and are handing
+		// the exception off to native Go code as a plain error. Fully clear the
+		// VM's unwinding state rather than leaving unwinding=true dangling - our
+		// caller may swallow this error entirely, and a stale unwinding=true
+		// would corrupt the next unrelated dispatch's view of VM state.
+		if vm.unwinding && vm.hasException {
+			ex := vm.currentException
+			vm.clearException()
+			vm.unwinding = false
+			vm.unwindingCrossedNative = false
+			return Undefined, exceptionError{exception: ex}
 		}
+		vm.unwinding = false
+		vm.unwindingCrossedNative = false
 		return Undefined, fmt.Errorf("runtime error during generator execution")
 	}
 
@@ -16826,7 +20557,7 @@ func (vm *VM) startGenerator(genObj *GeneratorObject, sentValue Value) (Value, e
 	if genObj.State == GeneratorSuspendedYield && regSize > 0 {
 		// Generator yielded - frames are still active, need to pop them
 		vm.frameCount-- // Pop generator frame
-		vm.nextRegSlot -= regSize
+		vm.regDir.popTo(regMark)
 
 		// Pop the sentinel frame
 		if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
@@ -16890,38 +20621,50 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Check if we have space for the generator frame
-	if vm.frameCount >= MaxFrames {
+	if vm.frameCount >= len(vm.frames) {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Stack overflow")
 	}
 
 	// Allocate registers for the generator function
 	regSize := funcObj.RegisterSize
-	if vm.nextRegSlot+regSize > len(vm.registerStack) {
+	newWindow, windowStart, pushMark, ok := vm.regDir.push(regSize)
+	if !ok {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Out of registers")
 	}
 
 	// Manually set up the generator frame for resumption (bypass prepareCall since we need custom setup)
 	frame := &vm.frames[vm.frameCount]
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+regSize]
+	frame.registers = newWindow
 	frame.allocatedRegSize = regSize           // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark         // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart         // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 	frame.ip = genObj.Frame.pc                 // Resume from saved PC
 	frame.targetRegister = destReg             // Target in sentinel frame
 	frame.thisValue = genObj.Frame.thisValue   // Restore the saved 'this' value
 	frame.homeObject = genObj.Frame.homeObject // Restore [[HomeObject]] for super property access
 	frame.isConstructorCall = false
-	frame.isDirectCall = true         // Mark as direct call for proper return handling
-	frame.isSentinelFrame = false     // Ensure sentinel flag is clear (frame slot may have been reused)
-	frame.argCount = len(genObj.Args) // Restore argument count
-	frame.args = genObj.Args          // Restore arguments
-	frame.argumentsObject = Undefined // Initialize arguments object (will be created on first access)
-	frame.generatorObj = genObj       // Link frame to generator object
+	frame.isDirectCall = true                      // Mark as direct call for proper return handling
+	frame.isSentinelFrame = false                  // Ensure sentinel flag is clear (frame slot may have been reused)
+	frame.openUpvalues = genObj.Frame.openUpvalues // Restore open-upvalue list carried across the suspend
+	frame.argCount = len(genObj.Args)              // Restore argument count
+	frame.args = genObj.Args                       // Restore arguments
+	frame.argumentsObject = Undefined              // Initialize arguments object (will be created on first access)
+	frame.generatorObj = genObj                    // Link frame to generator object
+	// #133: clear a stale promiseObj left by a previous occupant of this
+	// frame slot. Only executeAsyncFunctionBody/resumeAsyncFunction
+	// legitimately set this field; a leftover pointer here would make an
+	// `await` inside this generator body (e.g. an async generator's own
+	// body) misattribute its suspend state to that unrelated promise.
+	frame.promiseObj = nil
 
 	if closureObj != nil {
 		frame.closure = closureObj
@@ -16940,6 +20683,15 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 
 	// Restore register state from saved frame
 	copy(frame.registers, genObj.Frame.registers)
+	// Re-home any register-backed upvalue (relocated to the save buffer by the
+	// suspend that parked this generator) into this freshly allocated live
+	// register window, so this run's direct register reads/writes stay
+	// coherent with anything closed over the same binding (#247).
+	relocateOpenUpvalues(frame.openUpvalues, genObj.Frame.registers, frame.registers)
+	// Re-attach this generator's own spill-slot array (saved at suspend) -
+	// without this, frame.spillSlots would be whatever the reused CallFrame
+	// slot last held from an unrelated call.
+	frame.spillSlots = genObj.Frame.spillSlots
 
 	if debugGeneratorStates {
 		fmt.Printf("[GEN STATE] resumeGenerator: AFTER restore, frame.registers values:\n")
@@ -16960,7 +20712,7 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 	if genObj.DelegationResultReady {
 		// Get the bytecode to find the resultReg for the yield* loop
 		// The saved PC points to the OpJump instruction after OpYieldDelegated
-		// Structure: [OpYieldDelegated, resultReg, outputReg, iteratorReg, OpJump, offset_lo, offset_hi]
+		// Structure: [OpYieldDelegated, resultReg, outputReg, iteratorReg, OpJump, offset(4 bytes)]
 		// So code[pc-3] is resultReg
 		code := funcObj.Chunk.Code
 		savedPC := genObj.Frame.pc
@@ -16977,8 +20729,10 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 				frame.registers[resultReg] = NewValueFromPlainObject(iterResult)
 			}
 
-			// Advance PC past the OpJump instruction (1 byte opcode + 2 byte offset)
-			frame.ip = savedPC + 3
+			// Advance PC past the OpJump instruction (1 byte opcode + 4 byte
+			// offset - this said 2 since jump offsets were widened, landing
+			// mid-instruction: "Unknown opcode 255" in yield* throw tests).
+			frame.ip = savedPC + 5
 		}
 
 		// Clear the delegation result
@@ -16995,8 +20749,9 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 	}
 
 	// Update VM state
+	vm.trimFrameStacks()
 	vm.frameCount++
-	vm.nextRegSlot += regSize
+	vm.restoreFrameWithObjects(genObj.Frame.withObjects)
 
 	// Update generator state
 	genObj.State = GeneratorExecuting
@@ -17013,16 +20768,34 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 		// During exception, frames may still be on the stack
 		vm.frameCount-- // Pop generator frame (or already popped during unwind)
 		if vm.frameCount > 0 {
-			vm.nextRegSlot -= regSize
+			vm.regDir.popTo(pushMark)
 		}
 		// Pop the sentinel frame if present
 		if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
 			vm.frameCount--
 		}
 
-		if vm.unwinding && vm.currentException != Null {
-			return Undefined, exceptionError{exception: vm.currentException}
+		// We've fully unwound past our own native boundary (the generator frame
+		// above was isDirectCall=true, so unwindException stopped there without
+		// popping it - we just popped it manually) and are handing the exception
+		// off to native Go code as a plain error. Fully clear the VM's unwinding
+		// state (unwinding, unwindingCrossedNative, currentException) rather than
+		// leaving `unwinding=true` dangling: our caller may swallow this error
+		// entirely (e.g. AsyncGenerator.prototype.next converts it into a
+		// rejected promise and returns success), and a stale unwinding=true would
+		// then make the next unrelated VM dispatch check misread "still
+		// unwinding" and misbehave. If our caller does re-throw via
+		// vm.throwException(ex), that call starts a fresh, honest unwind from
+		// scratch (see the !vm.unwinding branch there), which is what we want.
+		if vm.unwinding && vm.hasException {
+			ex := vm.currentException
+			vm.clearException()
+			vm.unwinding = false
+			vm.unwindingCrossedNative = false
+			return Undefined, exceptionError{exception: ex}
 		}
+		vm.unwinding = false
+		vm.unwindingCrossedNative = false
 		return Undefined, exceptionError{exception: NewString("runtime error during generator resumption")}
 	}
 
@@ -17034,7 +20807,7 @@ func (vm *VM) resumeGenerator(genObj *GeneratorObject, sentValue Value) (Value, 
 	if genObj.State == GeneratorSuspendedYield {
 		// Generator yielded - frames are still active, need to pop them
 		vm.frameCount-- // Pop generator frame
-		vm.nextRegSlot -= regSize
+		vm.regDir.popTo(pushMark)
 		// Clear the popped frame to avoid stale references
 		vm.frames[vm.frameCount].generatorObj = nil
 		vm.frames[vm.frameCount].closure = nil
@@ -17081,22 +20854,27 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 				if debugExceptions {
 					fmt.Printf("[DEBUG resumeGeneratorWithException] Popping stale direct call frame %d\n", vm.frameCount-1)
 				}
-				// Reclaim registers
-				if f.closure != nil && f.closure.Fn != nil {
-					vm.nextRegSlot -= f.closure.Fn.RegisterSize
+				// Reclaim registers. Use allocatedRegSize (not closure.Fn.RegisterSize):
+				// it tracks actual allocation, which may exceed the frame's current
+				// function's own RegisterSize because of TCO expansion earlier in a
+				// tail-call chain (see the matching OpReturn* comments, and #399/B1).
+				if StrictRegWindowChecks {
+					vm.checkRegWindowRelease(f, f.allocatedRegSize, "resumeGeneratorWithException:staleDirectCall")
 				}
+				vm.regDir.popTo(f.regSlotBeforePush)
 				vm.frameCount--
 				break
 			}
 			// Pop non-sentinel, non-direct frames (shouldn't happen normally)
-			if f.closure != nil && f.closure.Fn != nil {
-				vm.nextRegSlot -= f.closure.Fn.RegisterSize
+			if StrictRegWindowChecks {
+				vm.checkRegWindowRelease(f, f.allocatedRegSize, "resumeGeneratorWithException:staleNonDirect")
 			}
+			vm.regDir.popTo(f.regSlotBeforePush)
 			vm.frameCount--
 		}
 		vm.unwinding = false
 		vm.unwindingCrossedNative = false
-		vm.currentException = Null
+		vm.clearException()
 	}
 
 	// Check if generator has saved state
@@ -17131,38 +20909,50 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Check if we have space for the generator frame
-	if vm.frameCount >= MaxFrames {
+	if vm.frameCount >= len(vm.frames) {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Stack overflow")
 	}
 
 	// Allocate registers for the generator function
 	regSize := funcObj.RegisterSize
-	if vm.nextRegSlot+regSize > len(vm.registerStack) {
+	newWindow, windowStart, pushMark, ok := vm.regDir.push(regSize)
+	if !ok {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Out of registers")
 	}
 
 	// Manually set up the generator frame for resumption (bypass prepareCall since we need custom setup)
 	frame := &vm.frames[vm.frameCount]
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+regSize]
+	frame.registers = newWindow
 	frame.allocatedRegSize = regSize           // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark         // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart         // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 	frame.ip = genObj.Frame.pc                 // Resume from saved PC
 	frame.targetRegister = destReg             // Target in sentinel frame
 	frame.thisValue = genObj.Frame.thisValue   // Restore the saved 'this' value
 	frame.homeObject = genObj.Frame.homeObject // Restore [[HomeObject]] for super property access
 	frame.isConstructorCall = false
-	frame.isDirectCall = false        // Don't mark as direct call so exceptions can be caught
-	frame.isSentinelFrame = false     // Ensure sentinel flag is clear (frame slot may have been reused)
-	frame.argCount = len(genObj.Args) // Restore argument count
-	frame.args = genObj.Args          // Restore arguments
-	frame.argumentsObject = Undefined // Initialize arguments object (will be created on first access)
-	frame.generatorObj = genObj       // Link frame to generator object
+	frame.isDirectCall = false                     // Don't mark as direct call so exceptions can be caught
+	frame.isSentinelFrame = false                  // Ensure sentinel flag is clear (frame slot may have been reused)
+	frame.openUpvalues = genObj.Frame.openUpvalues // Restore open-upvalue list carried across the suspend
+	frame.argCount = len(genObj.Args)              // Restore argument count
+	frame.args = genObj.Args                       // Restore arguments
+	frame.argumentsObject = Undefined              // Initialize arguments object (will be created on first access)
+	frame.generatorObj = genObj                    // Link frame to generator object
+	// #133: clear a stale promiseObj left by a previous occupant of this
+	// frame slot. Only executeAsyncFunctionBody/resumeAsyncFunction
+	// legitimately set this field; a leftover pointer here would make an
+	// `await` inside this generator body (e.g. an async generator's own
+	// body) misattribute its suspend state to that unrelated promise.
+	frame.promiseObj = nil
 
 	if closureObj != nil {
 		frame.closure = closureObj
@@ -17174,10 +20964,16 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 
 	// Restore register state from saved frame
 	copy(frame.registers, genObj.Frame.registers)
+	// Re-home any register-backed upvalue into this freshly allocated live
+	// register window (#247 - see relocateOpenUpvalues doc comment).
+	relocateOpenUpvalues(frame.openUpvalues, genObj.Frame.registers, frame.registers)
+	// Re-attach this generator's own spill-slot array (saved at suspend).
+	frame.spillSlots = genObj.Frame.spillSlots
 
 	// Update VM state
+	vm.trimFrameStacks()
 	vm.frameCount++
-	vm.nextRegSlot += regSize
+	vm.restoreFrameWithObjects(genObj.Frame.withObjects)
 
 	// Update generator state
 	genObj.State = GeneratorExecuting
@@ -17206,11 +21002,12 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 		// Clean up VM state
 		vm.unwinding = false
 		vm.unwindingCrossedNative = false
-		vm.currentException = Null
+		vm.clearException()
+		vm.closeCompletedGeneratorUpvalues(genObj)
 		// Pop frames we pushed
 		if vm.frameCount > 0 {
 			vm.frameCount-- // Pop generator frame
-			vm.nextRegSlot -= regSize
+			vm.regDir.popTo(pushMark)
 		}
 		if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
 			vm.frameCount-- // Pop sentinel frame
@@ -17226,7 +21023,28 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 		genObj.State = GeneratorCompleted
 		genObj.Done = true
 		genObj.Frame = nil
-		if vm.currentException != Null {
+		vm.closeCompletedGeneratorUpvalues(genObj)
+		// Unlike this function's other early returns above, this path
+		// previously left vm.frameCount/vm.nextRegSlot untouched - a real
+		// leak, distinct from #276's register-undercount panic, flagged in
+		// #276's own investigation but not itself the cause of that crash
+		// (a leak displaces future allocations, it can't shrink a frame's
+		// own window). Left unreclaimed, the generator+sentinel frames this
+		// call pushed stay "allocated" forever from the VM's point of view,
+		// visible only as accumulating register-stack/frame-stack pressure
+		// under repeated failed .throw() calls. Mirror resumeGenerator's own
+		// error-path cleanup so this call leaves the stack exactly as it
+		// found it, matching every other return in this function.
+		if vm.frameCount > 0 {
+			vm.frameCount--
+			if vm.frameCount > 0 {
+				vm.regDir.popTo(pushMark)
+			}
+		}
+		if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
+			vm.frameCount--
+		}
+		if vm.hasException {
 			return Undefined, exceptionError{exception: vm.currentException}
 		}
 		return Undefined, exceptionError{exception: NewString("runtime error during generator exception handling")}
@@ -17240,7 +21058,7 @@ func (vm *VM) resumeGeneratorWithException(genObj *GeneratorObject, exception Va
 	if genObj.State == GeneratorSuspendedYield {
 		// Generator yielded - frames are still active, need to pop them
 		vm.frameCount-- // Pop generator frame
-		vm.nextRegSlot -= regSize
+		vm.regDir.popTo(pushMark)
 		// Clear the popped frame to avoid stale references
 		vm.frames[vm.frameCount].generatorObj = nil
 		vm.frames[vm.frameCount].closure = nil
@@ -17300,38 +21118,50 @@ func (vm *VM) resumeGeneratorWithReturn(genObj *GeneratorObject, returnValue Val
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Check if we have space for the generator frame
-	if vm.frameCount >= MaxFrames {
+	if vm.frameCount >= len(vm.frames) {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Stack overflow")
 	}
 
 	// Allocate registers for the generator function
 	regSize := funcObj.RegisterSize
-	if vm.nextRegSlot+regSize > len(vm.registerStack) {
+	newWindow, windowStart, pushMark, ok := vm.regDir.push(regSize)
+	if !ok {
 		vm.frameCount-- // Remove sentinel frame
 		return Undefined, fmt.Errorf("Out of registers")
 	}
 
 	// Manually set up the generator frame for resumption (bypass prepareCall since we need custom setup)
 	frame := &vm.frames[vm.frameCount]
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+regSize]
+	frame.registers = newWindow
 	frame.allocatedRegSize = regSize           // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark         // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart         // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 	frame.ip = genObj.Frame.pc                 // Resume from saved PC
 	frame.targetRegister = destReg             // Target in sentinel frame
 	frame.thisValue = genObj.Frame.thisValue   // Restore the saved 'this' value
 	frame.homeObject = genObj.Frame.homeObject // Restore [[HomeObject]] for super property access
 	frame.isConstructorCall = false
-	frame.isDirectCall = false        // Don't mark as direct call so exceptions can be caught
-	frame.isSentinelFrame = false     // Ensure sentinel flag is clear (frame slot may have been reused)
-	frame.argCount = len(genObj.Args) // Restore argument count
-	frame.args = genObj.Args          // Restore arguments
-	frame.argumentsObject = Undefined // Initialize arguments object (will be created on first access)
-	frame.generatorObj = genObj       // Link frame to generator object
+	frame.isDirectCall = false                     // Don't mark as direct call so exceptions can be caught
+	frame.isSentinelFrame = false                  // Ensure sentinel flag is clear (frame slot may have been reused)
+	frame.openUpvalues = genObj.Frame.openUpvalues // Restore open-upvalue list carried across the suspend
+	frame.argCount = len(genObj.Args)              // Restore argument count
+	frame.args = genObj.Args                       // Restore arguments
+	frame.argumentsObject = Undefined              // Initialize arguments object (will be created on first access)
+	frame.generatorObj = genObj                    // Link frame to generator object
+	// #133: clear a stale promiseObj left by a previous occupant of this
+	// frame slot. Only executeAsyncFunctionBody/resumeAsyncFunction
+	// legitimately set this field; a leftover pointer here would make an
+	// `await` inside this generator body (e.g. an async generator's own
+	// body) misattribute its suspend state to that unrelated promise.
+	frame.promiseObj = nil
 
 	if closureObj != nil {
 		frame.closure = closureObj
@@ -17343,10 +21173,16 @@ func (vm *VM) resumeGeneratorWithReturn(genObj *GeneratorObject, returnValue Val
 
 	// Restore register state from saved frame
 	copy(frame.registers, genObj.Frame.registers)
+	// Re-home any register-backed upvalue into this freshly allocated live
+	// register window (#247 - see relocateOpenUpvalues doc comment).
+	relocateOpenUpvalues(frame.openUpvalues, genObj.Frame.registers, frame.registers)
+	// Re-attach this generator's own spill-slot array (saved at suspend).
+	frame.spillSlots = genObj.Frame.spillSlots
 
 	// Update VM state
+	vm.trimFrameStacks()
 	vm.frameCount++
-	vm.nextRegSlot += regSize
+	vm.restoreFrameWithObjects(genObj.Frame.withObjects)
 
 	// Update generator state
 	genObj.State = GeneratorExecuting
@@ -17394,6 +21230,27 @@ func (vm *VM) resumeGeneratorWithReturn(genObj *GeneratorObject, returnValue Val
 				status, result.ToString(), vm.currentException.ToString())
 		}
 		if status == InterpretRuntimeError {
+			// An error while running the finally/iterator-cleanup handler
+			// completes the generator (per resumeGeneratorWithException's
+			// identical handling) - this path previously left genObj.State
+			// as GeneratorExecuting forever and leaked the generator+sentinel
+			// frames this call pushed (same leak class as
+			// resumeGeneratorWithException's error path, see its comment;
+			// distinct from and not the cause of #276's register-undercount
+			// panic).
+			genObj.State = GeneratorCompleted
+			genObj.Done = true
+			genObj.Frame = nil
+			vm.closeCompletedGeneratorUpvalues(genObj)
+			if vm.frameCount > 0 {
+				vm.frameCount--
+				if vm.frameCount > 0 {
+					vm.regDir.popTo(pushMark)
+				}
+			}
+			if vm.frameCount > 0 && vm.frames[vm.frameCount-1].isSentinelFrame {
+				vm.frameCount--
+			}
 			// vm.run() returns the exception as the result value
 			if result != Null && result != Undefined {
 				if debugExceptions {
@@ -17402,7 +21259,7 @@ func (vm *VM) resumeGeneratorWithReturn(genObj *GeneratorObject, returnValue Val
 				return Undefined, exceptionError{exception: result}
 			}
 			// Fallback to currentException if result wasn't set
-			if vm.currentException != Null {
+			if vm.hasException {
 				if debugExceptions {
 					fmt.Printf("[DEBUG generator.return] Returning currentException: %s\n", vm.currentException.ToString())
 				}
@@ -17425,9 +21282,12 @@ func (vm *VM) resumeGeneratorWithReturn(genObj *GeneratorObject, returnValue Val
 		genObj.ReturnValue = returnValue
 		genObj.Frame = nil
 
-		// Pop the generator frame
+		// Pop the generator frame. Its open upvalues were just re-homed into
+		// this live window, which is about to be reused: close them first, or
+		// a closure the body created reads whatever lands there next (#755).
+		vm.closeCompletedGeneratorUpvalues(genObj)
 		vm.frameCount--
-		vm.nextRegSlot -= regSize
+		vm.regDir.popTo(pushMark)
 
 		// Pop the sentinel frame
 		vm.frameCount--
@@ -17467,7 +21327,7 @@ func (vm *VM) resumeAsyncFunction(promiseObj *PromiseObject, resolvedValue Value
 
 	// Save current VM state so we can restore if function suspends again
 	savedFrameCount := vm.frameCount
-	savedNextRegSlot := vm.nextRegSlot
+	savedRegMark := vm.regDir.mark()
 
 	// Set up caller context for sentinel frame approach
 	callerRegisters := make([]Value, 1)
@@ -17477,35 +21337,41 @@ func (vm *VM) resumeAsyncFunction(promiseObj *PromiseObject, resolvedValue Value
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Check if we have space for the async function frame
-	if vm.frameCount >= MaxFrames {
+	if vm.frameCount >= len(vm.frames) {
 		vm.frameCount = savedFrameCount // Restore
 		return Undefined, fmt.Errorf("Stack overflow")
 	}
 
 	// Allocate registers for the async function
 	regSize := funcObj.RegisterSize
-	if vm.nextRegSlot+regSize > len(vm.registerStack) {
+	newWindow, windowStart, pushMark, ok := vm.regDir.push(regSize)
+	if !ok {
 		vm.frameCount = savedFrameCount // Restore
 		return Undefined, fmt.Errorf("Out of registers")
 	}
 
 	// Manually set up the async function frame for resumption (bypass prepareCall since we need custom setup)
 	frame := &vm.frames[vm.frameCount]
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+regSize]
-	frame.allocatedRegSize = regSize             // Track actual allocation for proper cleanup
-	frame.ip = promiseObj.Frame.pc               // Resume from saved PC
-	frame.targetRegister = destReg               // Target in sentinel frame
-	frame.thisValue = promiseObj.ThisValue       // Restore original this value
+	frame.registers = newWindow
+	frame.allocatedRegSize = regSize               // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark             // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart             // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
+	frame.ip = promiseObj.Frame.pc                 // Resume from saved PC
+	frame.targetRegister = destReg                 // Target in sentinel frame
+	frame.thisValue = promiseObj.ThisValue         // Restore original this value
 	frame.homeObject = promiseObj.Frame.homeObject // Restore [[HomeObject]] for super property access
 	frame.isConstructorCall = false
-	frame.isDirectCall = true // Mark as direct call for proper return handling
-	frame.isSentinelFrame = false  // Clear sentinel flag - this frame slot may have been a sentinel in a previous call
-	frame.generatorObj = nil       // Clear generator object when reusing frame
+	frame.isDirectCall = true                          // Mark as direct call for proper return handling
+	frame.isSentinelFrame = false                      // Clear sentinel flag - this frame slot may have been a sentinel in a previous call
+	frame.openUpvalues = promiseObj.Frame.openUpvalues // Restore open-upvalue list carried across the await
+	frame.generatorObj = nil                           // Clear generator object when reusing frame
 	frame.argCount = 0
 	frame.promiseObj = promiseObj // Link frame to promise object
 
@@ -17519,6 +21385,11 @@ func (vm *VM) resumeAsyncFunction(promiseObj *PromiseObject, resolvedValue Value
 
 	// Restore register state from saved frame
 	copy(frame.registers, promiseObj.Frame.registers)
+	// Re-home any register-backed upvalue into this freshly allocated live
+	// register window (#247 - see relocateOpenUpvalues doc comment).
+	relocateOpenUpvalues(frame.openUpvalues, promiseObj.Frame.registers, frame.registers)
+	// Re-attach this async function's own spill-slot array (saved at suspend).
+	frame.spillSlots = promiseObj.Frame.spillSlots
 
 	// Store the resolved value in the register specified by the await instruction
 	if promiseObj.Frame != nil && int(promiseObj.Frame.outputReg) < len(frame.registers) {
@@ -17533,14 +21404,46 @@ func (vm *VM) resumeAsyncFunction(promiseObj *PromiseObject, resolvedValue Value
 	}
 
 	// Update VM state
+	vm.trimFrameStacks()
 	vm.frameCount++
-	vm.nextRegSlot += regSize
+	vm.restoreFrameWithObjects(promiseObj.Frame.withObjects)
 
 	// Clear the saved frame since we're resuming
 	// promiseObj.Frame = nil  // Don't clear yet - might await again
 
 	// Execute the VM run loop - it will return when the async function completes or awaits again
+	callerPending := vm.enterAsyncBody(promiseObj)
 	status, result := vm.run()
+	vm.leaveAsyncBody(callerPending)
+
+	if status == InterpretRuntimeError {
+		// Mirror resumeAsyncFunctionWithException's identical fix (paserati#118):
+		// code resumed here can throw with no handler (e.g. code that runs
+		// after the await point this function resumed from), and vm.run()
+		// surfacing InterpretRuntimeError this way never clears
+		// vm.unwinding/vm.currentException/vm.unwindingCrossedNative itself
+		// (unlike a handled catch - see handleCatchBlock's identical
+		// cleanup). Left uncleared, that stale state leaks into the very
+		// next, unrelated vm.run()/vm.Call invocation (e.g. the one that's
+		// about to invoke this rejection's own .then() callback) and gets
+		// misread as an already-pending exception, failing that unrelated
+		// call immediately regardless of what it actually does. This is
+		// also, unconditionally, a completion - an errored resumption never
+		// legitimately re-suspends, so promiseObj.Frame must be cleared
+		// here too, not left stale as if a future resumption were still
+		// expected.
+		exc, hadExc := vm.currentException, vm.hasException
+		vm.clearException()
+		vm.unwinding = false
+		vm.unwindingCrossedNative = false
+		vm.frameCount = savedFrameCount
+		vm.regDir.popTo(savedRegMark)
+		promiseObj.Frame = nil
+		if hadExc {
+			return Undefined, exceptionError{exception: exc}
+		}
+		return Undefined, exceptionError{exception: NewString("runtime error during async function resumption")}
+	}
 
 	// Clean up frames if function suspended at another await
 	// When the function completes normally via OpReturn, frames are already cleaned up.
@@ -17548,18 +21451,11 @@ func (vm *VM) resumeAsyncFunction(promiseObj *PromiseObject, resolvedValue Value
 	if vm.frameCount > savedFrameCount {
 		// Function suspended at another await - clean up frames
 		vm.frameCount = savedFrameCount
-		vm.nextRegSlot = savedNextRegSlot
+		vm.regDir.popTo(savedRegMark)
 		// promiseObj.Frame remains set for the next resumption
 	} else {
 		// Function completed normally - clear saved frame to signal completion
 		promiseObj.Frame = nil
-	}
-
-	if status == InterpretRuntimeError {
-		if vm.unwinding && vm.currentException != Null {
-			return Undefined, exceptionError{exception: vm.currentException}
-		}
-		return Undefined, exceptionError{exception: NewString("runtime error during async function resumption")}
 	}
 
 	return result, nil
@@ -17591,7 +21487,7 @@ func (vm *VM) resumeAsyncFunctionWithException(promiseObj *PromiseObject, except
 
 	// Save current VM state so we can restore if function suspends again
 	savedFrameCount := vm.frameCount
-	savedNextRegSlot := vm.nextRegSlot
+	savedRegMark := vm.regDir.mark()
 
 	// Set up caller context for sentinel frame approach
 	callerRegisters := make([]Value, 1)
@@ -17601,35 +21497,41 @@ func (vm *VM) resumeAsyncFunctionWithException(promiseObj *PromiseObject, except
 	sentinelFrame := &vm.frames[vm.frameCount]
 	sentinelFrame.isSentinelFrame = true
 	sentinelFrame.closure = nil               // Sentinel frames don't have closures
+	sentinelFrame.openUpvalues = nil          // Never captures; clear any stale head from prior slot use
 	sentinelFrame.targetRegister = destReg    // Target register in caller
 	sentinelFrame.registers = callerRegisters // Give it the caller registers for the result
+	vm.trimFrameStacks()
 	vm.frameCount++
 
 	// Check if we have space for the async function frame
-	if vm.frameCount >= MaxFrames {
+	if vm.frameCount >= len(vm.frames) {
 		vm.frameCount = savedFrameCount // Restore
 		return Undefined, fmt.Errorf("Stack overflow")
 	}
 
 	// Allocate registers for the async function
 	regSize := funcObj.RegisterSize
-	if vm.nextRegSlot+regSize > len(vm.registerStack) {
+	newWindow, windowStart, pushMark, ok := vm.regDir.push(regSize)
+	if !ok {
 		vm.frameCount = savedFrameCount // Restore
 		return Undefined, fmt.Errorf("Out of registers")
 	}
 
 	// Manually set up the async function frame for resumption
 	frame := &vm.frames[vm.frameCount]
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+regSize]
-	frame.allocatedRegSize = regSize             // Track actual allocation for proper cleanup
-	frame.ip = promiseObj.Frame.pc               // Resume from saved PC
-	frame.targetRegister = destReg               // Target in sentinel frame
-	frame.thisValue = promiseObj.ThisValue       // Restore original this value
+	frame.registers = newWindow
+	frame.allocatedRegSize = regSize               // Track actual allocation for proper cleanup
+	frame.regSlotBeforePush = pushMark             // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart             // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
+	frame.ip = promiseObj.Frame.pc                 // Resume from saved PC
+	frame.targetRegister = destReg                 // Target in sentinel frame
+	frame.thisValue = promiseObj.ThisValue         // Restore original this value
 	frame.homeObject = promiseObj.Frame.homeObject // Restore [[HomeObject]] for super property access
 	frame.isConstructorCall = false
-	frame.isDirectCall = true // Mark as direct call for proper return handling
-	frame.isSentinelFrame = false  // Clear sentinel flag - this frame slot may have been a sentinel in a previous call
-	frame.generatorObj = nil       // Clear generator object when reusing frame
+	frame.isDirectCall = true                          // Mark as direct call for proper return handling
+	frame.isSentinelFrame = false                      // Clear sentinel flag - this frame slot may have been a sentinel in a previous call
+	frame.openUpvalues = promiseObj.Frame.openUpvalues // Restore open-upvalue list carried across the await
+	frame.generatorObj = nil                           // Clear generator object when reusing frame
 	frame.argCount = 0
 	frame.promiseObj = promiseObj // Link frame to promise object
 
@@ -17643,40 +21545,98 @@ func (vm *VM) resumeAsyncFunctionWithException(promiseObj *PromiseObject, except
 
 	// Restore register state from saved frame
 	copy(frame.registers, promiseObj.Frame.registers)
+	// Re-home any register-backed upvalue into this freshly allocated live
+	// register window (#247 - see relocateOpenUpvalues doc comment).
+	relocateOpenUpvalues(frame.openUpvalues, promiseObj.Frame.registers, frame.registers)
+	// Re-attach this async function's own spill-slot array (saved at suspend).
+	frame.spillSlots = promiseObj.Frame.spillSlots
 
 	// Update VM state
+	vm.trimFrameStacks()
 	vm.frameCount++
-	vm.nextRegSlot += regSize
+	vm.restoreFrameWithObjects(promiseObj.Frame.withObjects)
 
 	// Throw the exception at the await point
 	// This will be handled by the VM's exception handling system
 	vm.throwException(exception)
 
-	// Check if the exception unwound all frames (uncaught exception)
-	if vm.frameCount == 0 && vm.unwinding {
-		// Exception propagated through all frames - surface as ExceptionError
-		return Undefined, exceptionError{exception: vm.currentException}
+	// Check if the exception unwound all frames (uncaught exception), OR
+	// stopped at this frame's own direct-call boundary without finding a
+	// handler in between (vm.unwindingCrossedNative - see paserati#61's
+	// mechanism). Both cases leave a live vm.currentException with no
+	// pending handler for vm.run() to jump to. Previously only the
+	// frameCount==0 case was handled here; the unwindingCrossedNative case
+	// fell through to vm.run(), whose entry guard (`if vm.frameCount == 0
+	// || vm.unwindingCrossedNative { return InterpretOK, Undefined }`)
+	// treated the still-pending exception as "nothing to run" and
+	// discarded it silently - the resumed async function's own promise
+	// then never settled, hanging the whole await chain with no error
+	// surfaced anywhere. See paserati#118.
+	if vm.unwinding && (vm.frameCount == 0 || vm.unwindingCrossedNative) {
+		// Exception propagated through all frames, or stopped at our own
+		// boundary - surface as ExceptionError either way. This native
+		// call is the handler for this exception (like a catch block -
+		// see handleCatchBlock's identical cleanup), so clear the VM's
+		// unwinding state the same way a catch does; otherwise the stale
+		// vm.unwinding/vm.currentException would be misread as still-live
+		// by the next, unrelated vm.run() call (e.g. invoking the
+		// rejection handler this error is about to feed into).
+		exc := vm.currentException
+		vm.clearException()
+		vm.unwinding = false
+		vm.unwindingCrossedNative = false
+		vm.frameCount = savedFrameCount
+		vm.regDir.popTo(savedRegMark)
+		promiseObj.Frame = nil
+		return Undefined, exceptionError{exception: exc}
 	}
 
 	// Execute the VM run loop - it will return when the exception is handled or propagates
+	callerPending := vm.enterAsyncBody(promiseObj)
 	status, result := vm.run()
+	vm.leaveAsyncBody(callerPending)
+
+	if status == InterpretRuntimeError {
+		// vm.run() surfaced this (e.g. the case ActionThrow path re-throwing
+		// after a finally block ran, hitting our own native-call boundary on
+		// its FIRST PASS) without clearing the VM's live unwind state -
+		// unlike a handled catch (handleCatchBlock explicitly clears it),
+		// nothing along this path does. This native call is effectively
+		// that exception's handler now (we're about to convert it into a Go
+		// error), so clear vm.unwinding/vm.currentException/
+		// vm.unwindingCrossedNative here, the same way the early-return
+		// above and handleCatchBlock do. Left uncleared, this stale state
+		// leaks into the very next, unrelated vm.run()/vm.Call invocation
+		// (e.g. the one that's about to invoke this rejection's own
+		// .then() callback) and gets misread as an already-pending
+		// exception, failing that unrelated call immediately regardless of
+		// what it actually does. Also don't take the "suspended at another
+		// await" branch below for frameCount bookkeeping - an errored
+		// resumption never legitimately re-suspends, so promiseObj.Frame
+		// must be cleared here too, not left stale as if a future
+		// resumption were still expected.
+		exc, hadExc := vm.currentException, vm.hasException
+		vm.clearException()
+		vm.unwinding = false
+		vm.unwindingCrossedNative = false
+		vm.frameCount = savedFrameCount
+		vm.regDir.popTo(savedRegMark)
+		promiseObj.Frame = nil
+		if hadExc {
+			return Undefined, exceptionError{exception: exc}
+		}
+		return Undefined, exceptionError{exception: NewString("runtime error during async exception handling")}
+	}
 
 	// Clean up frames if function suspended at another await
 	if vm.frameCount > savedFrameCount {
 		// Function suspended at another await - clean up frames
 		vm.frameCount = savedFrameCount
-		vm.nextRegSlot = savedNextRegSlot
+		vm.regDir.popTo(savedRegMark)
 		// promiseObj.Frame remains set for the next resumption
 	} else {
 		// Function completed normally - clear saved frame to signal completion
 		promiseObj.Frame = nil
-	}
-
-	if status == InterpretRuntimeError {
-		if vm.currentException != Null {
-			return Undefined, exceptionError{exception: vm.currentException}
-		}
-		return Undefined, exceptionError{exception: NewString("runtime error during async exception handling")}
 	}
 
 	return result, nil
@@ -17737,8 +21697,11 @@ func (vm *VM) convertJSONToValue(value interface{}) Value {
 }
 func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 	// fmt.Printf("// [VM] executeModule: CALLED for module '%s'\n", modulePath)
+	// Contexts are keyed by resolved path, not by the specifier text (#183).
+	contextKey, moduleRecord := vm.moduleContextKey(modulePath)
+
 	// Check if module is already cached and executed
-	if moduleCtx, exists := vm.moduleContexts[modulePath]; exists {
+	if moduleCtx, exists := vm.moduleContexts[contextKey]; exists {
 		if moduleCtx.executed {
 			// Module already executed, ensure exports are collected and return success
 			if len(moduleCtx.exports) == 0 {
@@ -17756,21 +21719,72 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 	}
 
 	// Load the module if not cached
-	if _, exists := vm.moduleContexts[modulePath]; !exists {
+	if _, exists := vm.moduleContexts[contextKey]; !exists {
+		// Before asking the module loader to resolve+compile this path, check whether
+		// it's actually a currently-executing module already registered under a
+		// different (but equivalent) specifier -- most commonly the entry module,
+		// reached here by one of its own dependencies via a relative path back to it.
+		// Aliasing the key to that same in-flight context avoids both a redundant
+		// re-execution of the same source and, just as importantly, avoids compiling
+		// an independent copy of it whose global-index bindings would diverge from
+		// the copy actually running.
+		if aliased := vm.findExecutingModuleContext(contextKey); aliased != nil {
+			vm.moduleContexts[contextKey] = aliased
+			return InterpretOK, Undefined
+		}
+
 		if vm.moduleLoader == nil {
 			return vm.runtimeError("No module loader available"), Undefined
 		}
 
-		// Load the module using the module loader
-		moduleRecord, err := vm.moduleLoader.LoadModule(modulePath, ".")
-		if err != nil {
-			return vm.runtimeError("Failed to load module '%s': %s", modulePath, err.Error()), Undefined
+		// moduleContextKey already asked the loader for the record, resolving
+		// the specifier against the importing module rather than cwd. A nil
+		// record means that failed; repeat the load to surface the error.
+		if moduleRecord == nil {
+			_, err := vm.moduleLoader.LoadModule(modulePath, vm.moduleFromPath())
+			if err == nil {
+				err = fmt.Errorf("module loader returned no record")
+			}
+			return vm.runtimeErrorFrom(err, "Failed to load module '%s': %s", modulePath, err.Error()), Undefined
 		}
 
 		// Check if the module had any errors during loading/compilation
 		if moduleErr := moduleRecord.GetError(); moduleErr != nil {
 			// fmt.Printf("// [VM] executeModule: Module '%s' has error: %v\n", modulePath, moduleErr)
-			return vm.runtimeError("Module '%s' failed to load: %s", modulePath, moduleErr.Error()), Undefined
+			status := vm.runtimeErrorFrom(moduleErr, "Module '%s' failed to load: %s", modulePath, moduleErr.Error())
+			// A module that is not valid source text or fails to link is a
+			// SyntaxError (import() rejects with one).
+			if isModuleSyntaxFailure(moduleErr) {
+				if n := len(vm.errors); n > 0 {
+					if re, ok := vm.errors[n-1].(*errors.RuntimeError); ok {
+						re.Resolution = true
+					}
+				}
+			}
+			return status, Undefined
+		}
+
+		// Contexts are keyed by resolved path, so a second spelling of the same
+		// file normally lands on the same key above. The exception is a context
+		// the driver pre-registered (RegisterExecutingModule) under a path
+		// spelled differently from the loader's resolved path; without this
+		// check that module would be run a second time, duplicating its
+		// top-level side effects. findExecutingModuleContext (above) guards the
+		// in-flight/circular case; this guards the already-finished case.
+		if resolvedPath := moduleRecord.GetResolvedPath(); resolvedPath != "" {
+			for path, ctx := range vm.moduleContexts {
+				if path == contextKey || ctx == nil || ctx.resolvedPath != resolvedPath {
+					continue
+				}
+				// Only alias the key when we can actually skip re-running the
+				// chunk below; otherwise leave moduleContexts untouched so the
+				// fresh-context path below (unchanged) is the single writer.
+				if ctx.executed || ctx.executing {
+					vm.moduleContexts[contextKey] = ctx
+					return InterpretOK, Undefined
+				}
+				break
+			}
 		}
 
 		// Handle JSON modules specially
@@ -17779,14 +21793,22 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 			jsonSource := moduleRecord.GetSource()
 			jsonValue, parseErr := vm.parseJSONString(jsonSource)
 			if parseErr != nil {
-				return vm.runtimeError("Failed to parse JSON module '%s': %v", modulePath, parseErr), Undefined
+				status := vm.runtimeError("Failed to parse JSON module '%s': %v", modulePath, parseErr)
+				if n := len(vm.errors); n > 0 {
+					if re, ok := vm.errors[n-1].(*errors.RuntimeError); ok {
+						re.Resolution = true
+					}
+				}
+				return status, Undefined
 			}
 
 			// Create module context for JSON module with default export
-			vm.moduleContexts[modulePath] = &ModuleContext{
-				chunk:    nil, // JSON modules don't have chunks
-				exports:  map[string]Value{"default": jsonValue},
-				executed: true, // JSON modules are immediately "executed"
+			vm.moduleContexts[contextKey] = &ModuleContext{
+				chunk:        nil, // JSON modules don't have chunks
+				exports:      map[string]Value{"default": jsonValue},
+				executed:     true, // JSON modules are immediately "executed"
+				resolvedPath: moduleRecord.GetResolvedPath(),
+				record:       moduleRecord,
 			}
 			return InterpretOK, Undefined
 		}
@@ -17799,18 +21821,32 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 		}
 		// fmt.Printf("// [VM] executeModule: Module '%s' has compiled chunk\n", modulePath)
 
+		// The loader's chunk is the session-wide compile result and is never
+		// run itself: each realm gets a private instance, so inline caches,
+		// function constants (prototypes, property bags, home objects) and
+		// the realm they were created in are not shared between realms.
+		instance, instantiable := InstantiateChunk(chunk)
+		if !instantiable {
+			// A constant kind we cannot copy: run the shared chunk, which is
+			// only isolated while one realm uses it.
+			instance = chunk
+			vm.sharedModuleChunkFallbacks++
+		}
+
 		// Create module context without module-scoped globals
 		// All modules now use the unified heap
-		vm.moduleContexts[modulePath] = &ModuleContext{
-			chunk:       chunk,
-			exports:     make(map[string]Value),
-			executed:    false,
-			globals:     nil, // No longer used - unified heap replaces this
-			globalNames: nil, // No longer used - unified heap replaces this
+		vm.moduleContexts[contextKey] = &ModuleContext{
+			chunk:        instance,
+			exports:      make(map[string]Value),
+			executed:     false,
+			globals:      nil, // No longer used - unified heap replaces this
+			globalNames:  nil, // No longer used - unified heap replaces this
+			resolvedPath: moduleRecord.GetResolvedPath(),
+			record:       moduleRecord,
 		}
 	}
 
-	moduleCtx := vm.moduleContexts[modulePath]
+	moduleCtx := vm.moduleContexts[contextKey]
 
 	// If already executed, return success
 	if moduleCtx.executed {
@@ -17824,31 +21860,20 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 		moduleCtx.executing = false
 	}()
 
-	// Push current execution context onto stack with deep copy of registers
-	if vm.frameCount > 0 {
-		currentFrame := vm.frames[vm.frameCount-1]
+	// The module frame runs on top of the current stack (see below), so the
+	// caller's frames and registers are left untouched; only the current
+	// module path needs saving. (This used to deep-copy the innermost frame's
+	// registers because the module was run in frame slot 0, over the entry
+	// frame; that also silently reverted writes the module made through
+	// upvalues into the caller's registers.)
+	savedModulePath := vm.currentModulePath
 
-		// Deep copy the register values for proper isolation
-		registerCount := len(currentFrame.registers)
-		savedRegisters := make([]Value, registerCount)
-		copy(savedRegisters, currentFrame.registers)
-
-		ctx := ExecutionContext{
-			frame:              currentFrame,
-			frameCount:         vm.frameCount,
-			nextRegSlot:        vm.nextRegSlot,
-			currentModulePath:  vm.currentModulePath,
-			savedRegisters:     savedRegisters,
-			savedRegisterCount: registerCount,
-		}
-		vm.executionContextStack = append(vm.executionContextStack, ctx)
-
-		// fmt.Printf("// [VM] executeModule: Saved execution context with %d registers deep copied\n", registerCount)
+	// Set current module context for nested relative imports and import.meta
+	if moduleCtx.resolvedPath != "" {
+		vm.currentModulePath = moduleCtx.resolvedPath
+	} else {
+		vm.currentModulePath = modulePath
 	}
-
-	// Set current module context for module-scoped globals
-	// savedPath := vm.currentModulePath
-	vm.currentModulePath = modulePath
 	// fmt.Printf("// [VM DEBUG] executeModule: Context switch from '%s' to '%s'\n", savedPath, modulePath)
 
 	// Execute the module with isolated error handling
@@ -17905,50 +21930,106 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 	}
 	mainClosureObj := &ClosureObject{Fn: mainFuncObj, Upvalues: []*Upvalue{}}
 
-	// Check register space
-	if vm.nextRegSlot+scriptRegSize > len(vm.registerStack) {
-		return vm.runtimeError("Register stack overflow during module execution"), Undefined
+	// Save current frame state. The module frame is popped by its own OpReturn,
+	// or left in place by an uncaught exception; either way both are restored
+	// below.
+	savedFrameCount := vm.frameCount
+	savedRegMark := vm.regDir.mark()
+	savedCrossedNative := vm.unwindingCrossedNative
+	if vm.frameCount >= len(vm.frames) {
+		return vm.runtimeError("Frame stack overflow during module execution"), Undefined
 	}
 
-	// Save current frame state for isolation
-	savedFrameCount := vm.frameCount
-	savedNextRegSlot := vm.nextRegSlot
-
-	// Execute module as top-level frame (frameCount=1) for proper isolation
-	vm.frameCount = 0
-	vm.nextRegSlot = 0
-
-	// Push module frame as the ONLY frame (frameCount will become 1)
+	// Push the module frame ON TOP of the current stack, like a nested eval
+	// (Interpret) or a native-to-bytecode call (CallFunctionDirectly). It used
+	// to reset frameCount and nextRegSlot to 0 and run the module in frame
+	// slot 0: fine for an import at the entry module's top level, whose frame
+	// is slot 0 and was saved and restored, but whenever the import happened
+	// inside a function call - a dynamic import() in a function body - the
+	// module overwrote the entry frame and every outer register window, and
+	// only the innermost frame was restored, so the caller resumed with
+	// garbage in its registers. isDirectCall makes vm.run() return when this
+	// frame returns, and makes the exception unwinder stop at it instead of
+	// walking into the caller's handlers.
 	frame := &vm.frames[vm.frameCount]
 	frame.closure = mainClosureObj
 	frame.ip = 0
-	frame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+scriptRegSize]
+	regWindow, windowStart, pushMark, ok := vm.regDir.push(scriptRegSize)
+	if !ok {
+		return vm.runtimeError("Register stack overflow during module execution"), Undefined
+	}
+	frame.registers = regWindow
+	for i := range frame.registers {
+		frame.registers[i] = Undefined // freshly allocated slots may hold stale values from a prior occupant
+	}
 	frame.allocatedRegSize = scriptRegSize // Track actual allocation for proper cleanup
-	frame.targetRegister = 0
+	frame.regSlotBeforePush = pushMark     // B4 invariant: record window start for checkRegWindowRelease
+	frame.regWindowStart = windowStart     // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
+	frame.targetRegister = 0               // a direct-call return writes no caller register
 	frame.thisValue = Undefined
-	vm.nextRegSlot += scriptRegSize
+	frame.homeObject = Undefined
+	frame.isConstructorCall = false
+	frame.newTargetValue = Undefined
+	frame.isDirectCall = vm.frameCount > 0
+	frame.isSentinelFrame = false
+	frame.isGeneratorPrologue = false
+	frame.argCount = 0
+	frame.args = nil
+	frame.argumentsObject = Undefined
+	frame.calleeValue = Undefined
+	frame.isNativeFrame = false
+	frame.nativeReturnCh = nil
+	frame.nativeYieldCh = nil
+	frame.nativeCompleteCh = nil
+	frame.generatorObj = nil
+	frame.promiseObj = nil
+	frame.openUpvalues = nil // frame slot may have been used before; start with no open upvalues
+	// Allocate this frame's spill slots, matching every other frame-setup site
+	// (Interpret, Call, Construct): a module whose top level spills a binding
+	// to a slot - e.g. a named class expression used as a module-scope value.
+	// such as `export default class Agent { ... }` - needs frame.spillSlots
+	// sized from the chunk, or OpStoreSpill/OpLoadSpill fault on a stale or
+	// nil slice left over from whatever previously used this frame slot (#108).
+	if chunk.NumSpillSlots > 0 {
+		frame.spillSlots = make([]Value, chunk.NumSpillSlots)
+	} else {
+		frame.spillSlots = nil
+	}
+	vm.trimFrameStacks()
 	vm.frameCount++
 
-	// fmt.Printf("// [VM DEBUG] executeModule: Module '%s' executing with frameCount=%d (isolated)\n", modulePath, vm.frameCount)
-
-	// Execute module directly using isolated vm.run() call
-	// Now the module will execute as frameCount=1 and OpReturn will exit at frameCount=0
+	// Run the module; vm.run() returns when the module frame returns (direct
+	// call) or, when there was no caller frame, when the stack empties.
 	resultStatus, result := vm.run()
 
 	// Capture any JavaScript exception that was thrown but not caught
-	// This happens when the module contains throw statements without try/catch
+	// This happens when the module contains throw statements without try/catch.
+	// hasModuleException tracks whether a real exception value was captured here,
+	// separately from moduleException's own value: a module can legally `throw
+	// undefined`, so testing "moduleException != Null" below to mean "was an
+	// exception captured" would also fire on moduleException's zero value (which
+	// is Undefined, same as a real `throw undefined`) whenever resultStatus is
+	// InterpretRuntimeError for some other reason - e.g. an internal panic
+	// recovered by vm.run() (see #108) - discarding the real error in vm.errors
+	// for a misleading, generic "Uncaught exception: undefined".
 	var moduleException Value
-	if vm.unwinding && vm.currentException != Null {
+	var hasModuleException bool
+	if vm.unwinding && vm.hasException {
 		moduleException = vm.currentException
-		// Clear the unwinding state since we're handling the exception here
+		hasModuleException = true
+		// Clear the unwinding state since we're handling the exception here.
+		// The unwinder stopped at our direct-call frame and flagged the
+		// crossing; we consume the exception, so put that flag back too.
 		vm.unwinding = false
-		vm.currentException = Null
+		vm.clearException()
+		vm.unwindingCrossedNative = savedCrossedNative
 		resultStatus = InterpretRuntimeError
 	}
 
-	// Restore frame state after module execution
+	// Restore frame state after module execution (pops the module frame, and
+	// anything an uncaught exception left above it)
 	vm.frameCount = savedFrameCount
-	vm.nextRegSlot = savedNextRegSlot
+	vm.regDir.popTo(savedRegMark)
 	// fmt.Printf("// [VM DEBUG] executeModule: Module '%s' completed, frameCount restored to %d\n", modulePath, vm.frameCount)
 
 	// With unified heap, no need to copy globals back to module context
@@ -17958,12 +22039,13 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 	var errs []errors.PaseratiError
 	if resultStatus == InterpretRuntimeError {
 		// If we have a JS exception, that takes precedence
-		if moduleException != Null {
+		if hasModuleException {
 			// Create a RuntimeError from the exception - format like handleUncaughtException
 			displayStr := vm.formatExceptionDisplay(moduleException)
 			runtimeErr := &errors.RuntimeError{
 				Position: errors.Position{Line: 1, Column: 1},
 				Msg:      fmt.Sprintf("Uncaught exception: %s", displayStr),
+				Thrown:   moduleException,
 			}
 			errs = []errors.PaseratiError{runtimeErr}
 			vm.errors = append(vm.errors[:0], runtimeErr) // Clear and add only the exception
@@ -17994,31 +22076,8 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 	//	}
 	// }
 
-	// Pop and restore execution context from stack with deep copied registers
-	if len(vm.executionContextStack) > 0 {
-		ctx := vm.executionContextStack[len(vm.executionContextStack)-1]
-		vm.executionContextStack = vm.executionContextStack[:len(vm.executionContextStack)-1]
-
-		vm.frameCount = ctx.frameCount
-		vm.nextRegSlot = ctx.nextRegSlot
-		if vm.frameCount > 0 {
-			vm.frames[vm.frameCount-1] = ctx.frame
-
-			// Restore the deep copied register values for proper isolation
-			if len(ctx.savedRegisters) > 0 && ctx.savedRegisterCount > 0 {
-				// Ensure we don't exceed the current frame's register capacity
-				restoreCount := ctx.savedRegisterCount
-				if restoreCount > len(vm.frames[vm.frameCount-1].registers) {
-					restoreCount = len(vm.frames[vm.frameCount-1].registers)
-				}
-
-				copy(vm.frames[vm.frameCount-1].registers[:restoreCount], ctx.savedRegisters[:restoreCount])
-				// fmt.Printf("// [VM] executeModule: Restored execution context with %d registers deep copied back\n", restoreCount)
-			}
-		}
-		// fmt.Printf("// [VM DEBUG] executeModule: Context restore from '%s' to '%s'\n", vm.currentModulePath, ctx.currentModulePath)
-		vm.currentModulePath = ctx.currentModulePath
-	}
+	// Back to the importing module's context
+	vm.currentModulePath = savedModulePath
 
 	// With unified heap, success is determined by execution status rather than module globals
 	// Since moduleCtx.globals is nil (unified heap replaces it), check execution status directly
@@ -18048,98 +22107,198 @@ func (vm *VM) executeModule(modulePath string) (InterpretResult, Value) {
 
 		return InterpretOK, result
 	} else {
-		// Module execution truly failed
-		return InterpretRuntimeError, Undefined
+		// Module execution truly failed. Return the actual thrown value (if the
+		// module's abrupt completion was a JS exception) rather than Undefined -
+		// vm.currentException was already cleared above for isolation, so this
+		// is the only place a caller (e.g. OpDynamicImport, which must reject
+		// its promise with the module's own exception value per spec) can still
+		// get at it.
+		return InterpretRuntimeError, moduleException
 	}
+}
+
+// isModuleSyntaxFailure reports whether a module record's error comes down
+// to a parse, early or linking error (a SyntaxError), rather than a module
+// that could not be found or failed type checking. The innermost cause
+// decides: failing to load a dependency is only a SyntaxError when that
+// dependency was itself not valid source text or failed to link.
+func isModuleSyntaxFailure(err error) bool {
+	for err != nil {
+		u, ok := err.(interface{ Unwrap() error })
+		if !ok || u.Unwrap() == nil {
+			break
+		}
+		err = u.Unwrap()
+	}
+	switch e := err.(type) {
+	case *errors.SyntaxError, *errors.CompileError:
+		return true
+	case *errors.RuntimeError:
+		return e.Resolution
+	}
+	return false
 }
 
 // collectModuleExports collects exported values from a module's global table
 func (vm *VM) collectModuleExports(modulePath string, moduleCtx *ModuleContext) {
-	// Get the export values that were already collected by the driver during module execution
-	if vm.moduleLoader != nil {
-		moduleRecord, err := vm.moduleLoader.LoadModule(modulePath, ".")
-		if err == nil {
-			// Use the already-collected export values from the module record
-			// These were populated by the driver's collectExportedValues() function
-			exportValues := moduleRecord.GetExportValues()
+	if vm.moduleLoader == nil {
+		return
+	}
+	moduleRecord := moduleCtx.record
+	if moduleRecord == nil {
+		// Contexts pre-registered by the driver carry no record; re-resolve.
+		from := vm.moduleFromPath()
+		if moduleCtx.resolvedPath != "" {
+			from = moduleCtx.resolvedPath
+		}
+		rec, err := vm.moduleLoader.LoadModule(modulePath, from)
+		if err != nil {
+			return
+		}
+		moduleRecord = rec
+	}
 
-			// If no export values were collected, try to collect them using export indices
-			if len(exportValues) == 0 {
-				exportIndices := moduleRecord.GetExportIndices()
+	if moduleCtx.collectingExports {
+		return
+	}
+	moduleCtx.collectingExports = true
+	defer func() { moduleCtx.collectingExports = false }()
 
-				if len(exportIndices) > 0 {
-					// Use the export indices mapping to collect values directly from the heap
-					// This is the proper way for dynamically imported modules
-					for exportName, globalIdx := range exportIndices {
-						if value, exists := vm.heap.Get(int(globalIdx)); exists {
-							moduleCtx.exports[exportName] = value
-						} else {
-							moduleCtx.exports[exportName] = Undefined
-						}
-					}
-				} else {
-					// Final fallback: manual heap scanning (legacy approach)
-					// fmt.Printf("// [VM DEBUG] collectModuleExports: No export indices found for module '%s', attempting manual collection\n", modulePath)
-					exportNames := moduleRecord.GetExportNames()
+	// Host-built values only: the record is shared by every realm, and the
+	// values a driver stored on a code module's record after running it belong
+	// to the realm that ran it. Code modules are read from the heap below.
+	var exportValues map[string]Value
+	native, _ := moduleRecord.(interface{ IsNativeModule() bool })
+	if moduleRecord.GetCompiledChunk() == nil || (native != nil && native.IsNativeModule()) {
+		exportValues = vm.exportValuesOf(moduleRecord)
+	}
+	for exportName, exportValue := range exportValues {
+		if exportValue.Type() == TypeUndefined {
+			continue
+		}
+		moduleCtx.exports[exportName] = exportValue
+	}
 
-					manuallyCollected := make(map[string]Value)
-					for _, exportName := range exportNames {
-						// Skip type-only exports
-						if exportName == "Vector2D" {
-							manuallyCollected[exportName] = Undefined
-							continue
-						}
+	exportIndices := moduleRecord.GetExportIndices()
+	for exportName, globalIdx := range exportIndices {
+		value, exists := vm.heap.Get(int(globalIdx))
+		if exists && value.Type() != TypeUndefined {
+			moduleCtx.exports[exportName] = value
+			continue
+		}
+		if _, ok := moduleCtx.exports[exportName]; !ok {
+			moduleCtx.exports[exportName] = Undefined
+		}
+	}
 
-						// Try to find a global variable or heap value that corresponds to this export
-						foundValue := vm.findExportValueInHeap(exportName)
-						manuallyCollected[exportName] = foundValue
-					}
-
-					// Use the manually collected values
-					for exportName, exportValue := range manuallyCollected {
-						moduleCtx.exports[exportName] = exportValue
-					}
-				}
-			} else {
-				// Copy the export values directly to the module context
-				for exportName, exportValue := range exportValues {
-					moduleCtx.exports[exportName] = exportValue
-				}
-				// fmt.Printf("// [VM DEBUG] collectModuleExports: Collected %d export values for module '%s'\n", len(exportValues), modulePath)
-				// for name, value := range exportValues {
-				//	fmt.Printf("// [VM DEBUG] collectModuleExports: Export '%s' = %s (type %d)\n", name, value.ToString(), int(value.Type()))
-				// }
+	if reExports := moduleRecord.GetReExports(); len(reExports) > 0 {
+		prevFrom := vm.currentModulePath
+		if moduleCtx.resolvedPath != "" {
+			vm.currentModulePath = moduleCtx.resolvedPath
+		}
+		for exportName, re := range reExports {
+			_, _ = vm.executeModule(re.SourceModule)
+			val := vm.getModuleExport(re.SourceModule, re.SourceName)
+			if val.Type() != TypeUndefined {
+				moduleCtx.exports[exportName] = val
+			} else if _, ok := moduleCtx.exports[exportName]; !ok {
+				// A re-exported binding that holds undefined is still an export.
+				moduleCtx.exports[exportName] = Undefined
 			}
+		}
+		vm.currentModulePath = prevFrom
+	}
+
+	if len(moduleCtx.exports) == 0 {
+		for _, exportName := range moduleRecord.GetExportNames() {
+			if exportName == "Vector2D" {
+				moduleCtx.exports[exportName] = Undefined
+				continue
+			}
+			moduleCtx.exports[exportName] = vm.findExportValueInHeap(exportName)
 		}
 	}
 }
 
+// GetModuleExport resolves a named export from a module by its module
+// specifier/path, executing it first if it hasn't run yet (idempotent -
+// safe to call on an already-executed module, mirroring how
+// collectModuleExports resolves a ModuleRecord's own re-exports above,
+// including its save/restore of currentModulePath around the same pair of
+// calls - a relative modulePath like "./base.ts" resolves against whatever
+// currentModulePath happens to be, via vm.moduleFromPath(), so this must
+// pin it to fromResolvedPath rather than leaving it at whatever the most
+// recent unrelated Interpret call left it as).
+//
+// This is the public entry point a driver needs to resolve a re-export
+// of an imported binding (export { X } where X came from an import, or
+// export { x } from "./mod") from outside module execution - such
+// re-exports live only in this VM's module-context machinery, never in a
+// ModuleRecord's own ExportValues/ExportIndices. fromResolvedPath is the
+// resolved path of the module that declared the re-export (i.e. the one
+// modulePath is relative to). See paserati#163, #165.
+func (vm *VM) GetModuleExport(fromResolvedPath, modulePath, exportName string) Value {
+	prevFrom := vm.currentModulePath
+	if fromResolvedPath != "" {
+		vm.currentModulePath = fromResolvedPath
+	}
+	defer func() { vm.currentModulePath = prevFrom }()
+
+	_, _ = vm.executeModule(modulePath)
+	return vm.getModuleExport(modulePath, exportName)
+}
+
 // getModuleExport retrieves an exported value from a module
 func (vm *VM) getModuleExport(modulePath string, exportName string) Value {
-	// Check if module context exists
-	if moduleCtx, exists := vm.moduleContexts[modulePath]; exists {
-		// fmt.Printf("// [VM DEBUG] getModuleExport: Module '%s' found, executed=%v, exports count=%d\n",
-		//	modulePath, moduleCtx.executed, len(moduleCtx.exports))
-
-		// If module has been executed but exports not collected, collect them now
-		if moduleCtx.executed && len(moduleCtx.exports) == 0 {
-			// fmt.Printf("// [VM DEBUG] getModuleExport: Module '%s' executed but exports not collected, collecting now\n", modulePath)
-			vm.collectModuleExports(modulePath, moduleCtx)
-		}
-
-		// Return the exported value if it exists
-		if exportValue, found := moduleCtx.exports[exportName]; found {
-			// fmt.Printf("// [VM DEBUG] getModuleExport: Found export '%s' = %s\n", exportName, exportValue.ToString())
-			return exportValue
-		} else {
-			// fmt.Printf("// [VM DEBUG] getModuleExport: Export '%s' not found in exports map\n", exportName)
-		}
-	} else {
-		// fmt.Printf("// [VM DEBUG] getModuleExport: Module '%s' not found in contexts\n", modulePath)
+	contextKey, _ := vm.moduleContextKey(modulePath)
+	moduleCtx, exists := vm.moduleContexts[contextKey]
+	if !exists {
+		moduleCtx, exists = vm.findModuleContextByResolved(modulePath)
+	}
+	if !exists || moduleCtx == nil {
+		return Undefined
 	}
 
-	// Module not found, not executed, or export not found
+	if moduleCtx.executed {
+		if _, found := moduleCtx.exports[exportName]; !found {
+			vm.collectModuleExports(modulePath, moduleCtx)
+		}
+	}
+
+	// A named import is a live binding: read the exporting module's slot as
+	// it is now. moduleCtx.exports is a snapshot taken when exports were
+	// collected, so `import { count }` kept seeing the value count had then
+	// (paserati#527).
+	if slot, ok := vm.exportSlot(modulePath, moduleCtx, exportName, 0); ok {
+		if v, exists := vm.heap.Get(slot); exists && v.typ != TypeUninitialized {
+			return v
+		}
+	}
+
+	if exportValue, found := moduleCtx.exports[exportName]; found {
+		return exportValue
+	}
 	return Undefined
+}
+
+func (vm *VM) findModuleContextByResolved(modulePath string) (*ModuleContext, bool) {
+	if vm.moduleLoader == nil {
+		return nil, false
+	}
+	rec, err := vm.moduleLoader.LoadModule(modulePath, vm.moduleFromPath())
+	if err != nil {
+		return nil, false
+	}
+	resolved := rec.GetResolvedPath()
+	if resolved == "" {
+		return nil, false
+	}
+	for _, ctx := range vm.moduleContexts {
+		if ctx != nil && ctx.resolvedPath == resolved {
+			return ctx, true
+		}
+	}
+	return nil, false
 }
 
 // createModuleNamespace creates a namespace object containing all exports from a module
@@ -18150,9 +22309,10 @@ func (vm *VM) DebugPrintGlobals() {
 }
 
 func (vm *VM) createModuleNamespace(modulePath string) Value {
+	contextKey, _ := vm.moduleContextKey(modulePath)
 
 	// Check if module context exists
-	if moduleCtx, exists := vm.moduleContexts[modulePath]; exists {
+	if moduleCtx, exists := vm.moduleContexts[contextKey]; exists {
 
 		// Always try to collect exports if they haven't been collected yet
 		// This is crucial for having complete export lists before caching
@@ -18160,9 +22320,11 @@ func (vm *VM) createModuleNamespace(modulePath string) Value {
 
 			vm.collectModuleExports(modulePath, moduleCtx)
 
-			// Invalidate cached namespace if we just collected exports for the first time
-			// This ensures we recreate the namespace with the collected exports
-			if !moduleCtx.namespace.IsUndefined() {
+			// Invalidate the cached namespace only if collecting actually
+			// found exports it lacks. A module with no exports used to get a
+			// brand-new namespace on every import(), breaking identity
+			// (paserati#527).
+			if !moduleCtx.namespace.IsUndefined() && len(moduleCtx.exports) > 0 {
 
 				moduleCtx.namespace = Undefined
 			}
@@ -18221,6 +22383,16 @@ func (vm *VM) createModuleNamespace(modulePath string) Value {
 		// - [[Configurable]]: false
 		for _, exportName := range exportNames {
 			exportValue := moduleCtx.exports[exportName]
+			slot, live := vm.exportSlot(modulePath, moduleCtx, exportName, 0)
+			if live {
+				// The binding's current value, not the collected snapshot.
+				if v, ok := vm.heap.Get(slot); ok {
+					exportValue = v
+				}
+				if exportValue.typ == TypeUninitialized {
+					exportValue = Undefined
+				}
+			}
 
 			namespace.DefineOwnProperty(
 				exportName,
@@ -18229,6 +22401,11 @@ func (vm *VM) createModuleNamespace(modulePath string) Value {
 				&trueVal,  // enumerable: true
 				&falseVal, // configurable: false
 			)
+			if live {
+				// Keep the property in sync with the live binding (see
+				// module_namespace.go).
+				vm.heap.watchSlot(slot, namespaceBinding{ns: namespace, name: exportName})
+			}
 		}
 
 		// Prevent extensions (Namespace objects are non-extensible)
@@ -18360,9 +22537,9 @@ func (vm *VM) createTypeError(message string) Value {
 	if !exists || typeErrorCtor.Type() == TypeUndefined {
 		// Fallback: create a basic error object
 		errObj := NewObject(vm.TypeErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("TypeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("TypeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		return NewValueFromPlainObject(errObj)
 	}
 
@@ -18371,9 +22548,9 @@ func (vm *VM) createTypeError(message string) Value {
 	if err != nil {
 		// Fallback if constructor call fails
 		errObj := NewObject(vm.TypeErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("TypeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("TypeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		return NewValueFromPlainObject(errObj)
 	}
 
@@ -18390,8 +22567,11 @@ func (vm *VM) proxyHasPropertyFallback(target Value, propKey string) bool {
 		if proxy.Revoked {
 			return false
 		}
-		// Check if the proxy's handler has a 'has' trap
-		if hasTrap, ok := proxy.handler.AsPlainObject().GetOwn("has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+		// Check if the proxy's handler has a 'has' trap - proxyGetTrap, not
+		// a bare GetOwn, for the same two reasons as OpIn's own TypeProxy
+		// case above (GetMethod's inherited-trap semantics, and a
+		// TypeDictObject handler panicking AsPlainObject()).
+		if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
 			if hasTrap.IsCallable() {
 				trapArgs := []Value{proxy.target, NewString(propKey)}
 				result, err := vm.Call(hasTrap, proxy.handler, trapArgs)
@@ -18409,14 +22589,25 @@ func (vm *VM) proxyHasPropertyFallback(target Value, propKey string) bool {
 	case TypeDictObject:
 		return target.AsDictObject().Has(propKey)
 	case TypeArray:
+		// Now fixed to match OpIn's own direct-target TypeArray case:
+		// a numerically-in-range index is NOT necessarily an own property
+		// (paserati#176/#178 - e.g. after a distant defineProperty inflates
+		// .length without that index itself ever being set), so check real
+		// presence via ArrayHasOwnIndex instead of the simpler, wrong
+		// `index < arrayObj.Length()` test - falling through to the
+		// prototype-chain check below (ArrayPrototype.Has) on a miss,
+		// same as the non-index path already did, rather than answering
+		// false outright. tryParseArrayIndex (not strconv.Atoi) also
+		// rejects non-canonical numeric strings like "007", matching
+		// OpIn's own parsing.
 		arrayObj := target.AsArray()
-		if index, err := strconv.Atoi(propKey); err == nil && index >= 0 {
-			return index < arrayObj.Length()
-		}
-		if propKey == "length" {
+		if index, ok := tryParseArrayIndex(propKey); ok {
+			if ArrayHasOwnIndex(arrayObj, index) {
+				return true
+			}
+		} else if propKey == "length" {
 			return true
-		}
-		if _, ok := arrayObj.GetOwn(propKey); ok {
+		} else if _, ok := arrayObj.GetOwn(propKey); ok {
 			return true
 		}
 		if vm.ArrayPrototype.Type() == TypeObject {
@@ -18433,8 +22624,24 @@ func (vm *VM) proxyHasPropertyFallback(target Value, propKey string) bool {
 				return true
 			}
 		}
-		if vm.RegExpPrototype.Type() == TypeObject {
-			return vm.RegExpPrototype.AsPlainObject().Has(propKey)
+		// Walk this instance's own [[Prototype]] chain - a subclass's
+		// RegExp.prototype (RegExpObject.prototype, "for subclassing" per
+		// its field comment) when overridden, or vm.RegExpPrototype
+		// otherwise - matching OpIn's TypeRegExp case above and
+		// reflectHas's (pkg/builtins/reflect_has.go), which recurses back
+		// into this same fallback via proxyReflectHas. Hardcoding
+		// vm.RegExpPrototype here (as this used to) made a Proxy wrapping
+		// a RegExp subclass disagree with a direct `in`/Reflect.has on the
+		// same subclass instance for a method the subclass itself adds.
+		proto := Undefined
+		if regexObj != nil {
+			proto = regexObj.GetPrototype()
+		}
+		if !proto.IsObject() {
+			proto = vm.RegExpPrototype
+		}
+		if proto.IsObject() {
+			return proto.AsPlainObject().Has(propKey)
 		}
 		return false
 	case TypeFunction:
@@ -18447,10 +22654,11 @@ func (vm *VM) proxyHasPropertyFallback(target Value, propKey string) bool {
 				return true
 			}
 		}
-		if vm.FunctionPrototype.Type() == TypeObject {
-			return vm.FunctionPrototype.AsPlainObject().Has(propKey)
-		}
-		return false
+		// Was `if vm.FunctionPrototype.Type() == TypeObject { ... }; return
+		// false` - silently false whenever FunctionPrototype is (as it
+		// always is at runtime) TypeNativeFunctionWithProps rather than
+		// TypeObject. See hasFunctionPrototypeProperty's doc comment.
+		return vm.callableInheritedHas(target, keyFromString(propKey))
 	case TypeClosure:
 		cl := target.AsClosure()
 		if propKey == "name" || propKey == "length" {
@@ -18469,8 +22677,395 @@ func (vm *VM) proxyHasPropertyFallback(target Value, propKey string) bool {
 				return true
 			}
 		}
-		if vm.FunctionPrototype.Type() == TypeObject {
-			return vm.FunctionPrototype.AsPlainObject().Has(propKey)
+		return vm.callableInheritedHas(target, keyFromString(propKey))
+	case TypeNativeFunctionWithProps:
+		// Same own-table-then-FunctionPrototype shape as TypeFunction/
+		// TypeClosure above - mirrors OpIn's own direct-target
+		// TypeNativeFunctionWithProps case (pkg/vm/vm.go) exactly.
+		nf := target.AsNativeFunctionWithProps()
+		if HasOwnFunctionIntrinsic(target, propKey) {
+			return true
+		}
+		if nf.Properties != nil && nf.Properties.Has(propKey) {
+			return true
+		}
+		return vm.callableInheritedHas(target, keyFromString(propKey))
+	case TypeNativeFunction:
+		// Mirrors OpIn's own direct-target TypeNativeFunction case.
+		nf := target.AsNativeFunction()
+		if HasOwnFunctionIntrinsic(target, propKey) {
+			return true
+		}
+		if nf.Properties != nil && nf.Properties.Has(propKey) {
+			return true
+		}
+		return vm.callableInheritedHas(target, keyFromString(propKey))
+	case TypeBoundFunction:
+		// Mirrors OpIn's own direct-target TypeBoundFunction case.
+		bf := target.AsBoundFunction()
+		if bf.Properties != nil && bf.Properties.Has(propKey) {
+			return true
+		}
+		return vm.callableInheritedHas(target, keyFromString(propKey))
+	case TypeSet:
+		// Mirrors OpIn's own direct-target TypeSet case: own "size", then
+		// the side table, then Set.prototype and beyond.
+		if propKey == "size" {
+			return true
+		}
+		setObj := target.AsSet()
+		if setObj.Properties != nil && setObj.Properties.HasOwn(propKey) {
+			return true
+		}
+		return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(target), keyFromString(propKey))
+	case TypeMap:
+		// Mirrors OpIn's own direct-target TypeMap case.
+		if propKey == "size" {
+			return true
+		}
+		mapObj := target.AsMap()
+		if mapObj.Properties != nil && mapObj.Properties.HasOwn(propKey) {
+			return true
+		}
+		return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(target), keyFromString(propKey))
+	case TypePromise:
+		// Mirrors OpIn's own direct-target TypePromise case: the side
+		// table (a Promise exposes no intrinsic own state, but a plain
+		// assignment can still add one), then Promise.prototype.
+		promiseObj := target.AsPromise()
+		if promiseObj.Properties != nil && promiseObj.Properties.HasOwn(propKey) {
+			return true
+		}
+		if vm.PromisePrototype.IsObject() {
+			return vm.PromisePrototype.AsPlainObject().Has(propKey)
+		}
+		return false
+	case TypeArguments:
+		// Mirrors OpIn's own direct-target TypeArguments case.
+		argObj := target.AsArguments()
+		if propKey == "length" {
+			return true
+		}
+		if propKey == "callee" && !argObj.IsStrict() {
+			return true
+		}
+		if index, err := strconv.Atoi(propKey); err == nil && index >= 0 {
+			return index < argObj.Length()
+		}
+		if vm.ObjectPrototype.IsObject() {
+			return vm.ObjectPrototype.AsPlainObject().Has(propKey)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// proxyDeleteFallback implements [[Delete]]'s fallback for a proxy target
+// when the outer proxy's own handler has no deleteProperty trap: per
+// ECMA-262 10.5.10 step 10, this delegates to target.[[Delete]](P) -
+// recursing if the target is itself a Proxy (checking that inner proxy's
+// own deleteProperty trap first, not just falling through further, the
+// same way proxyHasPropertyFallback just above already recurses for its
+// own analogous "has" case). Used by OpDeleteProp's Proxy case, which
+// used to only handle a TypeObject/TypeDictObject target directly - a
+// nested trap-less Proxy target (or any other kind) silently did nothing
+// (`delete` reporting whatever `success` defaulted to) instead of
+// resolving through it. Mirrors proxyHasPropertyFallback's own choice of
+// silently treating a thrown trap error as "did nothing" rather than
+// propagating it - an existing, established convention in this file for
+// this class of best-effort fallback helper, not something introduced
+// here.
+func (vm *VM) proxyDeleteFallback(target Value, propKey string) bool {
+	switch target.Type() {
+	case TypeProxy:
+		proxy := target.AsProxy()
+		if proxy.Revoked {
+			return false
+		}
+		if deleteTrap, ok := proxyGetTrap(proxy.handler, "deleteProperty"); ok && deleteTrap.Type() != TypeUndefined && deleteTrap.Type() != TypeNull {
+			if deleteTrap.IsCallable() {
+				trapArgs := []Value{proxy.target, NewString(propKey)}
+				result, err := vm.Call(deleteTrap, proxy.handler, trapArgs)
+				if err != nil {
+					return false
+				}
+				return result.IsTruthy()
+			}
+			return false
+		}
+		return vm.proxyDeleteFallback(proxy.target, propKey)
+	case TypeObject:
+		return target.AsPlainObject().DeleteOwn(propKey)
+	case TypeDictObject:
+		return target.AsDictObject().DeleteOwn(propKey)
+	default:
+		return false
+	}
+}
+
+// proxyGetTrap looks up a Proxy handler's trap (e.g. "has", "get") the way
+// GetMethod(handler, trapName) does per spec: an inherited trap counts,
+// not just an own one, and the handler can be a TypeDictObject (a module
+// namespace or enum value, pkg/vm/object.go's NewDictObject) as well as an
+// ordinary TypeObject - AsPlainObject() on the former panics.
+//
+// Originally added (as the "has"-only proxyGetHasTrap) because OpIn's
+// symbol-key TypeProxy case and proxyHasSymbolPropertyFallback below used
+// to inline `proxy.handler.AsPlainObject().GetOwn("has")` directly, copied
+// from the pre-existing string-key TypeProxy case's identical shape a few
+// lines below - itself not spec-correct on either count (own-only, and an
+// unguarded AsPlainObject that panics for a TypeDictObject handler; try
+// `new Proxy({}, someEnum)` on either the string- or symbol-key `in` path).
+// That pre-existing `in`-path gap was left alone rather than silently
+// fixed as a drive-by (see task_125640b9's PR body) since fixing it
+// changes established `in`/Reflect.has behavior on a path that fix wasn't
+// scoped to touch.
+//
+// Generalized to take a trap name so getPropertyWithReceiver's Proxy case
+// (pkg/vm/vm_init.go, backing Reflect.get) can reuse it for the "get"
+// trap instead of carrying its own copy of the same two bugs forward a
+// third time.
+func proxyGetTrap(handler Value, trapName string) (Value, bool) {
+	switch handler.Type() {
+	case TypeObject:
+		return handler.AsPlainObject().Get(trapName)
+	case TypeDictObject:
+		return handler.AsDictObject().Get(trapName)
+	default:
+		return Undefined, false
+	}
+}
+
+// ProxyGetTrap is proxyGetTrap exported for pkg/builtins, which imports
+// pkg/vm but not vice versa, so cannot call the unexported package-level
+// function directly - mirrors the (*VM) HasPropertyOnPrototypeChain /
+// HasFunctionPrototypeSymbolProperty pattern used elsewhere for the same
+// cross-package need. Takes no *VM state (proxyGetTrap doesn't either);
+// the method receiver exists only so callers outside this package can
+// reach it as vmInstance.ProxyGetTrap(...).
+func (vm *VM) ProxyGetTrap(handler Value, trapName string) (Value, bool) {
+	return proxyGetTrap(handler, trapName)
+}
+
+// proxyOwnKeysFallback implements [[OwnPropertyKeys]] for a Proxy whose
+// handler has no ownKeys trap: per ECMA-262 10.5.11 step 5, this delegates
+// to target.[[OwnPropertyKeys]](), which recurses if the target is itself
+// a Proxy (checking that inner proxy's own ownKeys trap first, not just
+// falling through further) - mirrors pkg/builtins/json_init.go's
+// getProxyOwnKeys and object_init.go's proxyOwnPropertyKeys, which already
+// do the same recursion for their own no-ownKeys-trap case; this is the
+// pkg/vm-local twin OpObjectSpread needs (pkg/vm can't import
+// pkg/builtins). String keys only, matching OpObjectSpread's existing
+// per-key loop, which already only spreads string keys even when a
+// ownKeys trap enumerates symbols too (a real, pre-existing,
+// out-of-scope-here gap the CopyDataProperties comment on that loop package
+// documents separately).
+//
+// Only called when the caller has already confirmed proxy's own handler
+// has no ownKeys trap; a trap found on a NESTED proxy target, however, is
+// used (matching getProxyOwnKeys/proxyOwnPropertyKeys) - the caller's own
+// getOwnPropertyDescriptor/get trap consultation for each returned key
+// still runs against the ORIGINAL top-level proxy's handler regardless of
+// where the key list came from, since GetMethod([[OwnPropertyKeys]]) and
+// GetMethod([[Get]]) are independent per spec (confirmed against Node: a
+// no-ownKeys-trap Proxy's get trap still runs during a spread).
+func (vm *VM) proxyOwnKeysFallback(target Value) ([]string, error) {
+	for target.Type() == TypeProxy {
+		proxy := target.AsProxy()
+		if proxy.Revoked {
+			return nil, vm.NewTypeError("Cannot perform 'ownKeys' on a revoked Proxy")
+		}
+		handler := proxy.Handler()
+		trap, hasTrap := proxyGetTrap(handler, "ownKeys")
+		if hasTrap && trap.IsCallable() {
+			result, err := vm.Call(trap, handler, []Value{proxy.Target()})
+			if err != nil {
+				return nil, err
+			}
+			if result.Type() != TypeArray {
+				return nil, vm.NewTypeError("ownKeys trap must return an array-like object")
+			}
+			arr := result.AsArray()
+			keys := make([]string, 0, arr.Length())
+			for i := 0; i < arr.Length(); i++ {
+				if keyVal := arr.Get(i); keyVal.Type() == TypeString {
+					keys = append(keys, keyVal.ToString())
+				}
+			}
+			return keys, nil
+		}
+		target = proxy.Target()
+	}
+	switch target.Type() {
+	case TypeObject:
+		return target.AsPlainObject().OwnKeys(), nil
+	case TypeDictObject:
+		return target.AsDictObject().OwnKeys(), nil
+	case TypeArray:
+		arr := target.AsArray()
+		keys := make([]string, arr.Length())
+		for i := range keys {
+			keys[i] = strconv.Itoa(i)
+		}
+		return keys, nil
+	default:
+		return nil, nil
+	}
+}
+
+// proxyHasSymbolPropertyFallback is proxyHasPropertyFallback's symbol-key
+// counterpart: [[HasProperty]] fallback for a proxy target when no 'has'
+// trap is defined, for a Symbol propKey rather than a string one. Used by
+// OpIn's symbol-key TypeProxy case (pkg/vm/vm.go) - mirrors
+// proxyReflectHas's own no-trap recursion (pkg/builtins/reflect_has.go),
+// which already handled this correctly for Reflect.has; `in` did not,
+// since its symbol-key switch had no TypeProxy case at all before this.
+//
+// Deliberately covers the same target-type scope as
+// proxyHasPropertyFallback (TypeProxy/TypeObject/TypeDictObject/TypeArray/
+// TypeRegExp/TypeFunction/TypeClosure, default false) rather than the
+// fuller Map/Set/Promise/BoundFunction/NativeFunction/
+// NativeFunctionWithProps/Arguments coverage OpIn's own symbol-key switch
+// has for a *direct* (non-Proxy) target - that asymmetry already exists in
+// the string-key fallback this mirrors, so a Proxy-wrapping-Map with no
+// trap has the same pre-existing gap for both key kinds, not a new one
+// introduced here.
+func (vm *VM) proxyHasSymbolPropertyFallback(target Value, propVal Value) bool {
+	key := NewSymbolKey(propVal)
+	switch target.Type() {
+	case TypeProxy:
+		proxy := target.AsProxy()
+		if proxy.Revoked {
+			return false
+		}
+		if hasTrap, ok := proxyGetTrap(proxy.handler, "has"); ok && hasTrap.Type() != TypeUndefined && hasTrap.Type() != TypeNull {
+			if hasTrap.IsCallable() {
+				trapArgs := []Value{proxy.target, propVal}
+				result, err := vm.Call(hasTrap, proxy.handler, trapArgs)
+				if err != nil {
+					return false
+				}
+				return !result.IsFalsey()
+			}
+			return false
+		}
+		// Recursively check the nested proxy's target
+		return vm.proxyHasSymbolPropertyFallback(proxy.target, propVal)
+	case TypeObject:
+		po := target.AsPlainObject()
+		for cur := po; cur != nil; {
+			if _, ok := cur.GetOwnByKey(key); ok {
+				return true
+			}
+			pv := cur.GetPrototype()
+			if !pv.IsObject() {
+				break
+			}
+			cur = pv.AsPlainObject()
+		}
+		return false
+	case TypeDictObject:
+		// DictObject ignores symbols, same as OpIn's own symbol-key
+		// TypeDictObject case above.
+		return false
+	case TypeArray:
+		arrayObj := target.AsArray()
+		if arrayObj.HasOwnSymbolProp(propVal.AsSymbolObject()) {
+			return true
+		}
+		return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(target), key)
+	case TypeRegExp:
+		regexObj := target.AsRegExpObject()
+		if regexObj != nil && regexObj.Properties != nil {
+			if _, ok := regexObj.Properties.GetOwnByKey(key); ok {
+				return true
+			}
+		}
+		proto := Undefined
+		if regexObj != nil {
+			proto = regexObj.GetPrototype()
+		}
+		if !proto.IsObject() {
+			proto = vm.RegExpPrototype
+		}
+		if proto.IsObject() {
+			return vm.hasPropertyByKeyFromPrototypeChain(proto, key)
+		}
+		return false
+	case TypeFunction:
+		fn := target.AsFunction()
+		if fn.Properties != nil {
+			if _, ok := fn.Properties.GetOwnByKey(key); ok {
+				return true
+			}
+		}
+		return vm.hasFunctionPrototypeSymbolProperty(key)
+	case TypeClosure:
+		cl := target.AsClosure()
+		if cl.Properties != nil {
+			if _, ok := cl.Properties.GetOwnByKey(key); ok {
+				return true
+			}
+		}
+		if cl.Fn != nil && cl.Fn.Properties != nil {
+			if _, ok := cl.Fn.Properties.GetOwnByKey(key); ok {
+				return true
+			}
+		}
+		return vm.hasFunctionPrototypeSymbolProperty(key)
+	case TypeBoundFunction, TypeNativeFunction, TypeNativeFunctionWithProps:
+		// Same shape as TypeFunction/TypeClosure above - mirrors OpIn's own
+		// symbol-key direct-target case for these three kinds (pkg/vm/vm.go).
+		if props := OwnPropertiesTable(target); props != nil {
+			if _, ok := props.GetOwnByKey(key); ok {
+				return true
+			}
+		}
+		return vm.hasFunctionPrototypeSymbolProperty(key)
+	case TypeSet:
+		// Mirrors OpIn's own symbol-key direct-target TypeSet case: own
+		// table, then Set.prototype and beyond.
+		setObj := target.AsSet()
+		if setObj.Properties != nil && setObj.Properties.HasOwnByKey(key) {
+			return true
+		}
+		return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(target), key)
+	case TypeMap:
+		// Mirrors OpIn's own symbol-key direct-target TypeMap case.
+		mapObj := target.AsMap()
+		if mapObj.Properties != nil && mapObj.Properties.HasOwnByKey(key) {
+			return true
+		}
+		return vm.hasPropertyByKeyFromPrototypeChain(vm.effectiveBuiltinPrototype(target), key)
+	case TypePromise:
+		// Mirrors OpIn's own symbol-key direct-target TypePromise case:
+		// own table first, then Promise.prototype's chain.
+		promiseObj := target.AsPromise()
+		if promiseObj.Properties != nil && promiseObj.Properties.HasOwnByKey(key) {
+			return true
+		}
+		if vm.PromisePrototype.IsObject() {
+			return vm.hasPropertyByKeyFromPrototypeChain(vm.PromisePrototype, key)
+		}
+		return false
+	case TypeArguments:
+		// Mirrors OpIn's own symbol-key direct-target TypeArguments case:
+		// Array.prototype first (for Symbol.iterator), then Object.prototype.
+		// Deliberately does NOT check argObj.HasOwnSymbolProp(...) first
+		// (every other kind's case here does check its own table before
+		// falling to a prototype) - this matches OpIn's own symbol-key
+		// TypeArguments case and reflectHas's explicit comment that "a
+		// symbol key on an Arguments object isn't handled by either" - a
+		// pre-existing, consistent gap across all three, not a new
+		// asymmetry introduced here.
+		if vm.ArrayPrototype.IsObject() {
+			if vm.hasPropertyByKeyFromPrototypeChain(vm.ArrayPrototype, key) {
+				return true
+			}
+		}
+		if vm.ObjectPrototype.IsObject() {
+			return vm.hasPropertyByKeyFromPrototypeChain(vm.ObjectPrototype, key)
 		}
 		return false
 	default:
@@ -18482,24 +23077,31 @@ func (vm *VM) ThrowTypeError(message string) {
 	// Per ECMAScript spec, the TypeError should come from the realm of the
 	// running execution context's function. Check the current frame's HomeRealm.
 	typeErrorCtor, exists := vm.getRealmAwareGlobal("TypeError")
-	if !exists || typeErrorCtor.Type() == TypeUndefined {
+	// See constructingIntrinsicError's doc comment (#231): if we're already
+	// in the middle of constructing some intrinsic error's instance, don't
+	// call back out to a (possibly reassigned) constructor again - build the
+	// fallback directly, unconditionally.
+	if !exists || typeErrorCtor.Type() == TypeUndefined || vm.constructingIntrinsicError {
 		// Fallback: create a basic error object
 		errObj := NewObject(vm.TypeErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("TypeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("TypeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
+
+	vm.constructingIntrinsicError = true
+	defer func() { vm.constructingIntrinsicError = false }()
 
 	// Call the TypeError constructor to create a proper instance
 	errorInstance, err := vm.Call(typeErrorCtor, Undefined, []Value{NewString(message)})
 	if err != nil {
 		// Fallback if constructor call fails
 		errObj := NewObject(vm.TypeErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("TypeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("TypeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
@@ -18526,29 +23128,32 @@ func (vm *VM) getRealmAwareGlobal(name string) (Value, bool) {
 
 // ThrowReferenceError creates and throws a proper ReferenceError instance
 func (vm *VM) ThrowReferenceError(message string) {
-	// Guard against infinite recursion when throwing ReferenceError for uninitialized globals
-	// This can happen if accessing ReferenceError constructor or its dependencies triggers another ReferenceError
-	if vm.throwingReferenceError {
-		// Already in the process of throwing a ReferenceError, create minimal error to avoid recursion
-		// Use Undefined as prototype to avoid any potential issues with prototype access
+	// Guard against infinite recursion when throwing ReferenceError for
+	// uninitialized globals, or when constructing the instance itself needs
+	// the engine to raise another intrinsic error - see
+	// constructingIntrinsicError's doc comment (#231).
+	refErrorCtor, exists := vm.GetGlobal("ReferenceError")
+	if vm.constructingIntrinsicError {
+		// Already constructing some intrinsic error, create minimal error to
+		// avoid recursion. Use Undefined as prototype to avoid any potential
+		// issues with prototype access.
 		errObj := NewObject(Undefined).AsPlainObject()
-		errObj.SetOwn("name", NewString("ReferenceError"))
-		errObj.SetOwn("message", NewString(message))
+		errObj.SetOwnNonEnumerable("name", NewString("ReferenceError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
 
-	vm.throwingReferenceError = true
-	defer func() { vm.throwingReferenceError = false }()
+	vm.constructingIntrinsicError = true
+	defer func() { vm.constructingIntrinsicError = false }()
 
 	// Get the ReferenceError constructor from globals
-	refErrorCtor, exists := vm.GetGlobal("ReferenceError")
 	if !exists || refErrorCtor.Type() == TypeUndefined {
 		// Fallback: create a basic error object
 		errObj := NewObject(vm.ReferenceErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("ReferenceError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("ReferenceError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
@@ -18558,9 +23163,9 @@ func (vm *VM) ThrowReferenceError(message string) {
 	if err != nil {
 		// Fallback if constructor call fails
 		errObj := NewObject(vm.ReferenceErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("ReferenceError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("ReferenceError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
@@ -18572,24 +23177,28 @@ func (vm *VM) ThrowReferenceError(message string) {
 func (vm *VM) ThrowSyntaxError(message string) {
 	// Get the SyntaxError constructor from globals
 	syntaxErrorCtor, exists := vm.GetGlobal("SyntaxError")
-	if !exists || syntaxErrorCtor.Type() == TypeUndefined {
+	// See constructingIntrinsicError's doc comment (#231).
+	if !exists || syntaxErrorCtor.Type() == TypeUndefined || vm.constructingIntrinsicError {
 		// Fallback: create a basic error object
 		errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("SyntaxError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("SyntaxError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
+
+	vm.constructingIntrinsicError = true
+	defer func() { vm.constructingIntrinsicError = false }()
 
 	// Call the SyntaxError constructor to create a proper instance
 	errorInstance, err := vm.Call(syntaxErrorCtor, Undefined, []Value{NewString(message)})
 	if err != nil {
 		// Fallback if constructor call fails
 		errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("SyntaxError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("SyntaxError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
@@ -18597,31 +23206,231 @@ func (vm *VM) ThrowSyntaxError(message string) {
 	vm.throwException(errorInstance)
 }
 
+// newStackOverflowError builds a RangeError-shaped exception value directly,
+// without calling any constructor (built-in or user-reassigned). Used by
+// executeUserFunctionSafe's call-stack-full guard (#231) and by prepareCall's
+// own overflow returns (#407): at that point vm.frames has no room for
+// another frame, so going through vm.Call - as ThrowRangeError's own
+// constructor lookup would - risks hitting that exact same guard again. See
+// ThrowRangeError below for the normal, constructor-backed path used
+// everywhere the stack has room.
+//
+// Built on currentRealm.RangeErrorPrototype specifically (not the generic
+// ErrorPrototype this used before #407): only that prototype chain makes
+// `instanceof RangeError` and `.constructor.name === "RangeError"` true, both
+// of which real engines guarantee for this exact error and #407 was filed
+// over.
+func (vm *VM) newStackOverflowError() Value {
+	errObj := NewObject(vm.currentRealm.RangeErrorPrototype).AsPlainObject()
+	errObj.SetOwnNonEnumerable("name", NewString("RangeError"))
+	errObj.SetOwnNonEnumerable("message", NewString("Maximum call stack size exceeded"))
+	vm.installErrorStackQuiet(errObj)
+	return NewValueFromPlainObject(errObj)
+}
+
 // ThrowRangeError creates and throws a proper RangeError instance
 func (vm *VM) ThrowRangeError(message string) {
 	// Get the RangeError constructor from globals
 	rangeErrorCtor, exists := vm.GetGlobal("RangeError")
-	if !exists || rangeErrorCtor.Type() == TypeUndefined {
+	// See constructingIntrinsicError's doc comment (#231).
+	if !exists || rangeErrorCtor.Type() == TypeUndefined || vm.constructingIntrinsicError {
 		// Fallback: create a basic error object
 		errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("RangeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("RangeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
+
+	vm.constructingIntrinsicError = true
+	defer func() { vm.constructingIntrinsicError = false }()
 
 	// Call the RangeError constructor to create a proper instance
 	errorInstance, err := vm.Call(rangeErrorCtor, Undefined, []Value{NewString(message)})
 	if err != nil {
 		// Fallback if constructor call fails
 		errObj := NewObject(vm.ErrorPrototype).AsPlainObject()
-		errObj.SetOwn("name", NewString("RangeError"))
-		errObj.SetOwn("message", NewString(message))
-		errObj.SetOwn("stack", NewString(vm.CaptureStackTrace()))
+		errObj.SetOwnNonEnumerable("name", NewString("RangeError"))
+		errObj.SetOwnNonEnumerable("message", NewString(message))
+		vm.installErrorStackQuiet(errObj)
 		vm.throwException(NewValueFromPlainObject(errObj))
 		return
 	}
 
 	vm.throwException(errorInstance)
+}
+
+// arrayForInOwnKeys lists arr's enumerable own string keys in for-in order:
+// indices ascending (skipping holes), then named properties.
+func arrayForInOwnKeys(arr *ArrayObject) []string {
+	var keys []string
+	denseLen := arr.DenseLength()
+	for i := 0; i < denseLen; i++ {
+		key := strconv.Itoa(i)
+		if arr.HasAccessors() {
+			if _, _, e, _, ok := arr.GetOwnAccessor(key); ok {
+				if e {
+					keys = append(keys, key)
+				}
+				continue
+			}
+		}
+		if arr.HasIndex(i) {
+			if arr.IndexEnumerable(key) {
+				keys = append(keys, key)
+			}
+		} else if arr.propertyDesc != nil {
+			// Beyond maxDenseArrayDefineIndex, a defined data
+			// property is tracked in propertyDesc/properties
+			// instead of elements - see ArrayDefineOwnProperty.
+			if desc, ok := arr.propertyDesc[key]; ok && desc.Enumerable {
+				keys = append(keys, key)
+			}
+		}
+	}
+	for _, idx := range ArraySparseIndices(arr, true) {
+		keys = append(keys, strconv.Itoa(idx))
+	}
+	// Then the named (non-index) own properties: an exec result's
+	// index/input/groups/indices, or anything a program stored on
+	// the array - accessor properties (AccessorKeys(), e.g. an
+	// Object.defineProperty(arr, "foo", {get, enumerable}) -
+	// stored in getters/setters, never in `properties`, so
+	// NamedPropertyKeys() alone can't see it) first, then plain
+	// data properties. Sparse indices living in either store were
+	// already handled above via arraySparseIndices, so both loops
+	// filter them out with tryParseArrayIndex - not
+	// LooksLikeArrayIndex, which has no upper bound and would let
+	// an out-of-range numeric key like "4294967295" slip past
+	// both this filter and arraySparseIndices' own filter,
+	// vanishing from enumeration entirely (see the matching
+	// object-spread TypeArray case above for the full
+	// explanation of that predicate mismatch).
+	for _, key := range arr.OwnNamedKeys() {
+		if _, _, enumerable, _, isAccessor := arr.GetOwnAccessor(key); isAccessor {
+			if enumerable {
+				keys = append(keys, key)
+			}
+		} else if _, enumerable, ok := arr.GetNamedPropertyDescriptor(key); ok && enumerable {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// iteratorCloseAbrupt is IteratorClose (ES 7.4.10) / AsyncIteratorClose
+// (7.4.13) for the completion recorded in vm.pendingAction/pendingValue
+// (a throw, or a return injected by generator.return()). In async mode a
+// successful return() call's result is handed back for the caller to await
+// (needAwait true) instead of being checked here.
+func (vm *VM) iteratorCloseAbrupt(iterator Value, async bool) (awaitVal Value, needAwait bool) {
+	awaitVal = Undefined
+	if !iterator.IsObject() {
+		return
+	}
+	// vm.pendingAction/pendingValue record *our own* completion type
+	// (why we're closing this iterator) - captured before doing
+	// anything else, because both the property read below (a
+	// throwing "return" accessor runs GetMethod's own bytecode) and
+	// the vm.Call further down run arbitrary nested bytecode. If
+	// that nested bytecode throws while vm.finallyDepth is still
+	// elevated from *our* caller's dynamic nesting (a single
+	// global counter, unaware it doesn't apply to this unrelated
+	// nested call), throwException's own "a throw inside a
+	// finally block supersedes the pending one" logic wrongly
+	// wipes vm.pendingAction/pendingValue out from under us.
+	// Restoring from this snapshot whenever that happens keeps a
+	// corrupted-away ActionThrow from being silently downgraded
+	// to ActionNone, which would let an inner error through
+	// instead of suppressing it per spec.
+	savedPendingAction := vm.pendingAction
+	savedPendingValue := vm.pendingValue
+
+	// Try to get the "return" method using GetProperty (prototype chain lookup)
+	// This is necessary because generator's return method is on GeneratorPrototype
+	returnMethod, getErr := vm.GetProperty(iterator, "return")
+	if savedPendingAction == ActionThrow && vm.pendingAction != ActionThrow {
+		vm.pendingAction = ActionThrow
+		vm.pendingValue = savedPendingValue
+	}
+	if getErr != nil {
+		// GetMethod (7.3.10) itself threw - e.g. a throwing "return" accessor.
+		// Per IteratorClose steps 6-7: suppress this if our own completion is
+		// already a throw, otherwise propagate GetMethod's error as the new one.
+		if vm.pendingAction == ActionThrow {
+			vm.clearException()
+			vm.unwinding = false
+		} else {
+			vm.pendingAction = ActionThrow
+			if excErr, ok := getErr.(exceptionError); ok {
+				vm.pendingValue = excErr.exception
+			} else {
+				vm.pendingValue = vm.currentException
+			}
+			vm.clearException()
+			vm.unwinding = false
+		}
+	} else if returnMethod.IsCallable() {
+		innerResult, callErr := vm.Call(returnMethod, iterator, nil)
+		if savedPendingAction == ActionThrow && vm.pendingAction != ActionThrow {
+			vm.pendingAction = ActionThrow
+			vm.pendingValue = savedPendingValue
+		}
+		if async && callErr == nil {
+			// AsyncIteratorClose awaits innerResult before checking it:
+			// hand it back for the caller's OpAwait. A throw completion
+			// wins whatever innerResult settles to.
+			if vm.pendingAction == ActionThrow {
+				return vm.settleQuietly(innerResult), true
+			}
+			return innerResult, true
+		}
+
+		// Check pending action to determine how to handle errors
+		if vm.pendingAction == ActionThrow {
+			// Step 7: completion is throw, suppress inner errors
+			if callErr != nil {
+				vm.clearException()
+				vm.unwinding = false
+			}
+		} else if vm.pendingAction == ActionReturn {
+			// Return completion - check step 8 and 9
+			if callErr != nil {
+				// Step 8: return() threw - extract exception and propagate
+				vm.pendingAction = ActionThrow
+				if excErr, ok := callErr.(exceptionError); ok {
+					vm.pendingValue = excErr.exception
+				} else {
+					vm.pendingValue = vm.currentException
+				}
+				vm.clearException()
+				vm.unwinding = false
+			} else if !innerResult.IsObject() && !innerResult.IsCallable() {
+				// Step 9: return value is not an Object, throw TypeError
+				vm.pendingAction = ActionThrow
+				typeErr := vm.NewTypeError("Iterator result is not an object")
+				if excErr, ok := typeErr.(ExceptionError); ok {
+					vm.pendingValue = excErr.GetExceptionValue()
+				}
+			}
+		}
+	}
+	return
+}
+
+// settleQuietly returns a promise that fulfills (with an empty object, so a
+// later iterator-result check passes) once v settles, whether v fulfills or
+// rejects - an Await on it never throws.
+func (vm *VM) settleQuietly(v Value) Value {
+	p, err := vm.awaitPromiseResolve(v)
+	if err != nil {
+		vm.clearException()
+		vm.unwinding = false
+		return NewObject(vm.ObjectPrototype)
+	}
+	out := vm.NewPendingPromise()
+	done := func(Value) { vm.resolvePromise(out.AsPromise(), NewObject(vm.ObjectPrototype)) }
+	vm.thenGo(p, done, done)
+	return out
 }

@@ -10,8 +10,12 @@ package vm
 //
 // Storage: PlainObject/DictObject/Array/Map/Set/WeakRef/WeakMap and FunctionObject
 // carry their own [[Prototype]] field; the remaining exotic types (RegExp,
-// ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Promise, WeakSet) gained a
-// per-instance `prototype` field for this purpose. Undefined means "use intrinsic".
+// ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Promise, WeakSet,
+// Generator, AsyncGenerator) gained a per-instance `prototype`/`Prototype`
+// field for this purpose. Undefined means "use intrinsic" for all of them
+// except Generator/AsyncGenerator, whose field call.go resolves eagerly at
+// creation time (to the generator function's own .prototype, or the
+// intrinsic) - so Undefined effectively never occurs there in practice.
 
 // applySubclassPrototype sets instance's per-instance [[Prototype]] to
 // newTarget's "prototype" property. Callers must only invoke this for genuine
@@ -53,8 +57,16 @@ func (vm *VM) applySubclassPrototype(instance Value, newTarget Value) {
 		instance.AsTypedArray().SetPrototype(proto)
 	case TypePromise:
 		instance.AsPromise().SetPrototype(proto)
+	case TypeWeakRef:
+		instance.AsWeakRef().SetPrototype(proto)
+	case TypeFinalizationRegistry:
+		instance.AsFinalizationRegistry().SetPrototype(proto)
 	case TypeFunction:
 		instance.AsFunction().subclassPrototype = proto
+	case TypeGenerator:
+		instance.AsGenerator().SetPrototype(proto)
+	case TypeAsyncGenerator:
+		instance.AsAsyncGenerator().SetPrototype(proto)
 	}
 }
 
@@ -77,6 +89,8 @@ func (vm *VM) InstancePrototypeOverride(v Value) (Value, bool) {
 		p = v.AsWeakSet().GetPrototype()
 	case TypeWeakRef:
 		p = v.AsWeakRef().GetPrototype()
+	case TypeFinalizationRegistry:
+		p = v.AsFinalizationRegistry().GetPrototype()
 	case TypeRegExp:
 		p = v.AsRegExpObject().GetPrototype()
 	case TypeArrayBuffer:
@@ -91,10 +105,23 @@ func (vm *VM) InstancePrototypeOverride(v Value) (Value, bool) {
 		p = v.AsPromise().GetPrototype()
 	case TypeFunction:
 		p = v.AsFunction().subclassPrototype
+	case TypeGenerator:
+		p = v.AsGenerator().GetPrototype()
+	case TypeAsyncGenerator:
+		p = v.AsAsyncGenerator().GetPrototype()
 	default:
 		return Undefined, false
 	}
-	if p.IsObject() {
+	// The zero Value is TypeUndefined ("no override set" - the field's
+	// natural default), and applySubclassPrototype only ever stores an
+	// object. But Object.setPrototypeOf legitimately stores an explicit
+	// TypeNull override too (setPrototypeOf(v, null) - see
+	// objectSetPrototypeOfWithVM in pkg/builtins/object_init.go), which
+	// `p.IsObject()` alone would misreport as "no override", falling back
+	// to the intrinsic prototype instead of the null the caller asked for
+	// (#418). Undefined is never a legitimately stored override, so "not
+	// Undefined" is the correct presence check for both cases.
+	if p.Type() != TypeUndefined {
 		return p, true
 	}
 	return Undefined, false

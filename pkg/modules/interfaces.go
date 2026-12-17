@@ -39,6 +39,14 @@ type ModuleResolver interface {
 	Priority() int
 }
 
+// ConcurrentResolver is a ModuleResolver whose Resolve may be called from
+// several goroutines at once. The loader serializes calls to any other
+// resolver.
+type ConcurrentResolver interface {
+	ModuleResolver
+	ConcurrentSafe() bool
+}
+
 // ModuleLoader is the main interface for loading modules
 type ModuleLoader interface {
 	// LoadModule loads a module and all its dependencies
@@ -56,11 +64,22 @@ type ModuleLoader interface {
 	// SetCompilerFactory sets the factory function for creating compilers
 	SetCompilerFactory(factory func() Compiler)
 
+	// SetParserOptions sets a function that configures every parser the
+	// loader creates (nil for the defaults), e.g. tsc's diagnostics mode
+	// and the target for a type check.
+	SetParserOptions(configure func(*parser.Parser))
+
+	// Modules returns every module record loaded so far, once each.
+	Modules() []*ModuleRecord
+
 	// SetVMInstance sets the VM instance for native module initialization
 	SetVMInstance(vm *vm.VM)
 
-	// GetModule retrieves a cached module record
-	GetModule(specifier string) *ModuleRecord
+	// GetModule retrieves a cached module record for specifier as imported
+	// from fromPath, without loading it. The importer matters: the same
+	// relative specifier text names different files from different
+	// directories. A specifier that is itself a resolved path is also found.
+	GetModule(specifier, fromPath string) *ModuleRecord
 
 	// ClearCache clears the module cache
 	ClearCache()
@@ -76,14 +95,40 @@ type ModuleLoader interface {
 
 	// SetSkipTypeCheck sets whether to completely skip type checking during module loading
 	SetSkipTypeCheck(skip bool)
+
+	// EnableParseAhead turns on parsing the modules a load will reach on
+	// other cores ahead of the loader.
+	EnableParseAhead()
+
+	// ParseAhead starts parsing specifier, as imported from fromPath, and
+	// its imports in the background, if parse-ahead is enabled.
+	ParseAhead(specifier, fromPath string)
+
+	// GlobalAugmentingModules waits for the parses ahead and returns the
+	// paths of the parsed modules with a top-level `declare global`.
+	GlobalAugmentingModules() []string
+
+	// SetAmbientModules installs the lookup for modules that ambient module
+	// declarations (`declare module "fs" { ... }`) declare: a non-relative
+	// specifier it answers is that module, ahead of the resolvers.
+	SetAmbientModules(lookup func(specifier string) map[string]types.Type)
+
+	// SetParseOptions configures the parsers the loader creates and whether
+	// a module with syntax errors is still type-checked (see LoaderConfig).
+	SetParseOptions(configure func(*parser.Parser), checkAfterParseErrors bool)
 }
 
 // ModuleRegistry manages the cache of loaded modules
 type ModuleRegistry interface {
-	// Get retrieves a module record by specifier
+	// Get retrieves a module record by cache key (see ModuleCacheKey), or by
+	// resolved path when the key misses.
 	Get(specifier string) *ModuleRecord
 
-	// Set stores a module record
+	// GetByResolvedPath retrieves a module record by canonical resolved path.
+	// Specifier aliases (fs vs node:fs, ./foo vs ./foo.ts) share one record.
+	GetByResolvedPath(resolvedPath string) *ModuleRecord
+
+	// Set stores a module record under a cache key (see ModuleCacheKey)
 	Set(specifier string, record *ModuleRecord)
 
 	// SetParsed updates a module record with parse results
@@ -137,6 +182,12 @@ type TypeChecker interface {
 	GetModuleExports() map[string]types.Type
 }
 
+// TypeOnlyExportsProvider is a TypeChecker that says which of a module's
+// exports are type-only (ModuleRecord.TypeOnlyExports).
+type TypeOnlyExportsProvider interface {
+	TypeOnlyExports() map[string]string
+}
+
 // Compiler interface for compiling modules
 type Compiler interface {
 	EnableModuleMode(modulePath string, loader ModuleLoader)
@@ -144,6 +195,15 @@ type Compiler interface {
 	SetSkipTypeCheck(skip bool)
 	Compile(node parser.Node) (interface{}, []errors.PaseratiError)
 	GetExportGlobalIndices() map[string]int
+	GetReExports() map[string]vm.ModuleReExport
+	// GetAllGlobalNames returns every name->heap-index mapping registered so
+	// far in the shared heap allocator all module compilers coordinate
+	// through - not just this compiler's own exports. See #107: the module
+	// loader re-syncs this into the VM's heap after each module it compiles,
+	// so name-existence checks keyed on the VM's copy stay current as
+	// dependency modules are lazily compiled, instead of reflecting only
+	// whatever existed when the entry module finished compiling.
+	GetAllGlobalNames() map[string]int
 }
 
 // DependencyAnalyzer tracks module dependencies during loading

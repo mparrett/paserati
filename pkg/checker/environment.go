@@ -8,10 +8,6 @@ import (
 	"github.com/nooga/paserati/pkg/types"
 )
 
-// Global environment for prototype method resolution
-// This is shared with type_utils.go
-var globalEnvironment *Environment
-
 // --- NEW: Symbol Information ---
 type SymbolInfo struct {
 	Type    types.Type
@@ -33,6 +29,27 @@ type Environment struct {
 	// --- Scope type tracking for var hoisting ---
 	isFunctionScope bool // True if this is a function scope (for var hoisting)
 
+	// Child namespaces pre-bound from earlier declarations of the enclosing
+	// namespace (see checkNamespaceDeclaration).
+	seededNamespaces map[string]bool
+
+	// augmentsGlobal marks a `declare global { ... }` body, whose
+	// declarations go into the global scope.
+	augmentsGlobal bool
+
+	// mergedNamespaces holds the namespaces merged with a class, function or
+	// other declaration that has the name's type (`class Stream {}` with
+	// `namespace Stream { class Readable ... }`).
+	mergedNamespaces map[string]*types.NamespaceType
+
+	// inferPending, set on a module's top-level scope while the module is
+	// paused for an import cycle (see Check's declaredHook), infers a
+	// binding's pending initializer for a module that reads it meanwhile.
+	inferPending func(name string)
+
+	// requireAliases maps the names bound by `import x = require("m")` to m.
+	requireAliases map[string]string
+
 	// --- Generic type parameter support ---
 	typeParameters map[string]*types.TypeParameter // Maps type parameter names to their definitions
 
@@ -51,6 +68,57 @@ type Environment struct {
 	// --- Type narrowing support for member expressions ---
 	// Maps member expression keys (e.g., "this.value", "obj.prop") to their narrowed types
 	narrowings map[string]types.Type
+	// discriminantAliases records consts destructured from a const's property.
+	discriminantAliases map[string]discriminantAlias
+
+	// builtinNames lists names bound by the built-in initializers (global env only).
+	builtinNames map[string]bool
+
+	// kinds records, for names bound by a class, enum or namespace
+	// declaration, which kind of declaration it was. tsc refuses to assign to
+	// those (TS2628/TS2629/TS2631), unlike variables holding the same values.
+	kinds map[string]BindingKind
+}
+
+// BindingKind classifies a value binding by the declaration that made it.
+type BindingKind uint8
+
+const (
+	BindingVariable BindingKind = iota
+	BindingEnum
+	BindingClass
+	BindingNamespace
+	BindingFunction
+	// BindingUniqueSymbol is a const initialized by Symbol() or Symbol.for():
+	// its type is a unique symbol, a unit type equality narrows by.
+	BindingUniqueSymbol
+)
+
+// MarkBindingKind records the declaration kind of a name bound in this scope.
+// When a name merges several declarations (a class and a namespace), the kind
+// tsc reports first wins: enum, then class, then namespace, then function.
+func (e *Environment) MarkBindingKind(name string, kind BindingKind) {
+	if e.kinds == nil {
+		e.kinds = make(map[string]BindingKind)
+	}
+	if prev, ok := e.kinds[name]; ok && prev != BindingVariable && prev < kind {
+		return
+	}
+	e.kinds[name] = kind
+}
+
+// ResolveBindingKind returns the declaration kind of the nearest binding of
+// name, or BindingVariable if it is a plain variable or unknown.
+func (e *Environment) ResolveBindingKind(name string) BindingKind {
+	for cur := e; cur != nil; cur = cur.outer {
+		if k, ok := cur.kinds[name]; ok {
+			return k
+		}
+		if _, ok := cur.symbols[name]; ok {
+			return BindingVariable
+		}
+	}
+	return BindingVariable
 }
 
 // NewEnvironment creates a new top-level type environment.
@@ -126,9 +194,13 @@ func NewGlobalEnvironment(initializers []builtins.BuiltinInitializer) *Environme
 			if !env.Define(name, typ, true) {
 				return fmt.Errorf("global %s already defined", name)
 			}
+			nameLibGlobal(name, typ)
 			return nil
 		},
 		DefineTypeAlias: func(name string, typ types.Type) error {
+			if obj, ok := typ.(*types.ObjectType); ok && libInterfaceNames[name] {
+				nameLibType(obj, name)
+			}
 			if !env.DefineTypeAlias(name, typ) {
 				return fmt.Errorf("type alias %s already defined", name)
 			}
@@ -152,10 +224,6 @@ func NewGlobalEnvironment(initializers []builtins.BuiltinInitializer) *Environme
 		}
 	}
 
-	// Set this as the global environment for prototype method resolution
-	// Note: This is used by the types package for property resolution
-	globalEnvironment = env
-
 	return env
 }
 
@@ -174,13 +242,34 @@ func (e *Environment) GetPrimitivePrototypeMethodType(primitiveName, methodName 
 		if current.primitivePrototypes != nil {
 			// Found global environment
 			if prototypeType, exists := current.primitivePrototypes[primitiveName]; exists {
-				if methodType, found := prototypeType.Properties[methodName]; found {
+				if methodType, found := prototypeType.Props()[methodName]; found {
 					return methodType
+				}
+				// Every apparent type ends in Object.prototype
+				// (`(1).hasOwnProperty("x")`), as tsc's lookup falls back
+				// to the global Object type.
+				if primitiveName != "object" {
+					if objectProto := current.primitivePrototypes["object"]; objectProto != nil {
+						if methodType, found := objectProto.Props()[methodName]; found {
+							return methodType
+						}
+					}
 				}
 			}
 			break
 		}
 		current = current.outer
+	}
+	return nil
+}
+
+// PrimitivePrototypeType returns the prototype object registered for a
+// primitive name ("array", "string", ...), or nil.
+func (e *Environment) PrimitivePrototypeType(primitiveName string) *types.ObjectType {
+	for current := e; current != nil; current = current.outer {
+		if current.primitivePrototypes != nil {
+			return current.primitivePrototypes[primitiveName]
+		}
 	}
 	return nil
 }
@@ -231,11 +320,13 @@ func (e *Environment) UpdateInChain(name string, typ types.Type) bool {
 	for current != nil {
 		if info, exists := current.symbols[name]; exists {
 			// Check if this is a shadow (another definition exists further out)
-			if current.outer != nil {
+			if current.outer != nil && !current.isFunctionScope {
 				if _, _, outerFound := current.outer.Resolve(name); outerFound {
 					// This is a narrowing shadow — safe to update
-					debugPrintf("// [Env UpdateInChain] Updating shadow '%s' from %s to %s in env %p\n",
-						name, info.Type.String(), typ.String(), current)
+					if checkerDebug {
+						debugPrintf("// [Env UpdateInChain] Updating shadow '%s' from %s to %s in env %p\n",
+							name, info.Type.String(), typ.String(), current)
+					}
 					current.symbols[name] = SymbolInfo{Type: typ, IsConst: info.IsConst}
 					return true
 				}
@@ -257,9 +348,11 @@ func (e *Environment) DefineTypeAlias(name string, typ types.Type) bool {
 	// Check for conflict with existing type alias in this scope
 	if existingType, exists := e.typeAliases[name]; exists {
 		// Allow overwriting forward references with the actual type
-		if _, isForwardRef := existingType.(*types.TypeAliasForwardReference); !isForwardRef {
+		// and the any-typed lib stubs (declareAmbientLibGlobals) with a real
+		// declaration (@types/node's global `interface EventTarget`).
+		if _, isForwardRef := existingType.(*types.TypeAliasForwardReference); !isForwardRef && !(existingType == types.Any && ambientTypeStubs[name]) {
 			// Also allow overwriting empty object placeholders (used for interface forward refs)
-			if objType, isObj := existingType.(*types.ObjectType); !isObj || len(objType.Properties) > 0 || len(objType.CallSignatures) > 0 {
+			if objType, isObj := existingType.(*types.ObjectType); !isObj || len(objType.Props()) > 0 || len(objType.CallSigs()) > 0 {
 				return false
 			}
 		}
@@ -267,6 +360,22 @@ func (e *Environment) DefineTypeAlias(name string, typ types.Type) bool {
 	// Allow coexistence with symbols (values) - this enables declaration merging for classes
 	e.typeAliases[name] = typ
 	return true
+}
+
+// ReplaceTypeAliasLocal rebinds a type name in this scope, for a generic
+// interface declaration taking over a non-generic one of the same name.
+func (e *Environment) ReplaceTypeAliasLocal(name string, typ types.Type) {
+	e.typeAliases[name] = typ
+}
+
+// definingScope is the nearest scope from e out that declares the value name.
+func (e *Environment) definingScope(name string) *Environment {
+	for ; e != nil; e = e.outer {
+		if _, ok := e.symbols[name]; ok {
+			return e
+		}
+	}
+	return nil
 }
 
 // Resolve looks up a *variable* name in the current environment and its outer scopes.
@@ -299,7 +408,9 @@ func (e *Environment) Resolve(name string) (typ types.Type, isConst bool, found 
 				debugPrintf("// [Env Resolve] '%s' is a forward reference, checking outer scope for real type...\n", name)
 				outerType, outerIsConst, outerFound := e.outer.Resolve(name)
 				if outerFound {
-					debugPrintf("// [Env Resolve] Outer type for '%s': %T = %s\n", name, outerType, outerType.String())
+					if checkerDebug {
+						debugPrintf("// [Env Resolve] Outer type for '%s': %T = %s\n", name, outerType, outerType.String())
+					}
 					// Prefer the outer type if it's not also a forward reference
 					if _, isOuterForwardRef := outerType.(*types.ForwardReferenceType); !isOuterForwardRef {
 						debugPrintf("// [Env Resolve] Using real type from outer scope for '%s'\n", name)
@@ -327,6 +438,26 @@ func (e *Environment) Resolve(name string) (typ types.Type, isConst bool, found 
 	return nil, false, false                                                       // Return nil type, isConst=false, found=false
 }
 
+// narrowedOutsideFunction reports whether name resolves to a narrowing
+// shadow (a non-function scope binding with another binding further out)
+// that lies outside the innermost enclosing function scope.
+func (e *Environment) narrowedOutsideFunction(name string) bool {
+	crossed := false
+	for cur := e; cur != nil; cur = cur.outer {
+		if _, ok := cur.symbols[name]; ok {
+			if !crossed || cur.isFunctionScope || cur.outer == nil {
+				return false
+			}
+			_, _, outer := cur.outer.Resolve(name)
+			return outer
+		}
+		if cur.isFunctionScope {
+			crossed = true
+		}
+	}
+	return false
+}
+
 // ResolveDeclaredType walks the scope chain to find the outermost (declared) type for a variable,
 // skipping narrowed redefinitions in enclosed scopes. This is used for assignment targets where
 // TypeScript checks against the declared type, not the narrowed type.
@@ -342,6 +473,11 @@ func (e *Environment) ResolveDeclaredType(name string) types.Type {
 		if current.symbols != nil {
 			if info, ok := current.symbols[name]; ok {
 				outermost = info.Type // Keep overwriting — the last (outermost) one wins
+				if current.isFunctionScope {
+					// A function scope owns its declarations: a same-named
+					// binding further out is shadowed, not the declared type.
+					break
+				}
 			}
 		}
 		current = current.outer
@@ -474,10 +610,11 @@ func (e *Environment) CompleteOverloadedFunction(name string, overloadSignatures
 // from pending signatures and implementation, then stores it and clears the pending overloads.
 // This is the UTS replacement for CompleteOverloadedFunction.
 func (e *Environment) CompleteOverloadedFunctionUTS(name string, overloadSignatures []*types.Signature, implementation *types.Signature) bool {
-	// Create a new ObjectType with all call signatures
+	// The implementation signature is not callable from outside: only the
+	// declared overloads are visible to callers.
 	obj := &types.ObjectType{
 		Properties:     make(map[string]types.Type),
-		CallSignatures: append(overloadSignatures, implementation),
+		CallSignatures: append([]*types.Signature(nil), overloadSignatures...),
 	}
 
 	// Clear pending overloads for this function
@@ -519,7 +656,7 @@ func (e *Environment) IsOverloadedFunction(name string) bool {
 	if e.overloadedFunctions != nil {
 		if unified, exists := e.overloadedFunctions[name]; exists {
 			// Verify it actually has multiple call signatures
-			if len(unified.CallSignatures) > 1 {
+			if len(unified.CallSigs()) > 1 {
 				return true
 			}
 		}
@@ -623,7 +760,9 @@ func (e *Environment) PopWithObject() {
 // ResolveWithFallback tries to resolve an identifier, checking with objects if not found as a variable
 // Returns: (type, isFromWith, found)
 func (e *Environment) ResolveWithFallback(name string) (types.Type, bool, bool) {
-	debugPrintf("// [Env ResolveWithFallback] Looking for '%s', withObjects count: %d\n", name, len(e.withObjects))
+	if checkerDebug {
+		debugPrintf("// [Env ResolveWithFallback] Looking for '%s', withObjects count: %d\n", name, len(e.withObjects))
+	}
 
 	// First try normal variable resolution
 	if info, found := e.symbols[name]; found {
@@ -634,9 +773,13 @@ func (e *Environment) ResolveWithFallback(name string) (types.Type, bool, bool) 
 	// If not found in current scope, check with objects
 	for i := len(e.withObjects) - 1; i >= 0; i-- {
 		withObj := e.withObjects[i]
-		debugPrintf("// [Env ResolveWithFallback] Checking with object %d for '%s', properties: %d\n", i, name, len(withObj.Properties))
+		if checkerDebug {
+			debugPrintf("// [Env ResolveWithFallback] Checking with object %d for '%s', properties: %d\n", i, name, len(withObj.Properties))
+		}
 		if propType, exists := withObj.Properties[name]; exists {
-			debugPrintf("// [Env ResolveWithFallback] Found '%s' in with object as property type: %s\n", name, propType.String())
+			if checkerDebug {
+				debugPrintf("// [Env ResolveWithFallback] Found '%s' in with object as property type: %s\n", name, propType.String())
+			}
 			return propType, true, true
 		}
 	}
@@ -648,4 +791,147 @@ func (e *Environment) ResolveWithFallback(name string) (types.Type, bool, bool) 
 
 	debugPrintf("// [Env ResolveWithFallback] '%s' not found anywhere\n", name)
 	return nil, false, false
+}
+
+// PrimitivePrototypeNames lists the members of a primitive's prototype
+// ("string", "number", "array", ...), sorted.
+func (e *Environment) PrimitivePrototypeNames(primitiveName string) []string {
+	for current := e; current != nil; current = current.outer {
+		if current.primitivePrototypes != nil {
+			if proto, ok := current.primitivePrototypes[primitiveName]; ok {
+				return types.SortedPropertyNames(proto.Props())
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// newGlobalAugmentationEnvironment is the scope of a `declare global { ... }`
+// body: what it declares goes into global (the maps are shared), while names
+// not declared there resolve through lexical, the enclosing module scope.
+func newGlobalAugmentationEnvironment(global, lexical *Environment) *Environment {
+	env := NewFunctionEnvironment(lexical)
+	env.symbols = global.symbols
+	env.typeAliases = global.typeAliases
+	env.pendingOverloads = global.pendingOverloads
+	env.overloadedFunctions = global.overloadedFunctions
+	env.augmentsGlobal = true
+	return env
+}
+
+// recordMergedNamespace records ns as the namespace merged with the
+// declaration that has name's type in this scope.
+func (e *Environment) recordMergedNamespace(name string, ns *types.NamespaceType) {
+	if e.mergedNamespaces == nil {
+		e.mergedNamespaces = map[string]*types.NamespaceType{}
+	}
+	e.mergedNamespaces[name] = ns
+}
+
+// ResolveMergedNamespace finds the namespace merged with the declaration
+// name resolves to, or nil: the nearest scope declaring name decides.
+func (e *Environment) ResolveMergedNamespace(name string) *types.NamespaceType {
+	for env := e; env != nil; env = env.outer {
+		if ns := env.mergedNamespaces[name]; ns != nil {
+			return ns
+		}
+		if _, ok := env.typeAliases[name]; ok {
+			return nil
+		}
+		if _, ok := env.symbols[name]; ok {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (e *Environment) recordRequireAlias(name, spec string) {
+	if e.requireAliases == nil {
+		e.requireAliases = map[string]string{}
+	}
+	e.requireAliases[name] = spec
+}
+
+// ResolveRequireAlias is the module name is a `require` alias of, or "".
+func (e *Environment) ResolveRequireAlias(name string) string {
+	for env := e; env != nil; env = env.outer {
+		if spec, ok := env.requireAliases[name]; ok {
+			return spec
+		}
+		if _, ok := env.typeAliases[name]; ok {
+			return ""
+		}
+		if _, ok := env.symbols[name]; ok {
+			return ""
+		}
+	}
+	return ""
+}
+
+// libGlobalInterfaces maps a lib global value to the interface lib.d.ts
+// declares it with (`declare var Date: DateConstructor`), which its type
+// prints as; the ones whose instances are a non-generic interface of the
+// global's own name (`new Date()` is a `Date`) are marked true.
+var libGlobalInterfaces = map[string]struct {
+	iface    string
+	instance bool
+}{
+	"Object": {"ObjectConstructor", false}, "Function": {"FunctionConstructor", false},
+	"String": {"StringConstructor", true}, "Number": {"NumberConstructor", true},
+	"Boolean": {"BooleanConstructor", true}, "Symbol": {"SymbolConstructor", false},
+	"BigInt": {"BigIntConstructor", false}, "Date": {"DateConstructor", true},
+	"RegExp": {"RegExpConstructor", true}, "Error": {"ErrorConstructor", true},
+	"EvalError": {"EvalErrorConstructor", true}, "RangeError": {"RangeErrorConstructor", true},
+	"ReferenceError": {"ReferenceErrorConstructor", true}, "SyntaxError": {"SyntaxErrorConstructor", true},
+	"TypeError": {"TypeErrorConstructor", true}, "URIError": {"URIErrorConstructor", true},
+	"Array": {"ArrayConstructor", false}, "Promise": {"PromiseConstructor", false},
+	"Map": {"MapConstructor", false}, "Set": {"SetConstructor", false},
+	"WeakMap": {"WeakMapConstructor", false}, "WeakSet": {"WeakSetConstructor", false},
+	"Proxy": {"ProxyConstructor", false}, "ArrayBuffer": {"ArrayBufferConstructor", true},
+	"Math": {"Math", false}, "JSON": {"JSON", false},
+}
+
+// libInterfaceNames are lib interfaces the builtins declare as type names
+// whose types print by that name.
+var libInterfaceNames = map[string]bool{
+	"IArguments": true, "TemplateStringsArray": true, "PropertyDescriptor": true,
+	"RegExpMatchArray": true, "RegExpExecArray": true,
+}
+
+// nameLibGlobal names the type of a lib global value (and, for a
+// constructor of a named instance interface, its instances) as lib.d.ts does.
+func nameLibGlobal(name string, typ types.Type) {
+	if name == "IArguments" {
+		if obj, ok := typ.(*types.ObjectType); ok {
+			nameLibType(obj, name)
+		}
+		return
+	}
+	lib, ok := libGlobalInterfaces[name]
+	if !ok {
+		return
+	}
+	obj, ok := typ.(*types.ObjectType)
+	if !ok {
+		return
+	}
+	nameLibType(obj, lib.iface)
+	if !lib.instance {
+		return
+	}
+	for _, sigs := range [][]*types.Signature{obj.ConstructSigs(), obj.CallSigs()} {
+		for _, sig := range sigs {
+			if inst, ok := sig.ReturnType.(*types.ObjectType); ok && len(inst.Props()) > 0 {
+				nameLibType(inst, name)
+				return
+			}
+		}
+	}
+}
+
+func nameLibType(obj *types.ObjectType, name string) {
+	if obj.LibName == "" && obj.DisplayName == "" && obj.GenericName == "" {
+		obj.LibName = name
+	}
 }

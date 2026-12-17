@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strings"
 
 	"github.com/nooga/paserati/pkg/builtins"
 	"github.com/nooga/paserati/pkg/driver"
+	"github.com/nooga/paserati/pkg/nodemodules"
 	"github.com/nooga/paserati/pkg/parser"
+	"github.com/nooga/paserati/pkg/tsconfig"
+	"github.com/nooga/paserati/pkg/vm"
 )
 
 // Version information - set via ldflags at build time
@@ -21,6 +25,9 @@ var (
 	commit    = "unknown"
 	buildDate = "unknown"
 )
+
+// noImplicitAny is the -noImplicitAny flag, read where each Paserati is made.
+var noImplicitAny bool
 
 func main() {
 	// Define flags
@@ -32,11 +39,16 @@ func main() {
 	bytecodeFlag := flag.Bool("bytecode", false, "Show compiled bytecode before execution")
 	disasmFilterFlag := flag.String("disasm-filter", "", "Filter disassembly output by function name")
 	astDumpFlag := flag.Bool("ast", false, "Show AST dump before type checking")
+	noImplicitAnyFlag := flag.Bool("noImplicitAny", false, "Report parameters and rest parameters with an implicit any type (TS7006, TS7019)")
 	noTypecheckFlag := flag.Bool("no-typecheck", false, "Ignore TypeScript type errors (like paserati-test262)")
 	cpuProfileFlag := flag.String("cpuprofile", "", "Write CPU profile to file (pprof)")
 	memProfileFlag := flag.String("memprofile", "", "Write heap profile to file (pprof)")
+	checkFlag := flag.Bool("check", false, "Type-check the given files and their imports without running them (like tsc --noEmit); packages resolve to their typings from node_modules")
+	noNodeModulesFlag := flag.Bool("no-node-modules", false, "Do not resolve bare package imports from node_modules")
+	projectFlag := flag.String("p", "", "Type-check the project of a tsconfig.json (a file, or a directory holding one), like tsc -p --noEmit")
 
 	flag.Parse() // Parses the command-line flags
+	noImplicitAny = *noImplicitAnyFlag
 
 	// Handle version flag
 	if *versionFlag {
@@ -68,7 +80,7 @@ func main() {
 			_ = f.Close()
 		}()
 	}
-	defer func() {
+	writeHeapProfile := func() {
 		// Optional: heap profile at exit (after a GC for a cleaner snapshot).
 		if *memProfileFlag == "" {
 			return
@@ -81,10 +93,33 @@ func main() {
 		}
 		_ = pprof.WriteHeapProfile(f)
 		_ = f.Close()
-	}()
+	}
+	defer writeHeapProfile()
 
 	// Set global AST dump flag
 	parser.DumpASTEnabled = *astDumpFlag
+
+	if *projectFlag != "" {
+		code := runProjectCheck(*projectFlag, !*noNodeModulesFlag)
+		if *cpuProfileFlag != "" {
+			pprof.StopCPUProfile() // os.Exit skips the deferred stop
+		}
+		writeHeapProfile()
+		os.Exit(code)
+	}
+
+	if *checkFlag {
+		if flag.NArg() < 1 {
+			fmt.Fprintf(os.Stderr, "Usage: paserati --check [options] <file.ts>...\n")
+			os.Exit(64)
+		}
+		code := runCheck(flag.Args(), !*noNodeModulesFlag)
+		if *cpuProfileFlag != "" {
+			pprof.StopCPUProfile() // os.Exit skips the deferred stop
+		}
+		writeHeapProfile()
+		os.Exit(code)
+	}
 
 	// JavaScript emission mode
 	if *emitJSFlag {
@@ -123,6 +158,7 @@ func main() {
 func runExpression(expr string, showCacheStats bool, showBytecode bool) {
 	// Create a new Paserati session
 	paserati := driver.NewPaserati()
+	paserati.SetNoImplicitAny(noImplicitAny)
 
 	// Run the expression with options
 	options := driver.RunOptions{ShowCacheStats: showCacheStats, ShowBytecode: showBytecode}
@@ -137,8 +173,22 @@ func runExpression(expr string, showCacheStats bool, showBytecode bool) {
 	}
 }
 
+// exitOnUnhandledRejection makes a promise rejection that is still unhandled
+// once the microtask queue drains terminate the program: it is reported on
+// stderr and the process exits with the same status as an uncaught
+// exception, like Node (#120).
+func exitOnUnhandledRejection(paserati *driver.Paserati) {
+	machine := paserati.GetVM()
+	machine.SetUnhandledRejectionHandler(func(reason vm.Value, _ vm.Value) {
+		fmt.Fprintln(os.Stderr, machine.FormatUnhandledRejection(reason))
+		os.Exit(70)
+	})
+}
+
 func runExpressionWithTypes(expr string, showCacheStats bool, showBytecode bool, ignoreTypes bool, disasmFilter string) {
 	paserati := driver.NewPaserati()
+	paserati.SetNoImplicitAny(noImplicitAny)
+	exitOnUnhandledRejection(paserati)
 	if ignoreTypes {
 		// Completely skip type checking for pure JS mode
 		paserati.SetSkipTypeCheck(true)
@@ -190,12 +240,14 @@ func runFileWithTypes(filename string, scriptArgs []string, showCacheStats bool,
 	initializers := builtins.GetStandardInitializers()
 	initializers = append(initializers, driver.NewProcessInitializer(argv))
 	paserati := driver.NewPaseratiWithInitializers(initializers)
+	paserati.SetNoImplicitAny(noImplicitAny)
+	exitOnUnhandledRejection(paserati)
 	if ignoreTypes {
 		// Completely skip type checking for pure JS mode
 		paserati.SetSkipTypeCheck(true)
 	}
 
-	options := driver.RunOptions{ShowCacheStats: showCacheStats, ShowBytecode: showBytecode, ModuleName: filename, DisasmFilter: disasmFilter}
+	options := driver.RunOptions{ShowCacheStats: showCacheStats, ShowBytecode: showBytecode, ModuleName: filename, Filename: filename, DisasmFilter: disasmFilter}
 	value, errs := paserati.RunCode(source, options)
 	ok := paserati.DisplayResult(source, value, errs)
 	if !ok {
@@ -209,6 +261,7 @@ func runRepl(showCacheStats bool, showBytecode bool) {
 
 	// Create a persistent Paserati session for the REPL
 	paserati := driver.NewPaserati()
+	paserati.SetNoImplicitAny(noImplicitAny)
 
 	fmt.Println("Paserati (Ctrl+C to exit)")
 	if showCacheStats {
@@ -249,6 +302,7 @@ func runRepl(showCacheStats bool, showBytecode bool) {
 func runReplWithTypes(showCacheStats bool, showBytecode bool, ignoreTypes bool, disasmFilter string) {
 	reader := bufio.NewReader(os.Stdin)
 	paserati := driver.NewPaserati()
+	paserati.SetNoImplicitAny(noImplicitAny)
 	if ignoreTypes {
 		// Completely skip type checking for pure JS mode
 		paserati.SetSkipTypeCheck(true)
@@ -287,4 +341,107 @@ func runReplWithTypes(showCacheStats bool, showBytecode bool, ignoreTypes bool, 
 func containsImportsInString(input string) bool {
 	trimmed := strings.TrimSpace(input)
 	return strings.HasPrefix(trimmed, "import ") || strings.Contains(trimmed, "\nimport ")
+}
+
+// runCheck type-checks files without running them and prints diagnostics in
+// tsc's format, returning tsc's exit status (0 clean, 2 with errors).
+func runCheck(files []string, nodeModules bool) int {
+	p := driver.NewPaserati()
+	if nodeModules {
+		p.AddResolver(nodemodules.NewResolver(nodemodules.Options{Mode: nodemodules.Types}))
+	}
+	opts := driver.DefaultCheckOptions()
+	opts.NoImplicitAny = opts.NoImplicitAny || noImplicitAny
+	return printCheckResults(p.CheckFilesWithOptions(files, opts))
+}
+
+// unsupportedOptions are compiler options that make tsc report errors
+// Paserati does not check for yet.
+var unsupportedOptions = []string{
+	"noUncheckedIndexedAccess", "exactOptionalPropertyTypes",
+	"noUnusedLocals", "noUnusedParameters",
+}
+
+// projectCheckOptions are the check options a tsconfig asks for, with tsc
+// 6.0's defaults for the ones it leaves unset.
+func projectCheckOptions(cfg *tsconfig.Config) driver.CheckOptions {
+	opts := driver.CheckOptions{
+		StrictNullChecks:             cfg.StrictFamily("strictNullChecks"),
+		StrictFunctionTypes:          cfg.StrictFamily("strictFunctionTypes"),
+		StrictPropertyInitialization: cfg.StrictFamily("strictPropertyInitialization"),
+		StrictBindCallApply:          cfg.StrictFamily("strictBindCallApply"),
+		NoImplicitAny:                cfg.StrictFamily("noImplicitAny"),
+		NoImplicitThis:               cfg.StrictFamily("noImplicitThis"),
+		UseUnknownInCatchVariables:   cfg.StrictFamily("useUnknownInCatchVariables"),
+		AlwaysStrict:                 cfg.StrictFamily("alwaysStrict"),
+		Target:                       cfg.Target(),
+	}
+	opts.NoImplicitOverride, _ = cfg.Bool("noImplicitOverride")
+	opts.AllowUnreachableCode, _ = cfg.Bool("allowUnreachableCode")
+	opts.ExperimentalDecorators, _ = cfg.Bool("experimentalDecorators")
+	opts.ImportHelpers, _ = cfg.Bool("importHelpers")
+	if v, set := cfg.Bool("esModuleInterop"); set {
+		opts.ESModuleInteropOff = !v
+	}
+	opts.NoPropertyAccessFromIndexSignature, _ = cfg.Bool("noPropertyAccessFromIndexSignature")
+	opts.NoImplicitReturns, _ = cfg.Bool("noImplicitReturns")
+	opts.NoFallthroughCasesInSwitch, _ = cfg.Bool("noFallthroughCasesInSwitch")
+	opts.SkipLibCheck, _ = cfg.Bool("skipLibCheck")
+	opts.Module, _ = cfg.String("module")
+	if v, set := cfg.Bool("useDefineForClassFields"); set {
+		opts.UseDefineForClassFields = &v
+	}
+	return opts
+}
+
+// runProjectCheck type-checks a tsconfig.json project (tsc -p --noEmit).
+func runProjectCheck(path string, nodeModules bool) int {
+	cfg, err := tsconfig.Load(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	for _, name := range unsupportedOptions {
+		if v, set := cfg.Bool(name); set && v {
+			fmt.Fprintf(os.Stderr, "paserati: note: compiler option '%s' is not supported yet; its errors are not reported\n", name)
+		}
+	}
+	p := driver.NewPaserati()
+	if nodeModules {
+		p.AddResolver(nodemodules.NewResolver(nodemodules.Options{Mode: nodemodules.Types, Paths: cfg.Paths}))
+	}
+	opts := projectCheckOptions(cfg)
+	if nodeModules {
+		opts.Types = cfg.Types()
+		opts.TypesFrom = filepath.Dir(cfg.Path)
+	}
+	// Diagnostics are reported relative to the working directory, as tsc does.
+	return printCheckResults(p.CheckFilesWithOptions(cfg.Files, opts))
+}
+
+// printCheckResults prints diagnostics as tsc does (file(line,col): error
+// TSxxxx: message) and returns the exit status: 2 when there are errors.
+func printCheckResults(results []driver.FileDiagnostics) int {
+	wd, _ := os.Getwd()
+	count := 0
+	for _, res := range results {
+		name := res.Path
+		if rel, err := filepath.Rel(wd, name); err == nil && !strings.HasPrefix(rel, "..") {
+			name = rel
+		}
+		if res.LoadError != nil {
+			fmt.Printf("%s: error: %s\n", name, res.LoadError)
+			count++
+			continue
+		}
+		for _, d := range res.Diagnostics {
+			pos := d.Pos()
+			fmt.Printf("%s(%d,%d): error %s: %s\n", name, pos.Line, pos.Column, d.Code(), d.Message())
+			count++
+		}
+	}
+	if count > 0 {
+		return 2
+	}
+	return 0
 }

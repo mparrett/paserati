@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/lexer"
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
@@ -11,11 +12,25 @@ import (
 
 const debugAssignment = false // Enable debug output for assignment compilation
 
+// removeRegister returns regs with the first occurrence of target removed,
+// preserving order of the rest. Used to pull a register that's being
+// relocated to a spill slot back out of a tempRegs list before its owning
+// register is freed, so the deferred cleanup loop doesn't free it a second
+// time once a fresh register is later reloaded into its place and re-added.
+func removeRegister(regs []Register, target Register) []Register {
+	for i, r := range regs {
+		if r == target {
+			return append(regs[:i], regs[i+1:]...)
+		}
+	}
+	return regs
+}
+
 // WithPropertyInfo contains information about how to handle a with property access
 type WithPropertyInfo struct {
-	UseWithProperty bool     // True if this should use with-property resolution
-	HasLocalFallback bool    // True if there's a local variable to fall back to
-	LocalReg        Register // The local register to fall back to (if HasLocalFallback)
+	UseWithProperty  bool     // True if this should use with-property resolution
+	HasLocalFallback bool     // True if there's a local variable to fall back to
+	LocalReg         Register // The local register to fall back to (if HasLocalFallback)
 }
 
 // shouldUseWithProperty checks if an identifier should be treated as a with property
@@ -74,6 +89,12 @@ func (c *Compiler) getWithPropertyInfo(ident *parser.Identifier) WithPropertyInf
 
 // compileAssignmentExpression compiles identifier = value OR indexExpr = value OR memberExpr = value
 func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression, hint Register) (Register, errors.PaseratiError) {
+	// `(n as any) = v` / `x! += 1` assign to the wrapped target (#616).
+	if inner := parser.UnwrapTypeAssertions(node.Left); inner != node.Left {
+		unwrapped := *node
+		unwrapped.Left = inner
+		return c.compileAssignmentExpression(&unwrapped, hint)
+	}
 	line := node.Token.Line
 
 	// For class field initializers, set the flag so eval inside can detect this context
@@ -99,30 +120,34 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 	var identInfo struct { // Info needed to store back to identifier
 		targetReg        Register
 		isUpvalue        bool
-		upvalueIndex     uint16 // 16-bit to support large closures (up to 65535 upvalues)
-		isGlobal         bool   // Track if this is a global variable
-		globalIdx        uint16 // Direct global index instead of name constant index
-		isCallerLocal    bool   // Track if this is a caller's local (for direct eval)
-		callerRegIdx     int    // Caller's register index (for direct eval)
-		isSpilled        bool   // Track if this is a spilled variable
-		spillIndex       uint16 // Spill slot index (for spilled variables)
-		isWithOrLocal    bool   // Track if this is a with-property with local fallback
-		withNameConstIdx uint16 // Name constant index for with-property
+		upvalueIndex     uint16   // 16-bit to support large closures (up to 65535 upvalues)
+		isGlobal         bool     // Track if this is a global variable
+		strictPreHas     Register // `name in globalThis` taken before the RHS (plain `=` only)
+		strictCheckedSet string   // non-empty: strict store to a global unknown at compile time; check it still exists
+		globalIdx        uint16   // Direct global index instead of name constant index
+		isCallerLocal    bool     // Track if this is a caller's local (for direct eval)
+		callerIsUpvalue  bool     // With isCallerLocal: callerRegIdx is a caller upvalue index
+		callerRegIdx     int      // Caller's register index (for direct eval)
+		isSpilled        bool     // Track if this is a spilled variable
+		spillIndex       uint16   // Spill slot index (for spilled variables)
+		isWithOrLocal    bool     // Track if this is a with-property with local fallback
+		withNameConstIdx uint16   // Name constant index for with-property
 		withLocalReg     Register // Local register to fall back to
 		withBindingReg   Register // Register holding captured binding (for simple assignments)
+		tdz              bool     // let/const that may still be uninitialized: the store must check
 	}
 	var indexInfo struct { // Info needed to store back to index expr
 		arrayReg Register
 		indexReg Register
 	}
 	var memberInfo struct { // Info needed for member expr
-		objectReg         Register
-		nameConstIdx      uint16   // For static properties
-		isComputed        bool     // True if this is a computed property
-		keyReg            Register // For computed properties
-		isPrivateField    bool     // True if this is a private field (#field)
-		isPrivateSetter   bool     // True if this is a private setter (set #field)
-		isWithProperty    bool     // True if this is a with property (use OpGetWithProperty/OpSetWithProperty)
+		objectReg       Register
+		nameConstIdx    uint16   // For static properties
+		isComputed      bool     // True if this is a computed property
+		keyReg          Register // For computed properties
+		isPrivateField  bool     // True if this is a private field (#field)
+		isPrivateSetter bool     // True if this is a private setter (set #field)
+		isWithProperty  bool     // True if this is a with property (use OpGetWithProperty/OpSetWithProperty)
 	}
 
 	// Track temporary registers for cleanup
@@ -133,6 +158,20 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 			c.regAlloc.Free(reg)
 		}
 	}()
+
+	// 'undefined' is not a reserved word - `undefined = expr` parses to an
+	// UndefinedLiteral LHS (isValidLValue allows it, see #440 follow-up), but
+	// it is otherwise a plain identifier assignment: rewrite it as one and
+	// let the *parser.Identifier case below do the real work. If a local or
+	// imported binding named 'undefined' shadows the global, this correctly
+	// stores to it; if not, it falls through to the global "undefined" slot,
+	// which is registered non-writable (silent no-op in sloppy mode, TypeError
+	// in strict mode - matching NaN/Infinity, see pkg/vm/vm.go's OpSetGlobal).
+	if undefLit, ok := node.Left.(*parser.UndefinedLiteral); ok {
+		rewritten := *node
+		rewritten.Left = &parser.Identifier{Token: undefLit.Token, Value: "undefined"}
+		return c.compileAssignmentExpression(&rewritten, hint)
+	}
 
 	// Namespace property: rewrite `X = expr` (where X is a namespace export
 	// in the current scope) as `<ns>.X = expr` and let the MemberExpression
@@ -219,6 +258,16 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 			// Regular identifier - resolve the identifier
 			symbolRef, definingTable, found := c.currentSymbolTable.Resolve(lhsNode.Value)
 
+			// An import binding is immutable: assigning to it is a TypeError
+			// (after the right-hand side is evaluated).
+			if !found && c.isImportBinding(lhsNode.Value) {
+				if _, err := c.compileNode(node.Value, hint); err != nil {
+					return BadRegister, err
+				}
+				c.emitConstAssignmentError(lhsNode.Value, line)
+				return hint, nil
+			}
+
 			// Check for const assignment - emit TypeError at runtime
 			if found && symbolRef.IsConst {
 				c.emitConstAssignmentError(lhsNode.Value, line)
@@ -263,16 +312,19 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 			} else if !found {
 				// Check caller scope first (for direct eval with scope access)
 				if c.callerScopeDesc != nil {
-					if callerRegIdx := c.resolveCallerLocal(lhsNode.Value); callerRegIdx >= 0 {
+					callerRegIdx, callerIsUpvalue := c.resolveCallerLocal(lhsNode.Value), false
+					if callerRegIdx < 0 {
+						callerRegIdx, callerIsUpvalue = c.resolveCallerUpvalue(lhsNode.Value), true
+					}
+					if callerRegIdx >= 0 {
 						identInfo.isCallerLocal = true
 						identInfo.callerRegIdx = callerRegIdx
+						identInfo.callerIsUpvalue = callerIsUpvalue
 						// For compound assignments, we need the current value
 						if node.Operator != "=" {
 							currentValueReg = c.regAlloc.Alloc()
 							tempRegs = append(tempRegs, currentValueReg)
-							c.emitOpCode(vm.OpGetCallerLocal, line)
-							c.emitByte(byte(currentValueReg))
-							c.emitByte(byte(callerRegIdx))
+							c.emitGetCallerBinding(currentValueReg, callerRegIdx, callerIsUpvalue, line)
 						} else {
 							currentValueReg = nilRegister // Not needed for simple assignment
 						}
@@ -281,18 +333,30 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 						// In strict mode, assignment to undeclared variable throws ReferenceError
 						// But first check if this is an existing global (e.g., var/let/const at global scope)
 						// Also skip for 'arguments' and 'eval' which have special handling elsewhere
-						if c.chunk.IsStrict && !c.GlobalExists(lhsNode.Value) && lhsNode.Value != "arguments" && lhsNode.Value != "eval" {
-							// Emit runtime error for strict mode undeclared variable assignment
-							c.emitStrictUndeclaredAssignmentError(lhsNode.Value, line)
-							// Still evaluate RHS for side effects
-							if _, err := c.compileNode(node.Value, hint); err != nil {
-								return BadRegister, err
+						//
+						// globalKey mirrors compileIdentifier's read-side fallback (see its
+						// comment, and paserati#117): if this name is one of this module's
+						// own not-yet-compiled top-level var/let/const declarations, both
+						// the existence check and the assignment below must use the same
+						// moduleGlobalKey-namespaced key the real declaration will (under
+						// module mode) write to, or GlobalExists wrongly reports "doesn't
+						// exist" and this gets misdiagnosed as an undeclared-variable
+						// ReferenceError.
+						globalKey := c.unresolvedGlobalKey(lhsNode.Value)
+						if c.chunk.IsStrict && !c.GlobalExists(globalKey) && lhsNode.Value != "arguments" && lhsNode.Value != "eval" {
+							// Resolve at the store, after the RHS has run (see
+							// emitStrictCheckedSetGlobal).
+							identInfo.strictCheckedSet = lhsNode.Value
+							identInfo.strictPreHas = nilRegister
+							if node.Operator == "=" {
+								identInfo.strictPreHas = c.regAlloc.Alloc()
+								tempRegs = append(tempRegs, identInfo.strictPreHas)
+								c.emitGlobalHasBinding(identInfo.strictPreHas, lhsNode.Value, line)
 							}
-							return hint, nil
 						}
 						// Either non-strict mode or existing global: treat as global assignment
 						identInfo.isGlobal = true
-						identInfo.globalIdx = c.GetOrAssignGlobalIndex(lhsNode.Value)
+						identInfo.globalIdx = c.GetOrAssignGlobalIndex(globalKey)
 						if node.Operator != "=" {
 							currentValueReg = c.regAlloc.Alloc()
 							tempRegs = append(tempRegs, currentValueReg)
@@ -306,18 +370,23 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 					// In strict mode, assignment to undeclared variable throws ReferenceError
 					// But first check if this is an existing global (e.g., var/let/const at global scope)
 					// Also skip for 'arguments' and 'eval' which have special error handling elsewhere
-					if c.chunk.IsStrict && !c.GlobalExists(lhsNode.Value) && lhsNode.Value != "arguments" && lhsNode.Value != "eval" {
-						// Emit runtime error for strict mode undeclared variable assignment
-						c.emitStrictUndeclaredAssignmentError(lhsNode.Value, line)
-						// Still evaluate RHS for side effects
-						if _, err := c.compileNode(node.Value, hint); err != nil {
-							return BadRegister, err
+					//
+					// See the identical globalKey comment in the callerScopeDesc branch above.
+					globalKey := c.unresolvedGlobalKey(lhsNode.Value)
+					if c.chunk.IsStrict && !c.GlobalExists(globalKey) && lhsNode.Value != "arguments" && lhsNode.Value != "eval" {
+						// Resolve at the store, after the RHS has run (see
+						// emitStrictCheckedSetGlobal).
+						identInfo.strictCheckedSet = lhsNode.Value
+						identInfo.strictPreHas = nilRegister
+						if node.Operator == "=" {
+							identInfo.strictPreHas = c.regAlloc.Alloc()
+							tempRegs = append(tempRegs, identInfo.strictPreHas)
+							c.emitGlobalHasBinding(identInfo.strictPreHas, lhsNode.Value, line)
 						}
-						return hint, nil
 					}
 					// Either non-strict mode or existing global: treat as global assignment
 					identInfo.isGlobal = true
-					identInfo.globalIdx = c.GetOrAssignGlobalIndex(lhsNode.Value)
+					identInfo.globalIdx = c.GetOrAssignGlobalIndex(globalKey)
 					// For compound assignments, we need the current value
 					if node.Operator != "=" {
 						currentValueReg = c.regAlloc.Alloc()
@@ -331,13 +400,12 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 				// Caller local variable (for direct eval)
 				identInfo.isCallerLocal = true
 				identInfo.callerRegIdx = symbolRef.CallerLocalIndex
+				identInfo.callerIsUpvalue = symbolRef.IsCallerUpvalue
 				// For compound assignments, we need the current value
 				if node.Operator != "=" {
 					currentValueReg = c.regAlloc.Alloc()
 					tempRegs = append(tempRegs, currentValueReg)
-					c.emitOpCode(vm.OpGetCallerLocal, line)
-					c.emitByte(byte(currentValueReg))
-					c.emitByte(byte(symbolRef.CallerLocalIndex))
+					c.emitGetCallerBinding(currentValueReg, symbolRef.CallerLocalIndex, symbolRef.IsCallerUpvalue, line)
 				} else {
 					currentValueReg = nilRegister // Not needed for simple assignment
 				}
@@ -363,11 +431,15 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 						identInfo.spillIndex = symbolRef.SpillIndex
 						identInfo.isUpvalue = false
 						identInfo.isGlobal = false
+						identInfo.tdz = symbolRef.IsTDZ
 						// For compound assignments, we need to load the current value
 						if node.Operator != "=" {
 							currentValueReg = c.regAlloc.Alloc()
 							tempRegs = append(tempRegs, currentValueReg)
 							c.emitLoadSpill(currentValueReg, identInfo.spillIndex, line)
+							if identInfo.tdz {
+								c.emitCheckUninitialized(currentValueReg, line)
+							}
 						} else {
 							currentValueReg = nilRegister // Not needed for simple assignment
 						}
@@ -377,6 +449,12 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 						identInfo.isUpvalue = false
 						identInfo.isGlobal = false
 						currentValueReg = identInfo.targetReg // Current value is already in targetReg
+						if symbolRef.IsTDZ {
+							identInfo.tdz = true
+							if node.Operator != "=" {
+								c.emitCheckUninitialized(identInfo.targetReg, line)
+							}
+						}
 					}
 				} else if c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
 					// Variable defined in outer function: treat as upvalue
@@ -394,11 +472,15 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 						identInfo.spillIndex = symbolRef.SpillIndex
 						identInfo.isUpvalue = false
 						identInfo.isGlobal = false
+						identInfo.tdz = symbolRef.IsTDZ
 						// For compound assignments, we need to load the current value
 						if node.Operator != "=" {
 							currentValueReg = c.regAlloc.Alloc()
 							tempRegs = append(tempRegs, currentValueReg)
 							c.emitLoadSpill(currentValueReg, identInfo.spillIndex, line)
+							if identInfo.tdz {
+								c.emitCheckUninitialized(currentValueReg, line)
+							}
 						} else {
 							currentValueReg = nilRegister // Not needed for simple assignment
 						}
@@ -408,6 +490,12 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 						identInfo.isUpvalue = false
 						identInfo.isGlobal = false
 						currentValueReg = identInfo.targetReg // Current value is already in targetReg
+						if symbolRef.IsTDZ {
+							identInfo.tdz = true
+							if node.Operator != "=" {
+								c.emitCheckUninitialized(identInfo.targetReg, line)
+							}
+						}
 					}
 				}
 			}
@@ -416,6 +504,9 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 	case *parser.IndexExpression:
 		// Check for super indexed assignment (super[expr] = value or super[expr] op= value)
 		if _, isSuper := lhsNode.Left.(*parser.SuperExpression); isSuper {
+			if err := c.checkSuperPropertyAllowed(lhsNode.Left); err != nil {
+				return BadRegister, err
+			}
 			// Super indexed assignment requires special handling with OpSetSuperComputedWithBase
 			// Property lookup uses super base, but assignment is on 'this'
 			// IMPORTANT: Per ECMAScript spec, super base must be captured BEFORE evaluating the key
@@ -543,6 +634,9 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 	case *parser.MemberExpression:
 		// Check for super property assignment (super.prop = value or super[expr] = value)
 		if _, isSuper := lhsNode.Object.(*parser.SuperExpression); isSuper {
+			if err := c.checkSuperPropertyAllowed(lhsNode.Object); err != nil {
+				return BadRegister, err
+			}
 			// Super property assignment requires special handling with dedicated opcodes
 			// This is because of dual-object semantics: property lookup on super base,
 			// but receiver binding uses original 'this' for setters
@@ -628,7 +722,7 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 
 				// Step 6: Write back using captured super base
 				c.chunk.WriteOpCode(vm.OpSetSuperComputedWithBase, line)
-				c.chunk.EmitByte(byte(baseReg))   // super base
+				c.chunk.EmitByte(byte(baseReg))  // super base
 				c.chunk.EmitByte(byte(keyReg))   // key
 				c.chunk.EmitByte(byte(valueReg)) // value
 
@@ -793,6 +887,62 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 		return BadRegister, NewCompileError(node, fmt.Sprintf("invalid assignment target, expected identifier, index expression, or member expression, got %T", node.Left))
 	}
 
+	// Chained simple assignment (a.b = c.d = ... = value): park this level's
+	// LHS base register(s) in a spill slot instead of leaving them live for
+	// the entire nested RHS compile below. node.Value is compiled via a
+	// plain recursive call to compileAssignmentExpression, so for a chain
+	// N levels deep, Go's own call stack keeps every enclosing level's
+	// tempRegs slice - and the registers in it - alive until that level's
+	// own function call returns, which only happens after every deeper
+	// level has already finished. That holds up to N object/key registers
+	// live simultaneously purely to be moved back into a register moments
+	// later, with nothing computed from them in between: it's dead weight,
+	// not real register pressure. A hard-capped 255-register-per-function
+	// file (see registerLimit) makes that cost real, while a spill slot is
+	// cheap and effectively unbounded (0-65534) - so relocate the base(s)
+	// there for the duration of the nested compile and reload them only
+	// when this level's own store actually needs them again (paserati#470).
+	//
+	// Only "=" chains reach here: currentValueReg is nilRegister for simple
+	// assignment (compound ops need the pre-assignment value, which would
+	// need the same treatment but isn't the shape either real-world trigger
+	// or #470 itself hit, so it's left as future work rather than guessed at).
+	var chainChildIsAssignment bool
+	if node.Operator == "=" {
+		_, chainChildIsAssignment = node.Value.(*parser.AssignmentExpression)
+	}
+	var chainSpilledObj, chainSpilledKey, chainSpilledArr, chainSpilledIdx bool
+	var chainObjSpill, chainKeySpill, chainArrSpill, chainIdxSpill uint16
+	if chainChildIsAssignment {
+		switch lhsType {
+		case lhsIsMemberExpr:
+			chainObjSpill = c.AllocSpillSlot()
+			c.emitStoreSpill(chainObjSpill, memberInfo.objectReg, line)
+			tempRegs = removeRegister(tempRegs, memberInfo.objectReg)
+			c.regAlloc.Free(memberInfo.objectReg)
+			chainSpilledObj = true
+			if memberInfo.isComputed {
+				chainKeySpill = c.AllocSpillSlot()
+				c.emitStoreSpill(chainKeySpill, memberInfo.keyReg, line)
+				tempRegs = removeRegister(tempRegs, memberInfo.keyReg)
+				c.regAlloc.Free(memberInfo.keyReg)
+				chainSpilledKey = true
+			}
+		case lhsIsIndexExpr:
+			chainArrSpill = c.AllocSpillSlot()
+			c.emitStoreSpill(chainArrSpill, indexInfo.arrayReg, line)
+			tempRegs = removeRegister(tempRegs, indexInfo.arrayReg)
+			c.regAlloc.Free(indexInfo.arrayReg)
+			chainSpilledArr = true
+
+			chainIdxSpill = c.AllocSpillSlot()
+			c.emitStoreSpill(chainIdxSpill, indexInfo.indexReg, line)
+			tempRegs = removeRegister(tempRegs, indexInfo.indexReg)
+			c.regAlloc.Free(indexInfo.indexReg)
+			chainSpilledIdx = true
+		}
+	}
+
 	// Track temporary registers used for operation results
 	var operationTempRegs []Register
 
@@ -854,12 +1004,16 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 					}
 					minimalFuncLit := &parser.FunctionLiteral{Token: arrowFunc.Token, Body: body}
 					c.emitClosure(rhsValueReg, funcConstIndex, minimalFuncLit, freeSymbols)
-				} else if funcLit, ok := node.Value.(*parser.FunctionLiteral); ok {
-					// Anonymous function literal - set name before compilation
-					if funcLit.Name == nil || funcLit.Name.Value == "" {
-						funcLit.Name = &parser.Identifier{Token: funcLit.Token, Value: nameHint}
+				} else if funcLit, ok := node.Value.(*parser.FunctionLiteral); ok && (funcLit.Name == nil || funcLit.Name.Value == "") {
+					// Anonymous function literal - infer .name from the target via nameHint.
+					// Do NOT mutate funcLit.Name: that would create a named-function-expression
+					// self-binding, so `f = function() { return f }` would see the closure
+					// itself instead of the (possibly reassigned) outer `f` (#265).
+					funcConstIndex, freeSymbols, compileErr := c.compileFunctionLiteral(funcLit, nameHint)
+					if compileErr != nil {
+						return BadRegister, compileErr
 					}
-					_, err = c.compileNode(node.Value, rhsValueReg)
+					c.emitClosure(rhsValueReg, funcConstIndex, funcLit, freeSymbols)
 				} else if classExpr, ok := node.Value.(*parser.ClassExpression); ok {
 					// Anonymous class expression - set inferred name before compilation
 					// Use __Inferred__ prefix so compileClassExpression doesn't create inner binding
@@ -894,16 +1048,20 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 				// Use pre-captured binding to ensure correct semantics
 				c.emitSetWithByBinding(int(identInfo.withNameConstIdx), hint, identInfo.withLocalReg, identInfo.withBindingReg, line)
 			} else if identInfo.isGlobal {
-				c.emitSetGlobal(identInfo.globalIdx, hint, line)
+				if identInfo.strictCheckedSet != "" {
+					c.emitStrictCheckedSetGlobal(identInfo.strictCheckedSet, identInfo.globalIdx, hint, identInfo.strictPreHas, line)
+				} else {
+					c.emitSetGlobal(identInfo.globalIdx, hint, line)
+				}
 			} else if identInfo.isCallerLocal {
-				c.emitOpCode(vm.OpSetCallerLocal, line)
-				c.emitByte(byte(identInfo.callerRegIdx))
-				c.emitByte(byte(hint))
+				c.emitSetCallerBinding(identInfo.callerRegIdx, identInfo.callerIsUpvalue, hint, line)
 			} else if identInfo.isUpvalue {
 				c.emitSetUpvalue(identInfo.upvalueIndex, hint, line)
 			} else if identInfo.isSpilled {
+				c.emitTDZStoreGuard(identInfo.tdz && node.Operator == "=", identInfo.spillIndex, true, line)
 				c.emitStoreSpill(identInfo.spillIndex, hint, line)
 			} else {
+				c.emitTDZStoreGuard(identInfo.tdz && node.Operator == "=", uint16(identInfo.targetReg), false, line)
 				if hint != identInfo.targetReg {
 					c.emitMove(identInfo.targetReg, hint, line)
 				}
@@ -982,12 +1140,16 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 					}
 					minimalFuncLit := &parser.FunctionLiteral{Token: arrowFunc.Token, Body: body}
 					c.emitClosure(rhsValueReg, funcConstIndex, minimalFuncLit, freeSymbols)
-				} else if funcLit, ok := node.Value.(*parser.FunctionLiteral); ok {
-					// Anonymous function literal - set name before compilation
-					if funcLit.Name == nil || funcLit.Name.Value == "" {
-						funcLit.Name = &parser.Identifier{Token: funcLit.Token, Value: nameHint}
+				} else if funcLit, ok := node.Value.(*parser.FunctionLiteral); ok && (funcLit.Name == nil || funcLit.Name.Value == "") {
+					// Anonymous function literal - infer .name from the target via nameHint.
+					// Do NOT mutate funcLit.Name: that would create a named-function-expression
+					// self-binding, so `f = function() { return f }` would see the closure
+					// itself instead of the (possibly reassigned) outer `f` (#265).
+					funcConstIndex, freeSymbols, compileErr := c.compileFunctionLiteral(funcLit, nameHint)
+					if compileErr != nil {
+						return BadRegister, compileErr
 					}
-					_, err = c.compileNode(node.Value, rhsValueReg)
+					c.emitClosure(rhsValueReg, funcConstIndex, funcLit, freeSymbols)
 				} else if classExpr, ok := node.Value.(*parser.ClassExpression); ok {
 					// Anonymous class expression - set inferred name before compilation
 					// Use __Inferred__ prefix so compileClassExpression doesn't create inner binding
@@ -1172,6 +1334,35 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 		c.regAlloc.Free(reg)
 	}
 
+	// Reload whatever this level's own store below is about to need back
+	// out of the spill slot(s) it was parked in above, now that the nested
+	// RHS chain has finished compiling and no longer needs the register
+	// file to itself. needsStore is always true here when any of these
+	// flags is set: they're only set for a plain "=" to a member/index
+	// target, and none of the paths that turn needsStore off (immutable
+	// bindings, NFE self-binding, compound in-place, logical short-circuit)
+	// apply to that combination - see the guard where these were spilled.
+	if chainSpilledObj {
+		memberInfo.objectReg = c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, memberInfo.objectReg)
+		c.emitLoadSpill(memberInfo.objectReg, chainObjSpill, line)
+	}
+	if chainSpilledKey {
+		memberInfo.keyReg = c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, memberInfo.keyReg)
+		c.emitLoadSpill(memberInfo.keyReg, chainKeySpill, line)
+	}
+	if chainSpilledArr {
+		indexInfo.arrayReg = c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, indexInfo.arrayReg)
+		c.emitLoadSpill(indexInfo.arrayReg, chainArrSpill, line)
+	}
+	if chainSpilledIdx {
+		indexInfo.indexReg = c.regAlloc.Alloc()
+		tempRegs = append(tempRegs, indexInfo.indexReg)
+		c.emitLoadSpill(indexInfo.indexReg, chainIdxSpill, line)
+	}
+
 	// --- Store Result Back to LHS ---
 	if needsStore {
 		switch lhsType {
@@ -1182,19 +1373,23 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 				c.emitSetWithByBinding(int(identInfo.withNameConstIdx), hint, identInfo.withLocalReg, identInfo.withBindingReg, line)
 			} else if identInfo.isGlobal {
 				// Global variable assignment
-				c.emitSetGlobal(identInfo.globalIdx, hint, line)
+				if identInfo.strictCheckedSet != "" {
+					c.emitStrictCheckedSetGlobal(identInfo.strictCheckedSet, identInfo.globalIdx, hint, identInfo.strictPreHas, line)
+				} else {
+					c.emitSetGlobal(identInfo.globalIdx, hint, line)
+				}
 			} else if identInfo.isCallerLocal {
 				// Caller local assignment (for direct eval)
-				c.emitOpCode(vm.OpSetCallerLocal, line)
-				c.emitByte(byte(identInfo.callerRegIdx))
-				c.emitByte(byte(hint))
+				c.emitSetCallerBinding(identInfo.callerRegIdx, identInfo.callerIsUpvalue, hint, line)
 			} else if identInfo.isUpvalue {
 				c.emitSetUpvalue(identInfo.upvalueIndex, hint, line)
 			} else if identInfo.isSpilled {
 				// Spilled variable assignment
 				debugPrintf("// DEBUG Assign Store Ident: Emitting StoreSpill[%d] <- R%d\n", identInfo.spillIndex, hint)
+				c.emitTDZStoreGuard(identInfo.tdz && node.Operator == "=", identInfo.spillIndex, true, line)
 				c.emitStoreSpill(identInfo.spillIndex, hint, line)
 			} else {
+				c.emitTDZStoreGuard(identInfo.tdz && node.Operator == "=", uint16(identInfo.targetReg), false, line)
 				if hint != identInfo.targetReg {
 					debugPrintf("// DEBUG Assign Store Ident: Emitting Move R%d <- R%d\n", identInfo.targetReg, hint)
 					c.emitMove(identInfo.targetReg, hint, line)
@@ -1226,6 +1421,11 @@ func (c *Compiler) compileAssignmentExpression(node *parser.AssignmentExpression
 				debugPrintf("// DEBUG Assign Store Private Field: Emitting SetPrivateField R%d[%d] = R%d\n", memberInfo.objectReg, memberInfo.nameConstIdx, hint)
 				if memberInfo.isPrivateSetter {
 					c.emitCallPrivateSetter(memberInfo.objectReg, hint, memberInfo.nameConstIdx, line)
+				} else if node.IsFieldInitializer {
+					// Class field initializer: this is the (only) definition of the
+					// private field, not a later assignment - use PrivateFieldAdd
+					// semantics so re-running it on an already-initialized object throws.
+					c.emitDefinePrivateField(memberInfo.objectReg, hint, memberInfo.nameConstIdx, line)
 				} else {
 					c.emitSetPrivateField(memberInfo.objectReg, hint, memberInfo.nameConstIdx, line)
 				}
@@ -1337,6 +1537,7 @@ func (c *Compiler) compileArrayDestructuringAssignment(node *parser.ArrayDestruc
 
 			var baseReg, propReg Register = BadRegister, BadRegister
 			var identSymbol Symbol
+			var identDefiningTable *SymbolTable
 			var identFound bool
 			var isSimpleTarget bool
 
@@ -1344,7 +1545,7 @@ func (c *Compiler) compileArrayDestructuringAssignment(node *parser.ArrayDestruc
 			switch targetNode := element.Target.(type) {
 			case *parser.Identifier:
 				// Simple identifier - resolve now but don't assign yet
-				identSymbol, _, identFound = c.currentSymbolTable.Resolve(targetNode.Value)
+				identSymbol, identDefiningTable, identFound = c.currentSymbolTable.Resolve(targetNode.Value)
 				isSimpleTarget = true
 
 			case *parser.MemberExpression:
@@ -1406,16 +1607,27 @@ func (c *Compiler) compileArrayDestructuringAssignment(node *parser.ArrayDestruc
 							c.emitSetGlobal(identSymbol.GlobalIndex, restArrayReg, line)
 						} else if identSymbol.IsSpilled {
 							c.emitStoreSpill(identSymbol.SpillIndex, restArrayReg, line)
+						} else if identDefiningTable != c.currentSymbolTable && c.enclosing != nil &&
+							c.isDefinedInEnclosingCompiler(identDefiningTable) {
+							// Rest target captured from an enclosing function
+							// (#276) - see the identical comment in
+							// compileIdentifierAssignment.
+							upvalueIndex := c.addFreeSymbol(targetNode, &identSymbol)
+							c.emitSetUpvalue(upvalueIndex, restArrayReg, line)
 						} else {
 							if restArrayReg != identSymbol.Register {
 								c.emitMove(identSymbol.Register, restArrayReg, line)
 							}
 						}
-					} else if c.chunk.IsStrict {
+					} else if c.isImportBinding(targetNode.Value) {
+						c.emitConstAssignmentError(targetNode.Value, line)
+					} else if key := c.unresolvedGlobalKey(targetNode.Value); c.chunk.IsStrict && !c.GlobalExists(key) {
 						c.emitStrictUnresolvableReferenceError(targetNode.Value, line)
 					} else {
-						// Implicit global in non-strict
-						globalIdx := c.GetOrAssignGlobalIndex(targetNode.Value)
+						// Implicit global in non-strict, or an existing global slot -
+						// including this module's own not-yet-compiled top-level
+						// declaration (see unresolvedGlobalKey, #192).
+						globalIdx := c.GetOrAssignGlobalIndex(key)
 						c.emitSetGlobal(globalIdx, restArrayReg, line)
 					}
 
@@ -1645,6 +1857,10 @@ func (c *Compiler) compileRecursiveAssignment(target parser.Expression, valueReg
 
 // compileIdentifierAssignment handles simple variable assignment
 func (c *Compiler) compileIdentifierAssignment(identTarget *parser.Identifier, valueReg Register, line int) errors.PaseratiError {
+	// A binding a direct eval created takes the store (compile_eval_env.go).
+	if toEnd := c.storeViaEvalEnv(identTarget.Value, valueReg, line); toEnd >= 0 {
+		defer c.patchJump(toEnd)
+	}
 	// First check if this is from a with object (flagged by type checker)
 	if identTarget.IsFromWith {
 		if objReg, withFound := c.currentSymbolTable.ResolveWithProperty(identTarget.Value); withFound {
@@ -1656,16 +1872,29 @@ func (c *Compiler) compileIdentifierAssignment(identTarget *parser.Identifier, v
 	}
 
 	// Resolve the identifier to determine how to store it
-	symbol, _, found := c.currentSymbolTable.Resolve(identTarget.Value)
+	symbol, definingTable, found := c.currentSymbolTable.Resolve(identTarget.Value)
+	if !found && c.isImportBinding(identTarget.Value) {
+		// Import bindings are immutable.
+		c.emitConstAssignmentError(identTarget.Value, line)
+		return nil
+	}
+	if idx, isUp, ok := c.unresolvedCallerBinding(identTarget.Value, found); ok {
+		c.emitSetCallerBinding(idx, isUp, valueReg, line)
+		return nil
+	}
 	if !found {
-		// Variable not found in any scope
-		// In strict mode, this is a ReferenceError per ECMAScript spec
-		if c.chunk.IsStrict {
+		// Variable not found in any scope. In strict mode an unresolvable
+		// reference is a ReferenceError per ECMAScript spec; a name that already
+		// has a global slot (including this module's own not-yet-compiled
+		// top-level declaration, see unresolvedGlobalKey) is resolvable and is
+		// assigned like compileAssignmentExpression does for `x = v` (#192).
+		globalKey := c.unresolvedGlobalKey(identTarget.Value)
+		if c.chunk.IsStrict && !c.GlobalExists(globalKey) {
 			c.emitStrictUnresolvableReferenceError(identTarget.Value, line)
 			return nil
 		}
-		// In non-strict mode, treat as implicit global assignment
-		globalIdx := c.GetOrAssignGlobalIndex(identTarget.Value)
+		// Non-strict mode or existing global: treat as global assignment
+		globalIdx := c.GetOrAssignGlobalIndex(globalKey)
 		c.emitSetGlobal(globalIdx, valueReg, line)
 		return nil
 	}
@@ -1693,13 +1922,35 @@ func (c *Compiler) compileIdentifierAssignment(identTarget *parser.Identifier, v
 	}
 
 	// Generate appropriate store instruction based on symbol type
-	if symbol.IsGlobal {
+	if symbol.IsCallerLocal && c.callerScopeDesc != nil {
+		// Direct eval code: keep the pre-loaded register in step and write
+		// through to the caller's binding.
+		if valueReg != symbol.Register {
+			c.emitMove(symbol.Register, valueReg, line)
+		}
+		c.emitSetCallerBinding(symbol.CallerLocalIndex, symbol.IsCallerUpvalue, valueReg, line)
+	} else if symbol.IsGlobal {
 		c.emitSetGlobal(symbol.GlobalIndex, valueReg, line)
 	} else if symbol.IsSpilled {
 		// For spilled variables, store to spill slot
 		c.emitStoreSpill(symbol.SpillIndex, valueReg, line)
+	} else if definingTable != c.currentSymbolTable && c.enclosing != nil && c.isDefinedInEnclosingCompiler(definingTable) {
+		// The variable is a free variable captured from an enclosing function
+		// (#276): symbol.Register is a register index in THAT function's own
+		// frame, not this one - writing it with a plain OpMove here would
+		// target an arbitrary register number this function's own register
+		// allocator never allocated or accounted for in its RegisterSize,
+		// silently corrupting whatever real local happens to sit at that
+		// index (or, if the number exceeds this function's RegisterSize
+		// entirely, panicking with "index out of range" the moment the VM
+		// tries to write it). Route through the same upvalue machinery
+		// compileAssignmentExpression uses for `x = value` on a captured
+		// variable: register it as a free symbol and store via OpSetUpvalue.
+		upvalueIndex := c.addFreeSymbol(identTarget, &symbol)
+		c.emitSetUpvalue(upvalueIndex, valueReg, line)
 	} else {
-		// For local variables, move to the allocated register
+		// For local variables (including an outer block scope of this same
+		// function), move to the allocated register.
 		if valueReg != symbol.Register {
 			c.emitMove(symbol.Register, valueReg, line)
 		}
@@ -1720,11 +1971,28 @@ func (c *Compiler) compileMemberExpressionAssignment(memberExpr *parser.MemberEx
 
 	// MemberExpression is always non-computed (obj.prop), not obj[prop]
 	// For computed access, the parser creates an IndexExpression
-	propName, ok := memberExpr.Property.(*parser.Identifier)
-	if !ok {
+	propName := c.extractPropertyName(memberExpr.Property)
+	if len(propName) == 0 {
 		return NewCompileError(memberExpr, "member expression property must be an identifier")
 	}
-	propIdx := c.chunk.AddConstant(vm.String(propName.Value))
+
+	// Check for private field (starts with #) - this target is reached from
+	// destructuring assignment patterns (e.g. `[obj.#x] = arr`), which must
+	// honor the same private-field brand checks as plain assignment.
+	if propName[0] == '#' {
+		fieldName := propName[1:]
+		brandedKey := c.getPrivateFieldKey(fieldName)
+		nameConstIdx := c.chunk.AddConstant(vm.String(brandedKey))
+
+		if kind, _, ok := c.getPrivateMemberKind(fieldName); ok && (kind == PrivateMemberSetter || kind == PrivateMemberAccessor || kind == PrivateMemberGetter) {
+			c.emitCallPrivateSetter(objReg, valueReg, nameConstIdx, line)
+		} else {
+			c.emitSetPrivateField(objReg, valueReg, nameConstIdx, line)
+		}
+		return nil
+	}
+
+	propIdx := c.chunk.AddConstant(vm.String(propName))
 	c.emitSetProp(objReg, valueReg, propIdx, line)
 
 	return nil
@@ -2180,6 +2448,85 @@ func (c *Compiler) compileObjectDestructuringAssignment(node *parser.ObjectDestr
 	return hint, nil
 }
 
+// emitSelectValueOrDefault writes valueReg into destReg unless it is
+// undefined, in which case defaultExpr is evaluated into destReg.
+// nameHint is used for anonymous function/class name inference.
+func (c *Compiler) emitSelectValueOrDefault(valueReg, destReg Register, defaultExpr parser.Expression, nameHint string, line int) errors.PaseratiError {
+	jumpToDefault := c.emitPlaceholderJump(vm.OpJumpIfUndefined, valueReg, line)
+	c.emitMove(destReg, valueReg, line)
+	jumpPastDefault := c.emitPlaceholderJump(vm.OpJump, 0, line)
+	c.patchJump(jumpToDefault)
+	if err := c.compileNamedDefaultExpr(defaultExpr, destReg, nameHint, line); err != nil {
+		c.patchJump(jumpPastDefault)
+		return err
+	}
+	c.patchJump(jumpPastDefault)
+	return nil
+}
+
+func (c *Compiler) compileNamedDefaultExpr(defaultExpr parser.Expression, destReg Register, nameHint string, line int) errors.PaseratiError {
+	if nameHint != "" {
+		if funcLit, ok := defaultExpr.(*parser.FunctionLiteral); ok && funcLit.Name == nil {
+			funcConstIndex, freeSymbols, err := c.compileFunctionLiteral(funcLit, nameHint)
+			if err != nil {
+				return err
+			}
+			c.emitClosure(destReg, funcConstIndex, funcLit, freeSymbols)
+			return nil
+		}
+		if classExpr, ok := defaultExpr.(*parser.ClassExpression); ok && classExpr.Name == nil {
+			classExpr.Name = &parser.Identifier{
+				Token: classExpr.Token,
+				Value: "__Inferred__" + nameHint,
+			}
+			_, err := c.compileNode(classExpr, destReg)
+			classExpr.Name = nil
+			return err
+		}
+		if arrowFunc, ok := defaultExpr.(*parser.ArrowFunctionLiteral); ok {
+			funcConstIndex, freeSymbols, err := c.compileArrowFunctionWithName(arrowFunc, nameHint)
+			if err != nil {
+				return err
+			}
+			var body *parser.BlockStatement
+			if blockBody, ok := arrowFunc.Body.(*parser.BlockStatement); ok {
+				body = blockBody
+			} else {
+				body = &parser.BlockStatement{}
+			}
+			minimalFuncLit := &parser.FunctionLiteral{Token: arrowFunc.Token, Body: body}
+			c.emitClosure(destReg, funcConstIndex, minimalFuncLit, freeSymbols)
+			return nil
+		}
+	}
+	_, err := c.compileNode(defaultExpr, destReg)
+	return err
+}
+
+// isVarDeclToken reports whether a destructuring declaration's keyword token is
+// `var`. var is function-scoped; let/const are block-scoped. See
+// defineDestructuredVariableWithValue.
+func isVarDeclToken(tok *lexer.Token) bool {
+	return tok != nil && tok.Type == lexer.VAR
+}
+
+// defineIdentWithOptionalDefault initializes a destructuring declaration binding.
+// For const, the value must be computed first and then defined — assigning
+// after DefineConstTDZ throws "Assignment to constant variable".
+func (c *Compiler) defineIdentWithOptionalDefault(name string, isConst bool, isVar bool, valueReg Register, defaultExpr parser.Expression, line int) errors.PaseratiError {
+	if defaultExpr == nil {
+		return c.defineDestructuredVariableWithValue(name, isConst, isVar, valueReg, line)
+	}
+	resultReg := c.regAlloc.Alloc()
+	if err := c.emitSelectValueOrDefault(valueReg, resultReg, defaultExpr, name, line); err != nil {
+		c.regAlloc.Free(resultReg)
+		return err
+	}
+	err := c.defineDestructuredVariableWithValue(name, isConst, isVar, resultReg, line)
+	c.regAlloc.Free(resultReg)
+	return err
+}
+
 // compileConditionalAssignment compiles: target = (valueReg !== undefined) ? valueReg : defaultExpr
 func (c *Compiler) compileConditionalAssignment(target parser.Expression, valueReg Register, defaultExpr parser.Expression, line int) errors.PaseratiError {
 	// This implements: target = valueReg !== undefined ? valueReg : defaultExpr
@@ -2331,6 +2678,12 @@ func (c *Compiler) compileObjectRestProperty(objReg Register, extractedProps []*
 				if err != nil {
 					return err
 				}
+			} else if prop.Key != nil {
+				// String/number literal key (`0: x`, `"a": y`): its value is
+				// the excluded property name (ToPropertyKey happens in the VM).
+				if _, err := c.compileNode(prop.Key, targetReg); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -2356,7 +2709,7 @@ func (c *Compiler) compileObjectRestProperty(objReg Register, extractedProps []*
 }
 
 // compileObjectRestDeclaration compiles rest property declaration for object destructuring
-func (c *Compiler) compileObjectRestDeclaration(objReg Register, extractedProps []*parser.DestructuringProperty, varName string, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileObjectRestDeclaration(objReg Register, extractedProps []*parser.DestructuringProperty, varName string, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// Create array of property names to exclude
 	excludeArrayReg := c.regAlloc.Alloc()
 	defer c.regAlloc.Free(excludeArrayReg)
@@ -2404,6 +2757,12 @@ func (c *Compiler) compileObjectRestDeclaration(objReg Register, extractedProps 
 				if debugAssignment {
 					fmt.Printf("// [ObjectRest] Compiled computed property into reg %d\n", targetReg)
 				}
+			} else if prop.Key != nil {
+				// String/number literal key (`0: x`, `"a": y`): its value is
+				// the excluded property name (ToPropertyKey happens in the VM).
+				if _, err := c.compileNode(prop.Key, targetReg); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -2428,7 +2787,7 @@ func (c *Compiler) compileObjectRestDeclaration(objReg Register, extractedProps 
 	c.emitByte(byte(excludeArrayReg)) // exclude array register
 
 	// Define the rest variable with the rest object
-	return c.defineDestructuredVariableWithValue(varName, isConst, restObjReg, line)
+	return c.defineDestructuredVariableWithValue(varName, isConst, isVar, restObjReg, line)
 }
 
 // compileArrayDestructuringDeclaration compiles let/const [a, b] = expr declarations
@@ -2448,7 +2807,7 @@ func (c *Compiler) compileArrayDestructuringDeclaration(node *parser.ArrayDestru
 
 			if ident, ok := element.Target.(*parser.Identifier); ok {
 				// Define variable with undefined value
-				err := c.defineDestructuredVariable(ident.Value, node.IsConst, types.Undefined, line)
+				err := c.defineDestructuredVariable(ident.Value, node.IsConst, isVarDeclToken(node.Token), types.Undefined, line)
 				if err != nil {
 					return BadRegister, err
 				}
@@ -2469,7 +2828,7 @@ func (c *Compiler) compileArrayDestructuringDeclaration(node *parser.ArrayDestru
 	// 2. Use iterator protocol for all destructuring
 	// This works for arrays (which have Symbol.iterator built-in) AND custom iterables
 	// Arrays' Symbol.iterator provides optimal performance by returning numeric indices
-	err = c.compileArrayDestructuringIteratorPath(node, valueReg, line)
+	err = c.compileArrayDestructuringIteratorPath(node, isVarDeclToken(node.Token), valueReg, line)
 	if err != nil {
 		return BadRegister, err
 	}
@@ -2478,7 +2837,7 @@ func (c *Compiler) compileArrayDestructuringDeclaration(node *parser.ArrayDestru
 }
 
 // compileArrayDestructuringFastPath compiles array destructuring using numeric indexing (fast path)
-func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructuringDeclaration, arrayReg Register, line int) errors.PaseratiError {
+func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructuringDeclaration, isVar bool, arrayReg Register, line int) errors.PaseratiError {
 	// For each element, compile: define target = array[index]
 	for i, element := range node.Elements {
 		if element.Target == nil {
@@ -2587,7 +2946,7 @@ func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructu
 				c.patchJump(jumpPastDefault)
 
 				// Now define the variable with the computed value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, resultReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, resultReg, line)
 				if err != nil {
 					c.regAlloc.Free(resultReg)
 					c.regAlloc.Free(valueReg)
@@ -2597,7 +2956,7 @@ func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructu
 				c.regAlloc.Free(resultReg)
 			} else {
 				// Define variable with extracted value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, valueReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, valueReg, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
@@ -2607,14 +2966,14 @@ func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructu
 			// Nested pattern target (ArrayLiteral or ObjectLiteral)
 			if element.Default != nil {
 				// Handle conditional assignment for nested patterns
-				err := c.compileConditionalAssignmentForDeclaration(element.Target, valueReg, element.Default, node.IsConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(element.Target, valueReg, element.Default, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
 				}
 			} else {
 				// Direct nested pattern assignment using recursive compilation
-				err := c.compileNestedPatternDeclaration(element.Target, valueReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, valueReg, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
@@ -2630,62 +2989,26 @@ func (c *Compiler) compileArrayDestructuringFastPath(node *parser.ArrayDestructu
 }
 
 // compileArrayDestructuringIteratorPath compiles array destructuring using iterator protocol
-func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestructuringDeclaration, iterableReg Register, line int) errors.PaseratiError {
+func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestructuringDeclaration, isVar bool, iterableReg Register, line int) errors.PaseratiError {
 	// fmt.Printf("// [COMPILE-ITER] Starting iterator path compilation, iterableReg=R%d\n", iterableReg)
 
-	// Get Symbol.iterator via computed index
-	iteratorMethodReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorMethodReg)
+	// Set up the destructuring source. When the pattern has no rest element and
+	// the source is a pristine array at runtime, the fast path reads elements by
+	// index and skips the iterator protocol entirely (see beginArrayDestruct).
+	enableFast := arrayDeclPatternFastEligible(node.Elements)
+	st := c.beginArrayDestruct(iterableReg, enableFast, line)
+	defer c.endArrayDestruct(st)
+	iteratorObjReg := st.iterObjReg
+	doneReg := st.doneReg
 
-	// Load global Symbol
-	symbolObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(symbolObjReg)
-	symIdx := c.GetOrAssignGlobalIndex("Symbol")
-	// fmt.Printf("// [COMPILE-ITER] Getting global Symbol (idx=%d) into R%d\n", symIdx, symbolObjReg)
-	c.emitGetGlobal(symbolObjReg, symIdx, line)
-
-	// Get Symbol.iterator
-	propNameReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(propNameReg)
-	c.emitLoadNewConstant(propNameReg, vm.String("iterator"), line)
-	// fmt.Printf("// [COMPILE-ITER] Loading 'iterator' string into R%d\n", propNameReg)
-
-	iteratorKeyReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorKeyReg)
-	// fmt.Printf("// [COMPILE-ITER] Getting Symbol.iterator (Symbol[R%d]) into R%d\n", propNameReg, iteratorKeyReg)
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorKeyReg))
-	c.emitByte(byte(symbolObjReg))
-	c.emitByte(byte(propNameReg))
-
-	// Get iterable[Symbol.iterator]
-	// fmt.Printf("// [COMPILE-ITER] Getting iterable[Symbol.iterator] (R%d[R%d]) into R%d\n", iterableReg, iteratorKeyReg, iteratorMethodReg)
-	c.emitOpCode(vm.OpGetIndex, line)
-	c.emitByte(byte(iteratorMethodReg))
-	c.emitByte(byte(iterableReg))
-	c.emitByte(byte(iteratorKeyReg))
-
-	// Call the iterator method to get iterator object
-	iteratorObjReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(iteratorObjReg)
-	// fmt.Printf("// [COMPILE-ITER] Calling iterator method R%d on R%d, result in R%d\n", iteratorMethodReg, iterableReg, iteratorObjReg)
-	c.emitCallMethod(iteratorObjReg, iteratorMethodReg, iterableReg, 0, line)
-
-	// Allocate register to track iterator.done state
-	// We update this each time we call next(), then check it before calling iterator.return()
-	doneReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(doneReg)
-	// Initialize to false
-	c.emitLoadFalse(doneReg, line)
-
-	// Track how many elements we've consumed for rest elements
+	// Track how many elements we've consumed (position in the pattern)
 	elementIndex := 0
 
-	// For each element, call iterator.next()
+	// For each element, produce the next value (fast index read or iterator.next())
 	for _, element := range node.Elements {
 		if element.Target == nil {
 			// Elision: consume iterator value but don't bind
-			c.compileIteratorNext(iteratorObjReg, BadRegister, doneReg, line, true)
+			c.compileDestructNext(st, iterableReg, elementIndex, BadRegister, true, line)
 			elementIndex++
 			continue
 		}
@@ -2702,14 +3025,14 @@ func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestr
 
 			// Bind rest array to target
 			if ident, ok := element.Target.(*parser.Identifier); ok {
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, restArrayReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, restArrayReg, line)
 				c.regAlloc.Free(restArrayReg)
 				if err != nil {
 					return err
 				}
 			} else {
 				// Nested pattern: [...[x, y]] - destructure the rest array into the pattern
-				err := c.compileNestedPatternDeclaration(element.Target, restArrayReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, restArrayReg, node.IsConst, isVar, line)
 				c.regAlloc.Free(restArrayReg)
 				if err != nil {
 					return err
@@ -2720,9 +3043,9 @@ func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestr
 			break
 		}
 
-		// Regular element: get next value from iterator
+		// Regular element: get next value (fast index read or iterator.next())
 		valueReg := c.regAlloc.Alloc()
-		c.compileIteratorNext(iteratorObjReg, valueReg, doneReg, line, false)
+		c.compileDestructNext(st, iterableReg, elementIndex, valueReg, false, line)
 
 		// Handle assignment based on target type
 		if ident, ok := element.Target.(*parser.Identifier); ok {
@@ -2804,7 +3127,7 @@ func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestr
 				c.patchJump(jumpPastDefault)
 
 				// 5. Now resultReg contains the correct value - define the variable with it
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, resultReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, resultReg, line)
 				c.regAlloc.Free(resultReg)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
@@ -2812,7 +3135,7 @@ func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestr
 				}
 			} else {
 				// Define variable with value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, valueReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, valueReg, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
@@ -2821,13 +3144,13 @@ func (c *Compiler) compileArrayDestructuringIteratorPath(node *parser.ArrayDestr
 		} else {
 			// Nested pattern
 			if element.Default != nil {
-				err := c.compileConditionalAssignmentForDeclaration(element.Target, valueReg, element.Default, node.IsConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(element.Target, valueReg, element.Default, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
 				}
 			} else {
-				err := c.compileNestedPatternDeclaration(element.Target, valueReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, valueReg, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return err
@@ -2862,7 +3185,7 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 
 			if ident, ok := prop.Target.(*parser.Identifier); ok {
 				// Define variable with undefined value
-				err := c.defineDestructuredVariable(ident.Value, node.IsConst, types.Undefined, line)
+				err := c.defineDestructuredVariable(ident.Value, node.IsConst, isVarDeclToken(node.Token), types.Undefined, line)
 				if err != nil {
 					return BadRegister, err
 				}
@@ -2872,7 +3195,7 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 		// Handle rest property without initializer
 		if node.RestProperty != nil {
 			if ident, ok := node.RestProperty.Target.(*parser.Identifier); ok {
-				err := c.defineDestructuredVariable(ident.Value, node.IsConst, types.Undefined, line)
+				err := c.defineDestructuredVariable(ident.Value, node.IsConst, isVarDeclToken(node.Token), types.Undefined, line)
 				if err != nil {
 					return BadRegister, err
 				}
@@ -2915,13 +3238,14 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 	notNullJump := c.emitPlaceholderJump(vm.OpJumpIfFalse, checkReg, line)
 
 	// Throw TypeError: Cannot destructure null
-	errorReg := c.regAlloc.Alloc()
+	// OpCall reads its argument from errorReg+1: allocate the pair contiguously.
+	errorReg := c.regAlloc.AllocContiguous(2)
+	msgReg := errorReg + 1
 	defer c.regAlloc.Free(errorReg)
+	defer c.regAlloc.Free(msgReg)
 	typeErrorGlobalIdx := c.GetOrAssignGlobalIndex("TypeError")
 	c.emitGetGlobal(errorReg, typeErrorGlobalIdx, line)
 
-	msgReg := c.regAlloc.Alloc()
-	defer c.regAlloc.Free(msgReg)
 	msgConstIdx := c.chunk.AddConstant(vm.String("Cannot destructure 'null'"))
 	c.emitLoadConstant(msgReg, msgConstIdx, line)
 
@@ -3141,28 +3465,18 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 				}
 				c.regAlloc.Free(bindingReg)
 			} else if prop.Default != nil {
-				// Standard path: First, define the variable to reserve the name and get the target register
-				err := c.defineDestructuredVariable(targetIdent.Value, node.IsConst, types.Any, line)
-				if err != nil {
-					c.regAlloc.Free(valueReg)
-					return BadRegister, err
-				}
-
-				// Get the target identifier for conditional assignment
-				targetIdentCopy := &parser.Identifier{
-					Token: targetIdent.Token,
-					Value: targetIdent.Value,
-				}
-
-				// Use conditional assignment: target = valueReg !== undefined ? valueReg : defaultExpr
-				err = c.compileConditionalAssignment(targetIdentCopy, valueReg, prop.Default, line)
+				// Compute value-or-default first, then define. Defining a const
+				// and then assigning (compileConditionalAssignment) throws
+				// "Assignment to constant variable" inside functions, where
+				// the binding was already pre-declared via DefineConstTDZ.
+				err := c.defineIdentWithOptionalDefault(targetIdent.Value, node.IsConst, isVarDeclToken(node.Token), valueReg, prop.Default, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return BadRegister, err
 				}
 			} else {
 				// Define variable with extracted value
-				err := c.defineDestructuredVariableWithValue(targetIdent.Value, node.IsConst, valueReg, line)
+				err := c.defineDestructuredVariableWithValue(targetIdent.Value, node.IsConst, isVarDeclToken(node.Token), valueReg, line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return BadRegister, err
@@ -3172,14 +3486,14 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 			// Nested pattern target (ArrayLiteral or ObjectLiteral)
 			if prop.Default != nil {
 				// Handle conditional assignment for nested patterns
-				err := c.compileConditionalAssignmentForDeclaration(prop.Target, valueReg, prop.Default, node.IsConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(prop.Target, valueReg, prop.Default, node.IsConst, isVarDeclToken(node.Token), line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return BadRegister, err
 				}
 			} else {
 				// Direct nested pattern assignment using recursive compilation
-				err := c.compileNestedPatternDeclaration(prop.Target, valueReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(prop.Target, valueReg, node.IsConst, isVarDeclToken(node.Token), line)
 				if err != nil {
 					c.regAlloc.Free(valueReg)
 					return BadRegister, err
@@ -3195,7 +3509,7 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 	if node.RestProperty != nil {
 		if ident, ok := node.RestProperty.Target.(*parser.Identifier); ok {
 			// Create rest object with remaining properties
-			err := c.compileObjectRestDeclaration(tempReg, node.Properties, ident.Value, node.IsConst, line)
+			err := c.compileObjectRestDeclaration(tempReg, node.Properties, ident.Value, node.IsConst, isVarDeclToken(node.Token), line)
 			if err != nil {
 				return BadRegister, err
 			}
@@ -3206,11 +3520,11 @@ func (c *Compiler) compileObjectDestructuringDeclaration(node *parser.ObjectDest
 }
 
 // defineDestructuredVariable defines a new variable from destructuring (without value)
-func (c *Compiler) defineDestructuredVariable(name string, isConst bool, valueType types.Type, line int) errors.PaseratiError {
+func (c *Compiler) defineDestructuredVariable(name string, isConst bool, isVar bool, valueType types.Type, line int) errors.PaseratiError {
 	undefReg := c.regAlloc.Alloc()
 	c.emitLoadUndefined(undefReg, line)
 
-	err := c.defineDestructuredVariableWithValue(name, isConst, undefReg, line)
+	err := c.defineDestructuredVariableWithValue(name, isConst, isVar, undefReg, line)
 	if err != nil {
 		c.regAlloc.Free(undefReg)
 		return err
@@ -3224,16 +3538,35 @@ func (c *Compiler) defineDestructuredVariable(name string, isConst bool, valueTy
 	return nil
 }
 
-// defineDestructuredVariableWithValue defines a new variable from destructuring with a specific value
-func (c *Compiler) defineDestructuredVariableWithValue(name string, isConst bool, valueReg Register, line int) errors.PaseratiError {
+// defineDestructuredVariableWithValue defines a new variable from destructuring with a specific value.
+//
+// isVar distinguishes a `var` pattern from let/const. `var` is function-scoped:
+// its name was already hoisted into this function's scope (or, at top level, to
+// a global) by collectVarDeclarations, and the destructuring must write *through*
+// to that binding. let/const are block-scoped and get a fresh binding here, which
+// is what makes them shadow an outer one.
+//
+// Without the distinction, `function f(){ { var {w} = {w: 2}; } return w; }`
+// defined a second, block-local `w` at the destructuring's temp register,
+// shadowing the hoisted one - so the value landed in the temp and `return w`
+// read the still-undefined hoisted register. The plain-var path writes through
+// correctly, which is why `{ var w = 2; }` worked and `{ var {w} = o; }` did not.
+func (c *Compiler) defineDestructuredVariableWithValue(name string, isConst bool, isVar bool, valueReg Register, line int) errors.PaseratiError {
 	// Check if we're truly at global scope: no enclosing function AND no enclosed symbol table
 	// For loops with let/const create an enclosed symbol table, so those variables should be local
 	isGlobalScope := c.enclosing == nil && c.currentSymbolTable.Outer == nil
 	if isGlobalScope {
 		// Top-level: use global variable
-		globalIdx := c.GetOrAssignGlobalIndex(name)
+		globalIdx := c.GetOrAssignGlobalIndex(c.moduleGlobalKey(name))
 		c.emitSetGlobalInit(globalIdx, valueReg, line)
 		c.currentSymbolTable.DefineGlobal(name, globalIdx)
+	} else if isVar {
+		if !c.storeToHoistedVar(name, valueReg, line) {
+			// No hoisted binding found (a var reached without collectVarDeclarations
+			// having seen it). Define it in this function's scope, not the block's.
+			c.currentSymbolTable.Define(name, valueReg)
+			c.regAlloc.Pin(valueReg)
+		}
 	} else {
 		// IMPORTANT: Check ONLY the CURRENT scope for existing bindings.
 		// This is critical for proper shadowing (e.g., catch parameters should shadow outer vars).
@@ -3345,4 +3678,22 @@ func (c *Compiler) compileAssignmentToIndex(indexExpr *parser.IndexExpression, v
 	c.emitByte(byte(valueReg))
 
 	return nil
+}
+
+// emitTDZStoreGuard emits the ReferenceError check a plain `x = v` store to a
+// possibly uninitialized let/const binding needs. It runs after the RHS, as
+// PutValue does; compound forms check when they read the old value instead.
+// slot is a register, or a spill index when spilled.
+func (c *Compiler) emitTDZStoreGuard(needed bool, slot uint16, spilled bool, line int) {
+	if !needed {
+		return
+	}
+	if !spilled {
+		c.emitCheckUninitialized(Register(slot), line)
+		return
+	}
+	tmp := c.regAlloc.Alloc()
+	c.emitLoadSpill(tmp, slot, line)
+	c.emitCheckUninitialized(tmp, line)
+	c.regAlloc.Free(tmp)
 }

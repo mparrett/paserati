@@ -25,6 +25,155 @@ func (e exceptionError) GetExceptionValue() Value {
 	return e.exception
 }
 
+// stackOverflowExceptionError builds prepareCall's error for "the frame
+// limit or the register-directory budget is exhausted" (#407). Real engines
+// throw a catchable RangeError("Maximum call stack size exceeded") for this,
+// for both ordinary recursive calls and `new`-expression recursion - but
+// prepareCall used to return a bare fmt.Errorf that every caller's own
+// `err != nil` handling wrapped into a generic Error instead (only the
+// `new`-expression path, handled directly inside run()'s own OpNew-family
+// switch cases rather than through prepareCall, got this right).
+//
+// The obvious fix - have prepareCall call vm.ThrowRangeError itself and
+// return (false, nil) - is broken: prepareCall is a plain Go function
+// reached from deep inside run()'s dispatch (via OpCall and several other
+// call sites), and each of those callers' post-prepareCall logic only knows
+// how to resume after a same-frame IP change or an escaped direct-call/
+// native boundary - not "the unwind popped several plain bytecode frames to
+// reach a handler, with nothing native in between", which is exactly what
+// happens for ordinary non-tail recursion overflowing deep inside itself.
+// Falling into neither branch, execution silently continued with stale
+// frame/ip state pointing at an already-popped frame, swallowing the
+// exception entirely (confirmed empirically: a script with a try/catch
+// around deep recursion produced no output at all, not even the catch
+// block's own console.log).
+//
+// Returning an ExceptionError instead - carrying an already-built RangeError
+// Value - lets every existing `if exceptionErr, ok := err.(ExceptionError);
+// ok { excVal = exceptionErr.GetExceptionValue() }` call site (there are
+// several, one per prepareCall caller) pick it up completely unchanged: the
+// value is thrown via that caller's own, already-correct
+// vm.throwException(excVal) + frame-reload sequence, the same as for any
+// other exception a native call produces. No caller needs to change.
+//
+// vm.newStackOverflowError() (vm.go, #231) already builds exactly this
+// Value by hand rather than via the RangeError constructor - deliberately,
+// for the same reason this needed a fix at all: at the point of overflow,
+// vm.frames may have no room for the constructor's own frame either. Reused
+// here rather than duplicated.
+func (vm *VM) stackOverflowExceptionError() error {
+	return exceptionError{exception: vm.newStackOverflowError()}
+}
+
+// setTailCallHomeObject gives a tail-called callee its [[HomeObject]] for
+// super property access (see prepareCall below). Arrow functions read
+// their captured [[HomeObject]] (frame.closure.CapturedHomeObject) at use
+// time, so the frame's own field is left alone for them.
+//
+// Kept out of (*VM).run deliberately. Inlined in the OpTailCall and
+// OpTailCallMethod cases, these lines grew run's amd64 stack frame by four
+// spill slots and cost 28% on a call-free arithmetic loop that never reaches
+// them; the dispatch loop's register allocation is the thing being protected.
+//
+//go:noinline
+func setTailCallHomeObject(frame *CallFrame, calleeClosure *ClosureObject, thisVal Value) {
+	if calleeClosure.Fn.IsArrowFunction {
+		return
+	}
+	if home := calleeClosure.homeObject(); home.Type() != TypeUndefined && home.Type() != TypeNull {
+		frame.homeObject = home
+	} else if thisVal.Type() != TypeUndefined && thisVal.Type() != TypeNull {
+		frame.homeObject = thisVal
+	} else {
+		frame.homeObject = Undefined
+	}
+}
+
+// bindPositionalParams copies positional call arguments into a callee
+// frame's registers and spill slots, then - for a variadic callee - builds
+// and stores the rest-parameter array, in whichever storage its own
+// position resolves to.
+//
+// paserati#467: a function's named parameters (and its rest parameter, if
+// present) are bound left-to-right to registers up through
+// calleeFunc.NumRegisterParams, then to spill slots for the remainder -
+// see that field's own doc comment on FunctionObject for the exact index
+// arithmetic. NumRegisterParams equals the full parameter count for every
+// function that fits in registers (the overwhelming majority), so the
+// spill branch below is unreachable for them: this is a no-op fast path,
+// not a new cost, for ordinary functions.
+//
+// registers is the callee frame's register window; spillSlots is its
+// spill-slot array (nil when NumSpillSlots == 0, i.e. whenever
+// NeedsParamSpillSlots() is false). Shared by every call/construct frame-
+// setup site that binds parameters this way (prepareCall below, async.go,
+// op_spreadnew.go, and OpNew's two "new"-expression blocks in vm.go),
+// instead of each repeating this branch inline as they used to - see the
+// investigation notes on paserati#467.
+//
+// This intentionally drops one thing the old, separately-duplicated
+// per-site loops used to do: copy positional arguments beyond Arity (for a
+// non-variadic call with more arguments than declared parameters) into
+// registers past Arity. Nothing ever reads a register by that scheme -
+// `arguments` reads from the frame's own args slice, not registers, and no
+// symbol is ever bound to those register indices - so those writes were
+// dead stores, immediately overwritten by the callee's own compiled
+// prologue before anything could observe them.
+func bindPositionalParams(calleeFunc *FunctionObject, args []Value, registers []Value, spillSlots []Value) {
+	arity := calleeFunc.Arity
+	regParams := calleeFunc.NumRegisterParams
+	argCount := len(args)
+
+	for i := 0; i < arity; i++ {
+		var v Value
+		if i < argCount {
+			v = args[i]
+		} else {
+			v = Undefined
+		}
+		if i < regParams {
+			if i < len(registers) {
+				registers[i] = v
+			}
+		} else {
+			spillSlots[i-regParams] = v
+		}
+	}
+
+	if calleeFunc.Variadic {
+		extraArgCount := argCount - arity
+		var restArray Value
+
+		// extraArgCount is negative when called with fewer arguments than
+		// the non-rest parameter count (legal - see the arity-checking
+		// comment in prepareCall, paserati#170) - treat that the same as
+		// exactly zero extra arguments: an empty rest array. Each call must
+		// get a fresh, independently identifiable array (paserati A4) - a
+		// shared singleton here would let one call's mutation of its rest
+		// array leak into every other call's.
+		if extraArgCount <= 0 {
+			restArray = NewArray()
+		} else {
+			restArray = NewArray()
+			restArrayObj := restArray.AsArray()
+			for i := 0; i < extraArgCount; i++ {
+				argIndex := arity + i
+				if argIndex < argCount {
+					restArrayObj.Append(args[argIndex])
+				}
+			}
+		}
+
+		if arity < regParams {
+			if arity < len(registers) {
+				registers[arity] = restArray
+			}
+		} else {
+			spillSlots[arity-regParams] = restArray
+		}
+	}
+}
+
 // prepareCall sets up a function call and returns whether the interpreter should switch to the new frame.
 // For native functions, it executes immediately and returns false.
 // For closures/functions, it sets up the frame and returns true to switch context.
@@ -39,6 +188,49 @@ func (e exceptionError) GetExceptionValue() Value {
 //
 // Returns (shouldSwitchFrame, error)
 const debugPrepareCall = false
+
+// inBandThrowResync is what a run-loop call site must do after prepareCall
+// (or prepareMethodCall) returned (false, nil).
+type inBandThrowResync uint8
+
+const (
+	inBandThrowNone   inBandThrowResync = iota // nothing was thrown: keep going
+	inBandThrowReload                          // thrown and unwound or caught: reload the top frame and continue
+	inBandThrowExit                            // thrown past this run loop: return InterpretRuntimeError
+)
+
+// resyncAfterInBandThrow classifies VM state after a prepareCall that
+// returned (false, nil). That return also covers the case where prepareCall
+// threw a TypeError itself through vm.ThrowTypeError (non-callable callee,
+// class constructor without new, revoked proxy) - by then the exception has
+// already unwound frames or moved a handler frame's ip, so the caller's
+// cached frame/code/ip are stale. OpTailCall and OpTailCallMethod used to
+// check only err and shouldSwitch, so they kept running the dead frame and
+// its OpReturn unwound the wrong frame: catch skipped, script silently
+// halted (paserati#517). Mirrors the checks OpCall makes inline.
+//
+// wasUnwinding, frameCountBefore and frameIPBefore are sampled just before
+// the call; frameIPBefore is the ip the caller's frame holds when nothing
+// was thrown.
+func (vm *VM) resyncAfterInBandThrow(wasUnwinding bool, frameCountBefore, frameIPBefore int) inBandThrowResync {
+	if vm.frameCount == 0 {
+		return inBandThrowExit
+	}
+	if !wasUnwinding && vm.unwinding {
+		if vm.unwindingCrossedNative {
+			return inBandThrowExit
+		}
+		return inBandThrowReload
+	}
+	if vm.handlerFound {
+		vm.handlerFound = false
+		return inBandThrowReload
+	}
+	if vm.frameCount != frameCountBefore || vm.frames[vm.frameCount-1].ip != frameIPBefore {
+		return inBandThrowReload
+	}
+	return inBandThrowNone
+}
 
 func (vm *VM) prepareCall(calleeVal Value, thisValue Value, args []Value, destReg byte, callerRegisters []Value, callerIP int) (bool, error) {
 	if debugPrepareCall {
@@ -72,21 +264,21 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			return false, nil
 		}
 
-		// Get the apply trap from handler (handler can be PlainObject or DictObject)
+		// Get the apply trap from handler. GetMethod(handler, "apply") per
+		// spec: an inherited trap counts, not just an own one - proxyGetTrap
+		// (not a bare handler.AsPlainObject().GetOwn("apply")) for the same
+		// reason documented on its own definition. This also drops the
+		// `default: throw "Proxy handler is not an object"` the inline
+		// switch used to have for any handler.Type() besides TypeObject/
+		// TypeDictObject (a Map, Array, RegExp, ... - anything IsObject()
+		// besides those two, all legal per the Proxy constructor's own
+		// validation): that path disagreed with vm.Call's TypeProxy case
+		// (pkg/vm/vm_init.go, backing e.g. Reflect.apply on the same kind
+		// of proxy), which has never thrown here and instead silently
+		// falls through to "no apply trap" below - matching that instead
+		// of inventing a third answer.
 		handler := proxy.Handler()
-		var applyTrap Value
-		var hasApplyTrap bool
-
-		switch handler.Type() {
-		case TypeObject:
-			applyTrap, hasApplyTrap = handler.AsPlainObject().GetOwn("apply")
-		case TypeDictObject:
-			applyTrap, hasApplyTrap = handler.AsDictObject().GetOwn("apply")
-		default:
-			// Handler is not an object - should not happen if proxy was constructed correctly
-			vm.ThrowTypeError("Proxy handler is not an object")
-			return false, nil
-		}
+		applyTrap, hasApplyTrap := proxyGetTrap(handler, "apply")
 
 		// Check for apply trap
 		if hasApplyTrap && applyTrap.Type() != TypeUndefined && applyTrap.Type() != TypeNull {
@@ -149,7 +341,7 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			// Store the arguments and 'this' value for when the generator starts
 			genObj.Args = make([]Value, len(args))
 			copy(genObj.Args, args)
-			genObj.This = thisValue
+			genObj.This = vm.ordinaryCallBindThis(calleeFunc, thisValue)
 
 			// Execute generator prologue synchronously (parameter initialization)
 			// Only execute if prologue hasn't been run yet (state is GeneratorStart)
@@ -175,22 +367,17 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			// The spec says the generator object is created after FunctionDeclarationInstantiation,
 			// which means default parameter expressions can modify .prototype before it's read.
 			// Read from closure's Properties first (shadows Fn.Properties), then fall back to Fn.Properties.
-			prototypeVal := Undefined
-			if calleeClosure.Properties != nil && calleeClosure.Properties.HasOwn("prototype") {
-				prototypeVal, _ = calleeClosure.Properties.GetOwn("prototype")
-			} else if calleeFunc.Properties != nil && calleeFunc.Properties.HasOwn("prototype") {
-				prototypeVal, _ = calleeFunc.Properties.GetOwn("prototype")
-			}
+			// GetPrototypeWithVM creates the lazily-materialized .prototype
+			// (inheriting from %AsyncGeneratorPrototype%) if nothing has read
+			// it yet, as the sync generator path below does.
+			prototypeVal := calleeClosure.GetPrototypeWithVM(vm)
 
 			// If .prototype is an object, use it as the generator's prototype
 			// Otherwise, use the default AsyncGeneratorPrototype
 			if prototypeVal.IsObject() && prototypeVal.Type() == TypeObject {
-				genObj.Prototype = prototypeVal.AsPlainObject()
+				genObj.Prototype = prototypeVal
 			} else {
-				// Use default AsyncGeneratorPrototype
-				if vm.AsyncGeneratorPrototype.Type() == TypeObject {
-					genObj.Prototype = vm.AsyncGeneratorPrototype.AsPlainObject()
-				}
+				genObj.Prototype = vm.AsyncGeneratorPrototype
 			}
 
 			callerRegisters[destReg] = genVal
@@ -210,7 +397,7 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			// We'll need to pass these when ExecuteGenerator is called
 			genObj.Args = make([]Value, len(args))
 			copy(genObj.Args, args)
-			genObj.This = thisValue
+			genObj.This = vm.ordinaryCallBindThis(calleeFunc, thisValue)
 
 			// Execute generator prologue synchronously (parameter initialization)
 			// Only execute if prologue hasn't been run yet (state is GeneratorStart)
@@ -241,12 +428,9 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			// If .prototype is an object, use it as the generator's prototype
 			// Otherwise, use the default GeneratorPrototype
 			if prototypeVal.IsObject() && prototypeVal.Type() == TypeObject {
-				genObj.Prototype = prototypeVal.AsPlainObject()
+				genObj.Prototype = prototypeVal
 			} else {
-				// Use default GeneratorPrototype
-				if vm.GeneratorPrototype.Type() == TypeObject {
-					genObj.Prototype = vm.GeneratorPrototype.AsPlainObject()
-				}
+				genObj.Prototype = vm.GeneratorPrototype
 			}
 
 			if debugPrepareCall {
@@ -259,40 +443,42 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		// Check if this is an async function - wrap execution in a Promise
 		// Skip this if we're executing a generator (including async generators)
 		if calleeFunc.IsAsync && !isGeneratorExecution {
+			// An async arrow function still has a lexical 'this' binding -
+			// it must use its captured 'this', not the call site's receiver.
+			// This check has to happen here, ahead of the IsArrowFunction
+			// branch below, because the async path returns early without
+			// ever reaching it (see paserati#199).
+			asyncThis := vm.ordinaryCallBindThis(calleeFunc, thisValue)
+			if calleeFunc.IsArrowFunction {
+				asyncThis = calleeClosure.CapturedThis
+			}
 			// Create a Promise and start async execution
-			promiseVal := vm.executeAsyncFunction(calleeVal, thisValue, args)
+			promiseVal := vm.executeAsyncFunction(calleeVal, asyncThis, args)
 			callerRegisters[destReg] = promiseVal
 			return false, nil // Don't switch frames - async execution happens via microtasks
 		}
 
-		// Arity checking
-		if calleeFunc.Variadic {
-			if argCount < calleeFunc.Arity {
-				currentFrame.ip = callerIP
-				return false, fmt.Errorf("Expected at least %d arguments but got %d", calleeFunc.Arity, argCount)
-			}
-		} else {
-			// Allow fewer arguments for functions with optional parameters
-			// The compiler handles padding with undefined for missing optional parameters
-			// Allow extra arguments (JavaScript behavior) - they are ignored or available via arguments object
-		}
+		// Arity checking: real JS never enforces a minimum argument count on an
+		// ordinary call, variadic or not - a parameter with no argument supplied
+		// is simply bound to undefined. The variadic branch used to throw here
+		// when called with fewer arguments than the non-rest parameter count
+		// (calleeFunc.Arity), treating it as a hard minimum; it isn't one, any
+		// more than it is for a non-variadic function's optional parameters.
+		// Missing named parameters are padded with undefined below regardless
+		// of variadic-ness, and the rest parameter itself already correctly
+		// ends up [] when there's nothing left to collect. See paserati#170.
 
 		// Check frame limit
-		if vm.frameCount == MaxFrames {
+		if vm.frameCount >= len(vm.frames) {
 			currentFrame.ip = callerIP
-			trace := vm.CaptureStackTrace()
-			fmt.Printf("\n=== VM Stack (overflow) ===\n%s\n===========================\n", trace)
-			return false, fmt.Errorf("Stack overflow\nStack: %s", trace)
+			return false, vm.stackOverflowExceptionError()
 		}
 
-		// Check register stack space
+		// Register stack space is checked (and actually reserved) at the real
+		// push below, once the frame's other fields are staged - nothing
+		// between here and there can invoke user code that would change how
+		// much register space is available in the meantime.
 		requiredRegs := calleeFunc.RegisterSize
-		if vm.nextRegSlot+requiredRegs > len(vm.registerStack) {
-			currentFrame.ip = callerIP
-			trace := vm.CaptureStackTrace()
-			fmt.Printf("\n=== VM Stack (register overflow) ===\n%s\n====================================\n", trace)
-			return false, fmt.Errorf("Register stack overflow\nStack: %s", trace)
-		}
 
 		// Store return IP in current frame
 		currentFrame.ip = callerIP
@@ -302,6 +488,7 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		newFrame.closure = calleeClosure
 		newFrame.ip = 0
 		newFrame.targetRegister = destReg
+		newFrame.thisCell = nil // see this_cell.go
 		// Arrow functions use their captured 'this' (lexical this binding)
 		// They ignore the provided thisValue from call/apply/bind
 		if calleeFunc.IsArrowFunction {
@@ -311,30 +498,15 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			// - In strict mode, 'this' is passed as-is (undefined stays undefined)
 			// - In sloppy mode, undefined/null 'this' is coerced to the global object
 			// - In sloppy mode, primitive 'this' is auto-boxed via ToObject
-			if !calleeFunc.Chunk.IsStrict {
-				switch thisValue.Type() {
-				case TypeUndefined, TypeNull:
-					newFrame.thisValue = NewValueFromPlainObject(vm.GlobalObject)
-				case TypeFloatNumber, TypeIntegerNumber:
-					newFrame.thisValue = vm.NewNumberObject(thisValue.ToFloat())
-				case TypeString:
-					newFrame.thisValue = vm.NewStringObject(thisValue.ToString())
-				case TypeBoolean:
-					newFrame.thisValue = vm.NewBooleanObject(thisValue.AsBoolean())
-				default:
-					newFrame.thisValue = thisValue
-				}
-			} else {
-				newFrame.thisValue = thisValue
-			}
+			newFrame.thisValue = vm.ordinaryCallBindThis(calleeFunc, thisValue)
 		}
 		// Set [[HomeObject]] for super property access
 		// Arrow functions inherit homeObject from their enclosing scope
 		if calleeFunc.IsArrowFunction {
 			newFrame.homeObject = currentFrame.homeObject
-		} else if calleeFunc.HomeObject.Type() != TypeUndefined && calleeFunc.HomeObject.Type() != TypeNull {
-			// Use the function's defined HomeObject (set when method is defined on prototype/object)
-			newFrame.homeObject = calleeFunc.HomeObject
+		} else if home := calleeClosure.homeObject(); home.Type() != TypeUndefined && home.Type() != TypeNull {
+			// Use the method's HomeObject (set when it is defined on a prototype/object)
+			newFrame.homeObject = home
 		} else if thisValue.Type() != TypeUndefined && thisValue.Type() != TypeNull {
 			// Fall back to thisValue for method calls where HomeObject wasn't explicitly set
 			// This is important for static field initializers called as methods on the constructor
@@ -345,8 +517,23 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		newFrame.isConstructorCall = false
 		newFrame.isDirectCall = false
 		newFrame.isSentinelFrame = false // Clear sentinel flag when reusing frame
+		newFrame.openUpvalues = nil      // Clear stale open-upvalue list from prior use of this slot
 		newFrame.generatorObj = nil      // Clear generator object when reusing frame
-		newFrame.argCount = argCount     // Store actual argument count for arguments object
+		// #133: clear promiseObj too. This path also sets up the frame that
+		// drives an async generator's underlying body (called with
+		// isGeneratorExecution=true from startGenerator/resumeGenerator), and
+		// that frame CAN reach OpAwait (an `async function*` body may itself
+		// contain `await`). Every genuine async-function frame sets
+		// frame.promiseObj explicitly right after this call
+		// (executeAsyncFunctionBody, resumeAsyncFunction), so clearing it
+		// here is safe for them - but for every other caller of this frame
+		// slot (plain calls, and specifically the generator/async-generator
+		// path), leaving a stale pointer from whatever async call last
+		// occupied this frame slot means OpAwait misattributes its suspend
+		// state to that unrelated, already-in-flight promise instead of
+		// staying nil (top-level-await-style draining) or being its own.
+		newFrame.promiseObj = nil
+		newFrame.argCount = argCount // Store actual argument count for arguments object
 		// Arguments handling:
 		//
 		// Historically we copied args here so OpGetArguments could build the `arguments` object
@@ -357,11 +544,17 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		// duration of this callee frame. If/when `arguments` is accessed, NewArguments will
 		// allocate as needed.
 		newFrame.args = args
-		newFrame.argumentsObject = Undefined // Initialize to Undefined (will be created on first access)
+		newFrame.argumentsObject = Undefined  // Initialize to Undefined (will be created on first access)
 		newFrame.calleeValue = originalCallee // Store original callee for arguments.callee
-		newFrame.registers = vm.registerStack[vm.nextRegSlot : vm.nextRegSlot+requiredRegs]
+		newWindow, windowStart, pushMark, ok := vm.regDir.push(requiredRegs)
+		if !ok {
+			currentFrame.ip = callerIP
+			return false, vm.stackOverflowExceptionError()
+		}
+		newFrame.registers = newWindow
 		newFrame.allocatedRegSize = requiredRegs // Track actual allocation for proper cleanup
-		vm.nextRegSlot += requiredRegs
+		newFrame.regSlotBeforePush = pushMark    // B4 invariant: record window start for checkRegWindowRelease
+		newFrame.regWindowStart = windowStart // B4 invariant: this window's actual location (may differ from regSlotBeforePush after a block-skip)
 
 		// Allocate spill slots if this function needs them (for register overflow)
 		if calleeFunc.Chunk.NumSpillSlots > 0 {
@@ -370,49 +563,10 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 			newFrame.spillSlots = nil
 		}
 
-		// Copy arguments to registers
-		// We need to copy ALL passed arguments (up to argCount), not just up to Arity,
-		// so that the arguments object can access them via OpGetArguments.
-		// However, we can only copy as many as fit in the allocated registers.
-		maxArgsToCopy := argCount
-		if calleeFunc.Arity > maxArgsToCopy {
-			maxArgsToCopy = calleeFunc.Arity
-		}
-		if maxArgsToCopy > len(newFrame.registers) {
-			maxArgsToCopy = len(newFrame.registers)
-		}
-
-		for i := 0; i < maxArgsToCopy; i++ {
-			if i < argCount {
-				newFrame.registers[i] = args[i]
-			} else {
-				newFrame.registers[i] = Undefined
-			}
-		}
-
-		// Handle rest parameters for variadic functions
-		if calleeFunc.Variadic {
-			extraArgCount := argCount - calleeFunc.Arity
-			var restArray Value
-
-			if extraArgCount == 0 {
-				restArray = vm.emptyRestArray
-			} else {
-				restArray = NewArray()
-				restArrayObj := restArray.AsArray()
-				for i := 0; i < extraArgCount; i++ {
-					argIndex := calleeFunc.Arity + i
-					if argIndex < len(args) {
-						restArrayObj.Append(args[argIndex])
-					}
-				}
-			}
-
-			// Store rest array at the appropriate position
-			if calleeFunc.Arity < len(newFrame.registers) {
-				newFrame.registers[calleeFunc.Arity] = restArray
-			}
-		}
+		// Copy arguments to registers (and spill slots, for any parameter
+		// beyond the register-bound prefix - paserati#467), then build the
+		// rest-parameter array if variadic. See bindPositionalParams below.
+		bindPositionalParams(calleeFunc, args, newFrame.registers, newFrame.spillSlots)
 
 		// Initialize named function expression binding if present
 		// For named function expressions like: let f = function g() { g(); }
@@ -422,6 +576,7 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		}
 
 		// Frame is ready, tell interpreter to switch to it
+		vm.trimFrameStacks()
 		vm.frameCount++
 		return true, nil
 
@@ -458,6 +613,12 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		// Native functions execute immediately in caller's context
 		result, err := nativeFunc.Fn(args)
 		vm.currentThis = oldThis
+		if err == ErrUnwinding {
+			// The native saw an exception already in flight (a user valueOf
+			// threw inside a helper call): the VM's own unwinding state
+			// carries it, so this is not a second, new error.
+			err = nil
+		}
 		if debugCalls {
 			// fmt.Printf("[DEBUG call.go] Native function %s returned, err=%v, frameCount=%d, unwinding=%v\n",
 			// 	nativeFunc.Name, err != nil, vm.frameCount, vm.unwinding)
@@ -507,6 +668,12 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 		// Execute immediately
 		result, err := nativeFuncWithProps.Fn(args)
 		vm.currentThis = oldThis
+		if err == ErrUnwinding {
+			// The native saw an exception already in flight (a user valueOf
+			// threw inside a helper call): the VM's own unwinding state
+			// carries it, so this is not a second, new error.
+			err = nil
+		}
 
 		// Check if an exception was thrown and a handler was found during the native call.
 		// When handleCatchBlock is called: unwinding=false, handlerFound=true (if helperCallDepth > 0).
@@ -580,7 +747,15 @@ func (vm *VM) prepareCallWithGeneratorMode(calleeVal Value, thisValue Value, arg
 	default:
 		currentFrame.ip = callerIP
 		// Throw a TypeError exception for non-callable values
-		errorMsg := fmt.Sprintf("%s is not a function", calleeVal.TypeName())
+		// Name the callee as written when the compiler recorded it (#622):
+		// "o.run is not a function" beats "undefined is not a function".
+		callee := calleeVal.TypeName()
+		if currentFrame.closure != nil && currentFrame.closure.Fn != nil && currentFrame.closure.Fn.Chunk != nil {
+			if name, ok := currentFrame.closure.Fn.Chunk.CallSiteNames[callerIP]; ok {
+				callee = name
+			}
+		}
+		errorMsg := fmt.Sprintf("%s is not a function", callee)
 
 		// DEBUG: Add extra context to help identify what's undefined
 		if calleeVal.Type() == TypeUndefined {
@@ -632,4 +807,48 @@ func (vm *VM) prepareDirectCall(calleeVal Value, thisValue Value, args []Value, 
 	}
 
 	return shouldSwitch, err
+}
+
+// ExceptionValueFromError extracts the JS value a Go error is carrying, for
+// native code that needs to turn a Go error back into a JS value rather than
+// re-throw it (rejecting a promise with it, aggregating it into a
+// SuppressedError, ...).
+//
+// An ExceptionError already holds the real thrown value - a rich Error object
+// with .code/.errno/.name/whatever the thrower built - and that value must
+// survive. Only a Go error that never went through the exception machinery
+// (an I/O failure, an internal invariant) has nothing better to offer than its
+// message, and falls back to a plain string.
+//
+// Callers that want to *throw* rather than *inspect* should keep using the
+// throwException(ee.GetExceptionValue()) idiom instead: that path also has to
+// construct a real Error instance for the fallback case, which this helper
+// deliberately does not do (it would change the rejection value of every
+// existing caller at once).
+func (vm *VM) ExceptionValueFromError(err error) Value {
+	if ee, ok := err.(ExceptionError); ok {
+		return ee.GetExceptionValue()
+	}
+	return NewString(err.Error())
+}
+
+// ordinaryCallBindThis is OrdinaryCallBindThis for a non-arrow function: a
+// strict function gets thisValue as is; a sloppy one gets the global object
+// for undefined/null and a wrapper object for a primitive.
+func (vm *VM) ordinaryCallBindThis(fn *FunctionObject, thisValue Value) Value {
+	if fn.Chunk.IsStrict {
+		return thisValue
+	}
+	switch thisValue.Type() {
+	case TypeUndefined, TypeNull:
+		return NewValueFromPlainObject(vm.GlobalObject)
+	case TypeFloatNumber, TypeIntegerNumber:
+		return vm.NewNumberObject(thisValue.ToFloat())
+	case TypeString:
+		return vm.NewStringObject(thisValue.ToString())
+	case TypeBoolean:
+		return vm.NewBooleanObject(thisValue.AsBoolean())
+	default:
+		return thisValue
+	}
 }

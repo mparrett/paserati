@@ -1,6 +1,8 @@
 package types
 
 import (
+	"strconv"
+
 	"github.com/nooga/paserati/pkg/vm"
 )
 
@@ -61,7 +63,17 @@ type LiteralType struct {
 
 func (lt *LiteralType) isType()        {}
 func (lt *LiteralType) Name() string   { return lt.Value.ToString() }
-func (lt *LiteralType) String() string { return lt.Value.ToString() }
+func (lt *LiteralType) String() string {
+	// String literal types print quoted, as tsc does: "huge", not huge.
+	if lt.Value.Type() == vm.TypeString {
+		return strconv.Quote(lt.Value.ToString())
+	}
+	// Bigint literal types print with their suffix: 1n, -2n.
+	if lt.Value.Type() == vm.TypeBigInt {
+		return lt.Value.AsBigInt().String() + "n"
+	}
+	return lt.Value.ToString()
+}
 func (lt *LiteralType) typeNode()      {}
 func (lt *LiteralType) Equals(other Type) bool {
 	otherLt, ok := other.(*LiteralType)
@@ -113,9 +125,9 @@ func IsLiteral(t Type) bool {
 
 // GetTypeofResult returns the TypeScript-compatible string literal representing
 // the result of the typeof operator when applied to a value of the given type
-func GetTypeofResult(t Type) Type {
+func (r *Relation) GetTypeofResult(t Type) Type {
 	// Widen the type first
-	widened := GetWidenedType(t)
+	widened := r.GetWidenedType(t)
 
 	switch widened {
 	case String:

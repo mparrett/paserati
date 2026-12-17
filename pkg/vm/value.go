@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unsafe"
 	"weak"
 )
@@ -76,6 +78,7 @@ const (
 	TypeWeakMap
 	TypeWeakSet
 	TypeWeakRef
+	TypeFinalizationRegistry
 	TypeArrayBuffer
 	TypeSharedArrayBuffer
 	TypeTypedArray
@@ -136,6 +139,8 @@ func (vt ValueType) String() string {
 		return "weakset"
 	case TypeWeakRef:
 		return "weakref"
+	case TypeFinalizationRegistry:
+		return "finalizationregistry"
 	case TypeArrayBuffer:
 		return "arraybuffer"
 	case TypeSharedArrayBuffer:
@@ -158,10 +163,13 @@ type SymbolObject struct {
 	HasDescription bool // true when Symbol was created with an explicit description argument
 }
 
-// CanBeHeldWeakly returns true if this value can be used as a WeakMap/WeakSet key.
-// Per ECMAScript spec: objects and non-registered symbols can be held weakly.
+// CanBeHeldWeakly returns true if this value can be used as a WeakMap/WeakSet
+// key or a WeakRef/FinalizationRegistry target. Per ECMAScript spec: objects
+// (which functions are too - v.IsObject()'s [TypeObject,TypeProxy] range
+// predates the function ValueTypes in the enum, so check IsCallable()
+// alongside it) and non-registered symbols can be held weakly.
 func (v Value) CanBeHeldWeakly() bool {
-	if v.IsObject() {
+	if v.IsObject() || v.IsCallable() {
 		return true
 	}
 	if v.typ == TypeSymbol {
@@ -174,26 +182,196 @@ func (v Value) CanBeHeldWeakly() bool {
 // execResultMeta stores lazy exec/match result metadata.
 // Only allocated for arrays returned by RegExp.exec or String.match.
 type execResultMeta struct {
-	index int
-	input string
+	index      int
+	input      string
+	groups     Value // null-prototype object of named captures, or Undefined
+	indices    Value // the d flag's indices array; only meaningful when hasIndices
+	hasIndices bool
+}
+
+// get returns the exec-result property `name` holds, if it is one of them.
+func (m *execResultMeta) get(name string) (Value, bool) {
+	switch name {
+	case "index":
+		return NumberValue(float64(m.index)), true
+	case "input":
+		return NewString(m.input), true
+	case "groups":
+		return m.groups, true
+	case "indices":
+		if m.hasIndices {
+			return m.indices, true
+		}
+	}
+	return Undefined, false
+}
+
+// keys lists the exec-result properties in their creation order.
+func (m *execResultMeta) keys() []string {
+	if m.hasIndices {
+		return []string{"index", "input", "groups", "indices"}
+	}
+	return []string{"index", "input", "groups"}
 }
 
 type ArrayObject struct {
 	Object
 	length       int
 	elements     []Value
-	properties   map[string]Value           // Named properties (e.g., "index", "input" for match results)
-	propertyDesc map[string]PropertyDesc    // Property descriptors for named properties
-	symbolProps  map[*SymbolObject]Value    // Symbol-keyed properties (e.g., Symbol.iterator override)
-	getters      map[string]Value           // Accessor getters for named properties
-	setters      map[string]Value           // Accessor setters for named properties
-	extensible   bool                       // When false, no new properties can be added (for Object.freeze/seal)
-	frozen       bool                       // When true, elements are also non-writable and non-configurable
-	execMeta     *execResultMeta            // Lazy exec result properties (nil for normal arrays)
+	properties   *namedProps             // Named properties (see namedProps) (e.g., "index", "input" for match results)
+	propertyDesc map[string]PropertyDesc // Property descriptors for named properties
+	symbolProps  map[*SymbolObject]Value // Symbol-keyed properties (e.g., Symbol.iterator override)
+	// symbolPropOrder tracks symbolProps' keys in creation order - a Go map
+	// has none, but ECMA-262 10.1.11 OrdinaryOwnPropertyKeys requires
+	// symbol-keyed own properties to enumerate in the order they were
+	// created (verified against Node: two symbols added to an array
+	// enumerate in insertion order via Object.getOwnPropertySymbols and
+	// Reflect.ownKeys, and stay after every string key regardless of when
+	// each was added relative to the symbols). See OwnSymbolKeys.
+	symbolPropOrder []*SymbolObject
+	// symbolPropertyDesc/symbolGetters/symbolSetters are the symbol-keyed
+	// counterparts of propertyDesc/getters/setters above, backing
+	// Object.defineProperty(arr, sym, {...}) - previously a silent no-op for
+	// arrays (paserati task_778749f8 follow-up): symbolProps only ever held a
+	// bare value with no attribute tracking and no accessor storage at all, so
+	// a non-default writable/enumerable/configurable combination, or a
+	// get/set pair, defined via Object.defineProperty on a symbol key
+	// couldn't be represented and defineProperty quietly dropped it. See
+	// DefineSymbolProperty/DefineSymbolAccessorProperty/GetOwnSymbolAccessor
+	// and ArrayDefineOwnSymbolProperty (array_props.go).
+	symbolPropertyDesc map[*SymbolObject]PropertyDesc
+	symbolGetters      map[*SymbolObject]Value
+	symbolSetters      map[*SymbolObject]Value
+	getters            map[string]Value // Accessor getters for named properties
+	setters            map[string]Value // Accessor setters for named properties
+	extensible         bool             // When false, no new properties can be added (for Object.freeze/seal)
+	frozen             bool             // When true, elements are also non-writable and non-configurable
+	sealed             bool             // When true (Object.seal, or frozen), elements are non-configurable
+	// lengthNonWritable tracks Object.defineProperty(arr, "length",
+	// {writable: false}) - stored inverted (zero value = writable, the ES
+	// default) so every existing ArrayObject construction site, which
+	// zero-initializes this field, doesn't need updating. See
+	// IsLengthWritable/SetLengthWritable.
+	lengthNonWritable bool
+	execMeta          *execResultMeta // Lazy exec result properties (nil for normal arrays)
 	// Subclass prototype override: for `class S extends Array {} new S()` instances,
 	// this points at S.prototype (whose own [[Prototype]] chains through Array.prototype).
 	// Zero value (TypeUndefined) means use the realm's intrinsic ArrayPrototype.
-	prototype    Value
+	prototype Value
+	// Properties is the side table holding private fields/methods/accessors
+	// for a `class S extends Array {}` instance (see properties_table.go).
+	// Ordinary named/symbol properties still go through the fields above -
+	// this table exists only so ArrayObject can reuse PlainObject's private-
+	// member storage instead of duplicating it. Allocated lazily.
+	Properties *PlainObject
+
+	// sparse holds the elements at indices >= len(elements) that a write
+	// placed too far past the dense end to grow elements for (see
+	// sparseMaxGap; paserati#544). Every key k satisfies
+	// len(elements) <= k < length: dense growth absorbs the keys it reaches,
+	// and truncating length deletes those past it. Attributes are tracked in
+	// propertyDesc exactly as for dense elements. nil when there are none -
+	// a single pointer, so ordinary arrays pay 8 bytes for it.
+	sparse *sparseElements
+}
+
+// sparseElements is an array's sparse element store (ArrayObject.sparse).
+type sparseElements struct {
+	m map[int]Value
+	// max is an upper bound on m's keys (exact until a delete or
+	// truncation), used to tell when the array has filled in enough to go
+	// back to dense storage.
+	max int
+}
+
+func (s *sparseElements) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.m)
+}
+
+func (s *sparseElements) get(i int) (Value, bool) {
+	if s == nil {
+		return Undefined, false
+	}
+	v, ok := s.m[i]
+	return v, ok
+}
+
+// entries returns the index->value map, nil for no sparse elements.
+func (s *sparseElements) entries() map[int]Value {
+	if s == nil {
+		return nil
+	}
+	return s.m
+}
+
+// namedProps is an array's string-keyed own data properties that aren't
+// held as elements (ArrayObject.properties), plus the creation order of
+// every own named key - data or accessor, excluding array indices - which a
+// Go map alone can't give Object.keys and friends (paserati#548).
+type namedProps struct {
+	m     map[string]Value
+	order []string
+}
+
+// noteNamedKey records name in the creation order if it isn't an own
+// property yet. Array-index keys are ordered numerically instead.
+func (a *ArrayObject) noteNamedKey(name string) {
+	if _, isIndex := tryParseArrayIndex(name); isIndex {
+		return
+	}
+	if a.properties != nil {
+		if _, ok := a.properties.m[name]; ok {
+			return
+		}
+	}
+	if _, ok := a.getters[name]; ok {
+		return
+	}
+	if _, ok := a.setters[name]; ok {
+		return
+	}
+	if a.properties == nil {
+		a.properties = &namedProps{m: make(map[string]Value)}
+	}
+	a.properties.order = append(a.properties.order, name)
+}
+
+// putNamed stores a named data property, noting it in the creation order.
+func (a *ArrayObject) putNamed(name string, v Value) {
+	a.noteNamedKey(name)
+	if a.properties == nil {
+		a.properties = &namedProps{m: make(map[string]Value)}
+	}
+	a.properties.m[name] = v
+}
+
+// dropNamed removes a named data property and its place in the creation
+// order.
+func (a *ArrayObject) dropNamed(name string) {
+	if a.properties == nil {
+		return
+	}
+	delete(a.properties.m, name)
+	for i, k := range a.properties.order {
+		if k == name {
+			a.properties.order = append(a.properties.order[:i], a.properties.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// dropSparse deletes sparse element i, releasing the store once empty.
+func (a *ArrayObject) dropSparse(i int) {
+	if a.sparse == nil {
+		return
+	}
+	delete(a.sparse.m, i)
+	if len(a.sparse.m) == 0 {
+		a.sparse = nil
+	}
 }
 
 // PropertyDesc stores property descriptor attributes
@@ -211,8 +389,53 @@ type ArgumentsObject struct {
 	isStrict    bool                    // Whether the arguments object is from strict mode code
 	symbolProps map[*SymbolObject]Value // Symbol-keyed properties (e.g., Symbol.iterator)
 	namedProps  map[string]Value        // Overflow storage for arbitrary named properties
-	mappedRegs  []Value                 // Shared slice into frame registers for mapped arguments (sloppy mode)
+	mapped      []*Upvalue              // Sloppy-mode mapped parameters: upvalues on the parameter registers (see mappedGet)
 	numMapped   int                     // Number of mapped parameters (0 = unmapped)
+
+	// argDescs/deletedProps back the arguments exotic object's own property
+	// descriptors (ES 10.4.4) once anything has touched them via
+	// Object.defineProperty or delete - see arguments_props.go. Absent from
+	// argDescs (and not in deletedProps) means "use the
+	// CreateMappedArgumentsObject default for this key": a data property
+	// {writable:true, enumerable:true, configurable:true} for numeric
+	// indices below the original argument count, live-linked to the
+	// parameter register when index < numMapped.
+	argDescs     map[string]*ArgDescriptor
+	deletedProps map[string]bool
+
+	// The rest backs the arguments object's ordinary-object behavior
+	// (paserati#535): creation order for [[OwnPropertyKeys]], symbol
+	// attributes, [[Extensible]], and the %ThrowTypeError% that strict-mode
+	// callee's accessor uses.
+	named         []string                // non-index, non-length/callee keys in creation order
+	symOrder      []*SymbolObject         // symbol keys in creation order
+	symNonEnum    map[*SymbolObject]bool  // symbol keys created non-enumerable (Symbol.iterator)
+	symLocked     map[*SymbolObject]uint8 // 1 = non-configurable (sealed), 2 = also non-writable (frozen)
+	nonExtensible bool
+	thrower       Value
+}
+
+// ArgDescriptor overrides an arguments object's default per-key attributes
+// once Object.defineProperty (or an equivalent internal operation) has
+// touched that key. See arguments_props.go for how these are resolved,
+// applied, and kept in sync with the live parameter binding.
+type ArgDescriptor struct {
+	IsAccessor bool
+	Value      Value // data value; authoritative only once Unmapped (or key was never a live-mapped index)
+	Getter     Value
+	Setter     Value
+	HasGetter  bool
+	HasSetter  bool
+
+	Writable     bool // meaningful only when !IsAccessor
+	Enumerable   bool
+	Configurable bool
+
+	// Unmapped is set once ES 10.4.4.7 [[DefineOwnProperty]] step 6 has
+	// severed this index's live binding to the parameter register (by
+	// setting writable:false or by converting to an accessor). Only
+	// meaningful for numeric-index keys.
+	Unmapped bool
 }
 
 // GeneratorState represents the execution state of a generator
@@ -258,6 +481,26 @@ type SuspendedFrame struct {
 	outputReg  byte    // Register where sent/resolved value should be stored on resumption
 	thisValue  Value   // The 'this' value for this frame (must be preserved across suspensions)
 	homeObject Value   // The [[HomeObject]] for super property access (must be preserved for object literal methods)
+	// openUpvalues is the head of this frame's open-upvalue list (Upvalue.next
+	// chain). Generators/async functions do NOT close their captures on
+	// suspend - a suspended closure over a `let` must stay live - so the list
+	// must survive the suspend and be restored on resume, then closed when the
+	// function finally completes.
+	openUpvalues *Upvalue
+	// spillSlots preserves this frame's overflow locals (used once a function
+	// has more than 255 live registers) across a suspend. Without this, a
+	// resumed frame keeps whatever spillSlots array the reused CallFrame slot
+	// last had (from some unrelated prior call) instead of this instance's
+	// own, so its own direct spill-slot reads/writes after resume would
+	// diverge from a closure's still-correctly-aliased view of the original
+	// array. This mirrors the register-stack aliasing bug #247's
+	// relocateOpenUpvalues fixed - see that function's doc comment, which
+	// flagged this exact gap as pre-existing and out of scope there. nil when
+	// the function never spills, which is the common case.
+	spillSlots []Value
+	// withObjects are the frame's own with-statement objects at the suspend
+	// point, re-pushed on resume (see with_stack.go).
+	withObjects []Value
 }
 
 // GeneratorFrame is an alias for backwards compatibility
@@ -267,21 +510,54 @@ type GeneratorFrame = SuspendedFrame
 // Based on the design from docs/archived/generators-implementation-plan.md
 type GeneratorObject struct {
 	Object
-	Function          Value           // The generator function
-	State             GeneratorState  // Current state (suspended/completed/executing)
-	Frame             *SuspendedFrame // Execution frame (nil if completed)
-	YieldedValue      Value           // Last yielded value
-	ReturnValue       Value           // Final return value (when completed)
-	Done              bool            // True when generator is exhausted
-	Args              []Value         // Arguments passed when the generator was created
-	This              Value           // The 'this' value for the generator context
-	Prototype         *PlainObject    // Custom prototype (if set via function.prototype)
-	DelegatedIterator     Value // Iterator being delegated to (for yield* forwarding of .return()/.throw())
-	DelegationResult      Value // Result value when delegation completed via external throw/return with done:true
-	DelegationResultReady bool  // Flag indicating DelegationResult is set (needed because result could be undefined)
+	Function              Value           // The generator function
+	State                 GeneratorState  // Current state (suspended/completed/executing)
+	Frame                 *SuspendedFrame // Execution frame (nil if completed)
+	YieldedValue          Value           // Last yielded value
+	ReturnValue           Value           // Final return value (when completed)
+	Done                  bool            // True when generator is exhausted
+	Args                  []Value         // Arguments passed when the generator was created
+	This                  Value           // The 'this' value for the generator context
+	Prototype             Value           // Per-instance [[Prototype]]: the generator function's own .prototype property (resolved eagerly at creation time per ECMAScript 14.4.10/14.5.10), or the intrinsic Generator/AsyncGeneratorPrototype - and, since #418, an arbitrary override via Object.setPrototypeOf (any object-kind Value, or an explicit Null)
+	DelegatedIterator     Value           // Iterator being delegated to (for yield* forwarding of .return()/.throw())
+	DelegationResult      Value           // Result value when delegation completed via external throw/return with done:true
+	DelegationResultReady bool            // Flag indicating DelegationResult is set (needed because result could be undefined)
+	Properties            *PlainObject    // Own properties side table, see OwnPropertiesTable (paserati#529)
+
+	// Async generator state (async_generator.go). isAsync marks an
+	// AsyncGeneratorObject; asyncAwaiting is the promise the body is parked
+	// on after an OpAwait (nil when suspended at a yield or not running).
+	isAsync       bool
+	asyncAwaiting *PromiseObject
+	asyncState    asyncGenState
+	asyncQueue    []asyncGenRequest
+	asyncPending  asyncGenPending
+	// asyncDelegating is set while a yield* runs; asyncDelegate is its inner
+	// iterator and asyncDelegateNext the cached next method.
+	asyncDelegating   bool
+	asyncDelegate     Value
+	asyncDelegateNext Value
 }
 
 type AsyncGeneratorObject GeneratorObject
+
+// SetPrototype overrides the per-instance [[Prototype]] (for subclassing, or
+// an explicit Object.setPrototypeOf - #418).
+func (g *GeneratorObject) SetPrototype(prototype Value) { g.Prototype = prototype }
+
+// GetPrototype returns the per-instance prototype, or Undefined if unset
+// (callers should fall back to the realm's GeneratorPrototype) - in
+// practice always set, since call.go resolves it eagerly at creation time.
+func (g *GeneratorObject) GetPrototype() Value { return g.Prototype }
+
+// SetPrototype overrides the per-instance [[Prototype]] (for subclassing, or
+// an explicit Object.setPrototypeOf - #418).
+func (g *AsyncGeneratorObject) SetPrototype(prototype Value) { g.Prototype = prototype }
+
+// GetPrototype returns the per-instance prototype, or Undefined if unset
+// (callers should fall back to the realm's AsyncGeneratorPrototype) - in
+// practice always set, since call.go resolves it eagerly at creation time.
+func (g *AsyncGeneratorObject) GetPrototype() Value { return g.Prototype }
 
 type MapObject struct {
 	Object
@@ -314,8 +590,9 @@ type WeakMapEntry struct {
 // Keys must be objects (not primitives) and are held weakly, allowing GC.
 type WeakMapObject struct {
 	Object
-	entries   map[uintptr]*WeakMapEntry // pointer address -> entry
-	prototype Value                     // [[Prototype]] for cross-realm support
+	entries    map[uintptr]*WeakMapEntry // pointer address -> entry
+	prototype  Value                     // [[Prototype]] for cross-realm support
+	Properties *PlainObject              // Own properties side table, see OwnPropertiesTable (paserati#529)
 }
 
 // WeakSetEntry holds a weak reference to a value
@@ -327,8 +604,9 @@ type WeakSetEntry struct {
 // Values must be objects and are held weakly, allowing GC.
 type WeakSetObject struct {
 	Object
-	entries   map[uintptr]*WeakSetEntry // pointer address -> entry
-	prototype Value                     // Per-instance [[Prototype]] override for subclassing; Undefined = intrinsic
+	entries    map[uintptr]*WeakSetEntry // pointer address -> entry
+	prototype  Value                     // Per-instance [[Prototype]] override for subclassing; Undefined = intrinsic
+	Properties *PlainObject              // Own properties side table, see OwnPropertiesTable (paserati#529)
 }
 
 func (ws *WeakSetObject) SetPrototype(p Value) { ws.prototype = p }
@@ -341,6 +619,79 @@ type WeakRefObject struct {
 	targetWeak weak.Pointer[byte] // Weak reference to the target object
 	targetType ValueType          // Original ValueType of the target, restored on Deref
 	prototype  Value              // [[Prototype]] for cross-realm support
+	Properties *PlainObject       // Own properties side table, see OwnPropertiesTable (paserati#529)
+}
+
+// finalizationRegistryCell mirrors the spec's per-registration Record:
+// { [[WeakRefTarget]], [[HeldValue]], [[UnregisterToken]] }. The target is
+// held weakly (via Go's weak package, matching WeakRef/WeakMap/WeakSet)
+// though nothing currently dereferences it: this runtime has no host GC
+// hook, so cleanupCallback is never invoked - register()/unregister() are a
+// pure bookkeeping API per Test262 (no test depends on actual reclamation).
+type finalizationRegistryCell struct {
+	targetWeak weak.Pointer[byte]
+	heldValue  Value
+	hasToken   bool
+	tokenPtr   uintptr // pointer identity of [[UnregisterToken]], for unregister() matching
+}
+
+// FinalizationRegistryObject implements ECMAScript FinalizationRegistry.
+type FinalizationRegistryObject struct {
+	Object
+	cleanupCallback Value
+	cells           []*finalizationRegistryCell
+	prototype       Value
+	Properties      *PlainObject // Own properties side table, see OwnPropertiesTable (paserati#529)
+}
+
+func (fr *FinalizationRegistryObject) GetPrototype() Value  { return fr.prototype }
+func (fr *FinalizationRegistryObject) SetPrototype(p Value) { fr.prototype = p }
+
+// Register appends a new cell. hasToken/token mirror the optional third
+// "unregisterToken" argument (empty when hasToken is false).
+func (fr *FinalizationRegistryObject) Register(target, heldValue Value, hasToken bool, token Value) {
+	cell := &finalizationRegistryCell{
+		targetWeak: weak.Make((*byte)(target.obj)),
+		heldValue:  heldValue,
+		hasToken:   hasToken,
+	}
+	if hasToken {
+		cell.tokenPtr = uintptr(token.obj)
+	}
+	fr.cells = append(fr.cells, cell)
+}
+
+// Unregister removes every cell whose [[UnregisterToken]] matches token
+// (SameValue, via pointer identity), returning true if any were removed.
+func (fr *FinalizationRegistryObject) Unregister(token Value) bool {
+	tokenPtr := uintptr(token.obj)
+	removed := false
+	kept := fr.cells[:0]
+	for _, cell := range fr.cells {
+		if cell.hasToken && cell.tokenPtr == tokenPtr {
+			removed = true
+			continue
+		}
+		kept = append(kept, cell)
+	}
+	fr.cells = kept
+	return removed
+}
+
+// NewFinalizationRegistry creates a new FinalizationRegistry with the given
+// cleanup callback and prototype (never Undefined - callers pass the
+// resolved GetPrototypeFromConstructor result, defaulting to the realm's
+// FinalizationRegistryPrototype).
+func NewFinalizationRegistry(cleanupCallback Value, prototype Value) Value {
+	frObj := &FinalizationRegistryObject{cleanupCallback: cleanupCallback, prototype: prototype}
+	return Value{typ: TypeFinalizationRegistry, obj: unsafe.Pointer(frObj)}
+}
+
+func (v Value) AsFinalizationRegistry() *FinalizationRegistryObject {
+	if v.typ != TypeFinalizationRegistry {
+		return nil
+	}
+	return (*FinalizationRegistryObject)(v.obj)
 }
 
 type ProxyObject struct {
@@ -348,6 +699,10 @@ type ProxyObject struct {
 	target  Value // The target object being proxied
 	handler Value // The handler object with traps
 	Revoked bool  // Whether the proxy has been revoked
+	// privates holds private elements added to the proxy itself (a proxy
+	// returned from a base constructor gets the derived class's fields);
+	// they never go through the handler's traps.
+	privates *PlainObject
 }
 
 // Target returns the proxy's target object
@@ -374,14 +729,19 @@ type Value struct {
 // newErrorHelper constructs an error exception, clearing currentNewTarget to prevent
 // interference from outer ConstructWithNewTarget contexts (e.g., a custom newTarget
 // with a throwing prototype getter would prevent the error object from being created).
+//
+// Guards against unbounded recursion via constructingIntrinsicError (#231):
+// if constructing this error's instance is itself what needs the engine to
+// raise another intrinsic error (e.g. a reassigned constructor that isn't
+// callable as a plain function, or a revoked Proxy's apply trap), that
+// nested attempt must not call back out to (possibly the very same) ctor
+// again - see constructingIntrinsicError's doc comment on the VM struct.
 func (vm *VM) newErrorHelper(name string, message string) error {
 	ctor, _ := vm.GetGlobal(name)
-	if ctor != Undefined {
-		prevNewTarget := vm.currentNewTarget
-		vm.currentNewTarget = Undefined
-		errObj, _ := vm.Call(ctor, Undefined, []Value{NewString(message)})
-		vm.currentNewTarget = prevNewTarget
-		return exceptionError{exception: errObj}
+	if ctor != Undefined && !vm.constructingIntrinsicError {
+		if exc, ok := vm.callIntrinsicErrorCtor(ctor, message); ok {
+			return exc
+		}
 	}
 	// Fallback generic error object
 	obj := NewObject(Null).AsPlainObject()
@@ -390,7 +750,33 @@ func (vm *VM) newErrorHelper(name string, message string) error {
 	return exceptionError{exception: NewValueFromPlainObject(obj)}
 }
 
+// callIntrinsicErrorCtor calls ctor(message) to build an intrinsic error's
+// instance, guarding constructingIntrinsicError for the duration via defer -
+// not a plain assignment before and after the call - so that even a panic
+// inside vm.Call (recovered higher up, in vm.run()'s top-level recover())
+// can't leave the guard stuck true. Left stuck, every subsequent internal
+// error for the rest of the VM's lifetime would silently degrade to the
+// prototype-less fallback object below instead of a real error instance.
+func (vm *VM) callIntrinsicErrorCtor(ctor Value, message string) (error, bool) {
+	vm.constructingIntrinsicError = true
+	defer func() { vm.constructingIntrinsicError = false }()
+
+	prevNewTarget := vm.currentNewTarget
+	vm.currentNewTarget = Undefined
+	errObj, callErr := vm.Call(ctor, Undefined, []Value{NewString(message)})
+	vm.currentNewTarget = prevNewTarget
+	if callErr != nil {
+		return nil, false
+	}
+	return exceptionError{exception: errObj}, true
+}
+
 // NewTypeError constructs a TypeError exception error for builtin helpers to return
+// ErrUnwinding is returned by a native function that detected an exception
+// already being thrown by the VM (from user code it called into). The call
+// boundary drops it in favour of that in-flight exception.
+var ErrUnwinding = errors.New("VM unwinding")
+
 func (vm *VM) NewTypeError(message string) error {
 	return vm.newErrorHelper("TypeError", message)
 }
@@ -405,14 +791,13 @@ func (vm *VM) NewTypeErrorInRealm(realm *Realm, message string) error {
 }
 
 // newErrorHelperInRealm constructs an error exception using a constructor from the specified realm.
+// See newErrorHelper's doc comment for the constructingIntrinsicError guard (#231).
 func (vm *VM) newErrorHelperInRealm(realm *Realm, name string, message string) error {
 	ctor, ok := realm.GetGlobal(name)
-	if ok && ctor != Undefined {
-		prevNewTarget := vm.currentNewTarget
-		vm.currentNewTarget = Undefined
-		errObj, _ := vm.Call(ctor, Undefined, []Value{NewString(message)})
-		vm.currentNewTarget = prevNewTarget
-		return exceptionError{exception: errObj}
+	if ok && ctor != Undefined && !vm.constructingIntrinsicError {
+		if exc, ok := vm.callIntrinsicErrorCtor(ctor, message); ok {
+			return exc
+		}
 	}
 	// Fallback to current realm
 	return vm.newErrorHelper(name, message)
@@ -445,7 +830,7 @@ var (
 	Uninitialized = Value{typ: TypeUninitialized} // TDZ marker for let/const before initialization
 	True          = Value{typ: TypeBoolean, payload: 1}
 	False         = Value{typ: TypeBoolean, payload: 0}
-	NaN       = Value{typ: TypeFloatNumber, payload: math.Float64bits(math.NaN())}
+	NaN           = Value{typ: TypeFloatNumber, payload: math.Float64bits(math.NaN())}
 )
 
 func NumberValue(value float64) Value {
@@ -546,34 +931,36 @@ func NewAsyncGenerator(function Value) Value {
 		YieldedValue: Undefined,
 		ReturnValue:  Undefined,
 		Done:         false,
+		isAsync:      true,
 	}
 	return Value{typ: TypeAsyncGenerator, obj: unsafe.Pointer(genObj)}
 }
 
-// NewArrayWithArgs creates an array based on the Array constructor arguments:
-// - No args: empty array
-// - Single numeric arg: array with that length (filled with undefined)
-// - Multiple args: array with those elements
+// NewArrayWithArgs creates an array whose elements are exactly args, in
+// order - e.g. NewArrayWithArgs([]Value{v}) is a one-element array [v], even
+// when v is a number.
+//
+// This is NOT `Array(...)` constructor semantics: per ECMAScript 23.1.1.1,
+// `new Array(n)` for a single numeric n creates a sparse array of LENGTH n
+// (holes, not an array containing n). This function used to implement that
+// special case directly, but its only caller that actually needs it - the
+// real Array() constructor (pkg/builtins/array_init.go) - already detects
+// and handles the single-numeric-argument form itself before ever reaching
+// here (see its own `len(args) == 1 && args[0].IsNumber()` branch), so this
+// function's special case was dead for that legitimate caller and pure
+// poison for every other one, which all just want a literal array built
+// from an already-computed slice of elements.
+//
+// The poison: any such caller whose computed result happened to be exactly
+// one element and that element was a number (`[1, 5].slice(1)`, `JSON.parse
+// ("[5]")`, ...) silently got back a length-N array of holes instead of the
+// intended one-element array - see paserati#452, where this corrupted a
+// spread-call's argument list and shifted every argument after it.
 func NewArrayWithArgs(args []Value) Value {
 	arr := NewArray()
 	arrayObj := arr.AsArray()
-
-	if len(args) == 0 {
-		// Array() - empty array
-		return arr
-	} else if len(args) == 1 && args[0].IsNumber() {
-		// Array(length) - array with specified length
-		length := int(args[0].ToFloat())
-		if length < 0 {
-			length = 0
-		}
-		arrayObj.SetLength(length)
-		return arr
-	} else {
-		// Array(element1, element2, ...) - array with specified elements
-		arrayObj.SetElements(args)
-		return arr
-	}
+	arrayObj.SetElements(args)
+	return arr
 }
 
 // NewArrayWithLength creates an array with the specified length
@@ -703,6 +1090,9 @@ func NewWeakRefWithPrototype(target Value, prototype Value) Value {
 func (wr *WeakRefObject) GetPrototype() Value {
 	return wr.prototype
 }
+
+// SetPrototype overrides the per-instance [[Prototype]] (for subclassing).
+func (wr *WeakRefObject) SetPrototype(p Value) { wr.prototype = p }
 
 // Deref returns the target object if it's still alive, or undefined if collected.
 // The returned Value preserves the target's original ValueType (array, function,
@@ -891,7 +1281,8 @@ func (v Value) TypeName() string {
 		return "object"
 	case TypeObject, TypeDictObject, TypeArray, TypeArguments, TypeRegExp, TypeTypedArray,
 		TypeDataView, TypeGenerator, TypeAsyncGenerator, TypePromise, TypeMap, TypeSet,
-		TypeArrayBuffer, TypeSharedArrayBuffer, TypeWeakMap, TypeWeakSet, TypeWeakRef:
+		TypeArrayBuffer, TypeSharedArrayBuffer, TypeWeakMap, TypeWeakSet, TypeWeakRef,
+		TypeFinalizationRegistry:
 		return "object"
 	default:
 		return fmt.Sprintf("<unknown type: %d>", v.typ)
@@ -937,6 +1328,10 @@ func (v Value) AsSymbol() string {
 }
 
 // AsSymbolObject returns the underlying SymbolObject pointer for symbol values
+// ObjectIdentity returns an identity for an object-kind value, usable as a
+// map key for cycle detection (JSON.stringify).
+func (v Value) ObjectIdentity() uintptr { return uintptr(v.obj) }
+
 func (v Value) AsSymbolObject() *SymbolObject {
 	if v.typ != TypeSymbol {
 		panic("value is not a symbol")
@@ -977,6 +1372,13 @@ func (v Value) AsArguments() *ArgumentsObject {
 		panic("value is not an arguments object")
 	}
 	return (*ArgumentsObject)(v.obj)
+}
+
+// NewValueFromArguments wraps an existing *ArgumentsObject back into a
+// Value, e.g. to use as the `this` binding when calling an accessor getter/
+// setter defined on it via Object.defineProperty.
+func NewValueFromArguments(a *ArgumentsObject) Value {
+	return Value{typ: TypeArguments, obj: unsafe.Pointer(a)}
 }
 
 func (v Value) AsGenerator() *GeneratorObject {
@@ -1199,6 +1601,15 @@ func (v Value) ToString() string {
 		return "null"
 	case TypeUndefined:
 		return "undefined"
+	case TypeHole:
+		// Hole is never itself a user-observable value - ArrayObject.Get
+		// converts it to Undefined before user code ever sees one - so this
+		// case exists only to give bytecode disassembly (-bytecode, which
+		// calls ToString on every constant, including a Hole emitted for an
+		// array-literal elision - see compileArrayLiteralElement,
+		// paserati#300) something readable instead of falling into the
+		// generic "<unknown type N>" fallback below.
+		return "<hole>"
 	case TypeRegExp:
 		regex := v.AsRegExpObject()
 		if regex != nil {
@@ -1227,6 +1638,8 @@ func (v Value) ToString() string {
 				return "[object Int32Array]"
 			case TypedArrayUint32:
 				return "[object Uint32Array]"
+			case TypedArrayFloat16:
+				return "[object Float16Array]"
 			case TypedArrayFloat32:
 				return "[object Float32Array]"
 			case TypedArrayFloat64:
@@ -1318,8 +1731,8 @@ func (v Value) ToFloat() float64 {
 		return parseStringToNumber(v.AsString())
 	case TypeObject, TypeDictObject, TypeArray, TypeArguments, TypeRegExp, TypeMap, TypeSet, TypeArrayBuffer, TypeSharedArrayBuffer, TypeTypedArray, TypeDataView, TypeProxy:
 		// Special case for Date objects - directly get timestamp
-		if obj := v.AsPlainObject(); obj != nil {
-			if timestampValue, exists := obj.GetOwn("__timestamp__"); exists {
+		if v.typ == TypeObject {
+			if timestampValue, exists := v.AsPlainObject().GetInternal("__timestamp__"); exists {
 				return timestampValue.ToFloat()
 			}
 		}
@@ -1345,7 +1758,8 @@ func (v Value) ToPrimitive(hint string) Value {
 	// For objects, we need to call valueOf/toString methods
 	// Since we don't have VM instance here, we use a simplified approach
 	// This will be enhanced when we have access to VM in this context
-	if po := v.AsPlainObject(); po != nil {
+	if v.typ == TypeObject {
+		po := v.AsPlainObject()
 		// For built-in wrappers, we can extract the primitive value directly
 		switch v.typ {
 		case TypeBoolean:
@@ -1356,10 +1770,8 @@ func (v Value) ToPrimitive(hint string) Value {
 			return NewString(v.ToString())
 		case TypeBigInt:
 			// For BigInt object wrappers, extract the primitive value from [[BigIntData]]
-			if po := v.AsPlainObject(); po != nil {
-				if dataVal, exists := po.GetOwn("[[BigIntData]]"); exists {
-					return dataVal
-				}
+			if dataVal, exists := po.GetInternal("[[BigIntData]]"); exists {
+				return dataVal
 			}
 			// If no [[BigIntData]], return as-is (shouldn't happen for valid BigInt objects)
 			return v
@@ -1527,6 +1939,9 @@ func (v Value) inspectWithDepth(nested bool, depth int, maxDepth int) string {
 				return dateString
 			}
 		}
+		if obj.errorStack != nil {
+			return inspectError(obj, depth, maxDepth)
+		}
 		var b strings.Builder
 		b.WriteString("{")
 		for i, field := range obj.shape.fields {
@@ -1535,6 +1950,10 @@ func (v Value) inspectWithDepth(nested bool, depth int, maxDepth int) string {
 			}
 			b.WriteString(field.name)
 			b.WriteString(": ")
+			if field.isAccessor {
+				b.WriteString(inspectAccessor(obj, field))
+				continue
+			}
 			b.WriteString(obj.properties[i].inspectWithDepth(true, depth+1, maxDepth))
 		}
 		b.WriteString("}")
@@ -1596,6 +2015,15 @@ func (v Value) inspectWithDepth(nested bool, depth int, maxDepth int) string {
 		return "null"
 	case TypeUndefined:
 		return "undefined"
+	case TypeHole:
+		// A real sparse hole (`delete arr[i]`, a literal elision like
+		// [1,,3], or new Array(n) - paserati#300) reaches this via the
+		// TypeArray case above iterating arr.elements directly; unlike a
+		// property read (which HasIndex/Get already turn into Undefined
+		// before user code sees it), inspecting the array exposes the hole
+		// itself. Node/V8 group consecutive holes into "<N empty items>";
+		// this is the simpler per-element form, not that compact grouping.
+		return "<empty>"
 	case TypeRegExp:
 		regex := v.AsRegExpObject()
 		if regex != nil {
@@ -1627,6 +2055,8 @@ func (v Value) inspectWithDepth(nested bool, depth int, maxDepth int) string {
 				typeName = "Int32Array"
 			case TypedArrayUint32:
 				typeName = "Uint32Array"
+			case TypedArrayFloat16:
+				typeName = "Float16Array"
 			case TypedArrayFloat32:
 				typeName = "Float32Array"
 			case TypedArrayFloat64:
@@ -1640,13 +2070,19 @@ func (v Value) inspectWithDepth(nested bool, depth int, maxDepth int) string {
 	case TypePromise:
 		promise := v.AsPromise()
 		if promise != nil {
-			switch promise.State {
+			// snapshot(), not direct field access: the promise may be
+			// settled from a goroutine other than this one (e.g. an
+			// in-flight fetch()), and inspecting it - for a console.log,
+			// say - is a perfectly ordinary thing to do concurrently with
+			// that.
+			state, result := promise.snapshot()
+			switch state {
 			case PromisePending:
 				return "Promise { <pending> }"
 			case PromiseFulfilled:
-				return fmt.Sprintf("Promise { %s }", promise.Result.inspectWithDepth(false, depth+1, maxDepth))
+				return fmt.Sprintf("Promise { %s }", result.inspectWithDepth(false, depth+1, maxDepth))
 			case PromiseRejected:
-				return fmt.Sprintf("Promise { <rejected> %s }", promise.Result.inspectWithDepth(false, depth+1, maxDepth))
+				return fmt.Sprintf("Promise { <rejected> %s }", result.inspectWithDepth(false, depth+1, maxDepth))
 			default:
 				return "Promise { <unknown state> }"
 			}
@@ -1678,11 +2114,16 @@ func (v Value) IsFalsey() bool {
 		return v.AsBigInt().Cmp(bigZero) == 0
 	case TypeString:
 		return v.AsString() == ""
-	case TypeSymbol, TypeObject, TypeArray, TypeArguments, TypeFunction, TypeClosure, TypeNativeFunction, TypeRegExp, TypeProxy, TypePromise, TypeMap, TypeSet, TypeDictObject, TypeBoundFunction, TypeNativeFunctionWithProps, TypeAsyncNativeFunction, TypeGenerator, TypeAsyncGenerator, TypeArrayBuffer, TypeSharedArrayBuffer, TypeTypedArray, TypeDataView:
-		// All object types (including symbols, regex, proxies, promises, maps, sets, etc.) are truthy
-		return false
+	case TypeHole, TypeUninitialized:
+		// Internal markers; these should never reach ToBoolean, but keep them
+		// falsey defensively rather than reporting a garbage value as truthy.
+		return true
 	default:
-		return true // Unknown types assumed truthy? Or panic? Let's assume truthy.
+		// Everything else - every object type (WeakMap/WeakSet/WeakRef/
+		// FinalizationRegistry included), every function type, and symbols - is
+		// truthy per ECMA-262 ToBoolean. A new object ValueType is truthy here
+		// by default instead of silently becoming falsey.
+		return false
 	}
 }
 
@@ -1694,6 +2135,16 @@ func (v Value) IsTruthy() bool {
 // IsUndefined checks if the value is undefined
 func (v Value) IsUndefined() bool {
 	return v.typ == TypeUndefined
+}
+
+// IsNull checks if the value is null.
+func (v Value) IsNull() bool {
+	return v.typ == TypeNull
+}
+
+// IsTrue checks if the value is the boolean true.
+func (v Value) IsTrue() bool {
+	return v.IsBoolean() && v.AsBoolean()
 }
 
 // --- Equality ---
@@ -1718,8 +2169,15 @@ func (v Value) Is(other Value) bool {
 
 	// Types are the same
 	switch v.typ {
-	case TypeUndefined, TypeNull:
-		return true // Singleton types are always equal to themselves
+	case TypeUndefined, TypeNull, TypeHole:
+		// Singleton types are always equal to themselves. TypeHole is
+		// included here purely so the constant pool's dedup can compare
+		// two Hole constants (emitted for array-literal elisions, see
+		// compileArrayLiteralElement, paserati#300) without hitting the
+		// panic below - Hole is never itself a user-observable value
+		// (ArrayObject.Get converts it to Undefined before user code ever
+		// sees it), so this never affects real equality semantics.
+		return true
 	case TypeBoolean:
 		return v.AsBoolean() == other.AsBoolean() // Compare boolean payloads directly
 	case TypeIntegerNumber:
@@ -1758,8 +2216,18 @@ func (v Value) Is(other Value) bool {
 	case TypeSymbol:
 		// Symbols are only equal if they are the *same* object (reference)
 		return v.obj == other.obj
-	case TypeObject, TypeArray, TypeArguments, TypeFunction, TypeClosure, TypeNativeFunction, TypeNativeFunctionWithProps, TypeBoundFunction, TypeRegExp, TypeMap, TypeSet, TypeProxy:
-		// Objects (including arrays, functions, regex, maps, sets, proxies, etc.) are equal only by reference
+	case TypeObject, TypeDictObject, TypeArray, TypeArguments, TypeFunction, TypeClosure,
+		TypeNativeFunction, TypeNativeFunctionWithProps, TypeAsyncNativeFunction, TypeBoundFunction,
+		TypeRegExp, TypeMap, TypeSet, TypeWeakMap, TypeWeakSet, TypeWeakRef, TypeFinalizationRegistry,
+		TypeArrayBuffer, TypeSharedArrayBuffer, TypeTypedArray, TypeDataView, TypePromise,
+		TypeGenerator, TypeAsyncGenerator, TypeProxy:
+		// Every other object-kind ValueType (the two function-kind types plus
+		// the whole IsObject() span) is equal only by reference. This list
+		// used to cover just a handful of common kinds and panic on the
+		// rest - latent until applyExoticPrototype (#418) started calling
+		// Is() on arbitrary exotic-kind values (e.g. Object.setPrototypeOf(x,
+		// x) on a TypedArray/Promise/WeakMap/.../Generator), which is a
+		// completely ordinary thing to compare and must not crash the VM.
 		return v.obj == other.obj
 	default:
 		panic(fmt.Sprintf("Unhandled type in Is comparison: %v", v.typ)) // Should not happen
@@ -1786,8 +2254,15 @@ func (v Value) StrictlyEquals(other Value) bool {
 
 	// Types are the same
 	switch v.typ {
-	case TypeUndefined, TypeNull:
-		return true // Singleton types are always equal to themselves
+	case TypeUndefined, TypeNull, TypeHole:
+		// Singleton types are always equal to themselves. TypeHole is
+		// included defensively for the same reason as in Is() above - a
+		// Hole never actually reaches this comparison today (it's only
+		// ever live in a register between emitLoadNewConstant and the
+		// immediately following OpMakeArray/OpArrayCopy/OpAllocArray), but
+		// there's no reason to leave a latent panic here for whoever next
+		// puts one somewhere new.
+		return true
 	case TypeBoolean:
 		return v.AsBoolean() == other.AsBoolean()
 	case TypeIntegerNumber:
@@ -1827,10 +2302,28 @@ func (v Value) StrictlyEquals(other Value) bool {
 	case TypeSymbol:
 		// Symbols are only equal if they are the *same* object (reference)
 		return v.obj == other.obj
-	case TypeObject, TypeArray, TypeArguments, TypeFunction, TypeClosure, TypeNativeFunction, TypeNativeFunctionWithProps, TypeBoundFunction, TypeRegExp, TypeMap, TypeSet, TypeProxy:
-		// Objects (including arrays, functions, regex, maps, sets, proxies, etc.) are equal only by reference
+	case TypeFunction, TypeNativeFunction, TypeNativeFunctionWithProps, TypeAsyncNativeFunction, TypeClosure, TypeBoundFunction:
+		// Functions (of every internal representation) are Objects per
+		// spec, and SameValueNonNumeric on an Object is reference
+		// identity, never structural comparison.
 		return v.obj == other.obj
 	default:
+		if v.IsObject() {
+			// Every type in the contiguous [TypeObject, TypeProxy] "is
+			// object" range (plain/dict objects, Array, Arguments,
+			// generators, Promise, RegExp, Map/Set, WeakMap/WeakSet/
+			// WeakRef, FinalizationRegistry, ArrayBuffer/
+			// SharedArrayBuffer, TypedArray, DataView, Proxy, ...)
+			// compares by reference identity - SameValueNonNumeric never
+			// does structural comparison on Objects. Using the IsObject()
+			// range check instead of enumerating each case keeps this
+			// exhaustive by construction as new object subtypes are added
+			// to the enum (TestIsObjectExhaustive locks in the range's
+			// contiguity, so a type inserted outside it would fail that
+			// test rather than silently falling through to the panic
+			// below).
+			return v.obj == other.obj
+		}
 		panic(fmt.Sprintf("Unhandled type in StrictlyEquals comparison: %v", v.typ))
 	}
 }
@@ -2062,25 +2555,66 @@ func IsFunction(v Value) bool { return v.IsFunction() }
 // AsFunction returns the FunctionObject pointer from a function template value.
 func AsFunction(v Value) *FunctionObject { return v.AsFunction() }
 
-// Helper for BigInt == String coercion per ECMAScript StringToBigInt
+// StringToBigInt is ECMAScript StringToBigInt (7.1.14): surrounding
+// whitespace is ignored, an empty string is 0n, and otherwise the text must
+// be a decimal integer with an optional sign, or an unsigned 0x/0o/0b
+// literal. No numeric separators, fractions or exponents; ok is false for
+// anything else.
+func StringToBigInt(s string) (*big.Int, bool) {
+	return stringToBigInt(s)
+}
+
 func stringToBigInt(s string) (*big.Int, bool) {
-	s = strings.TrimSpace(s)
+	// StrWhiteSpaceChar: Unicode spaces and line terminators plus U+FEFF,
+	// but not U+0085, which unicode.IsSpace counts.
+	s = strings.TrimFunc(s, func(r rune) bool { return (unicode.IsSpace(r) && r != '\u0085') || r == '\uFEFF' })
 	if s == "" {
-		// Per ECMAScript spec, empty string (or whitespace-only) converts to 0n
 		return big.NewInt(0), true
 	}
-	// Use SetString with base 0 to detect 0x/0b/0o prefixes
-	i := new(big.Int)
-	_, ok := i.SetString(s, 0) // base 0 auto-detects prefix
-	if !ok {
-		// Check if it might look like a float (decimal/exponent) - these are invalid for BigInt string comparison
-		if strings.ContainsAny(s, ".eE") {
-			return nil, false
+	base := 10
+	digits := s
+	if len(s) > 2 && s[0] == '0' {
+		switch s[1] {
+		case 'x', 'X':
+			base, digits = 16, s[2:]
+		case 'o', 'O':
+			base, digits = 8, s[2:]
+		case 'b', 'B':
+			base, digits = 2, s[2:]
 		}
-		// It might be just non-numeric
+	}
+	neg := false
+	if base == 10 && (digits[0] == '+' || digits[0] == '-') {
+		neg = digits[0] == '-'
+		digits = digits[1:]
+	}
+	if digits == "" {
 		return nil, false
 	}
-	// SetString succeeded, return the parsed BigInt
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d int
+		switch {
+		case c >= '0' && c <= '9':
+			d = int(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = int(c-'A') + 10
+		default:
+			return nil, false
+		}
+		if d >= base {
+			return nil, false
+		}
+	}
+	i, ok := new(big.Int).SetString(digits, base)
+	if !ok {
+		return nil, false
+	}
+	if neg {
+		i.Neg(i)
+	}
 	return i, true
 }
 
@@ -2106,6 +2640,25 @@ func (a *ArrayObject) Length() int {
 	return a.length
 }
 
+// DenseLength returns the length of the backing elements slice - the bound
+// for an O(1)-per-slot dense-index scan (arr[0], arr[1], ... arr[n-1]).
+// Unlike Length(), which reports the array's `.length` property, this can
+// be far smaller: a huge sparse index defined past maxDenseArrayDefineIndex
+// (paserati#176/#178 - see array_props.go) extends `.length` without
+// growing `elements` at all, and is tracked in the properties map instead
+// (NamedPropertyKeys). Any own-key enumeration (Object.keys/values/
+// entries/getOwnPropertyNames, Reflect.ownKeys, Object.assign's array
+// source, ...) that iterated `0..Length()` to visit every dense index was
+// therefore actually iterating `0..the array's declared length`, an
+// attacker- or test262-controllable value up to 2^32-2 - a multi-billion-
+// iteration hang for an array that otherwise holds a handful of elements.
+// Bound that iteration by DenseLength() instead, and separately walk
+// NamedPropertyKeys() for whatever sparse indices (and true named
+// properties) live beyond it.
+func (a *ArrayObject) DenseLength() int {
+	return len(a.elements)
+}
+
 // SetLength sets the length of the array, expanding or truncating as needed
 func (a *ArrayObject) SetLength(newLength int) {
 	if newLength < 0 {
@@ -2116,14 +2669,72 @@ func (a *ArrayObject) SetLength(newLength int) {
 		// Truncate array
 		a.elements = a.elements[:newLength]
 	}
+	if newLength < a.length {
+		for i := range a.sparse.entries() {
+			if i >= newLength {
+				a.dropSparse(i)
+			}
+		}
+	}
 	// Don't expand elements slice - JavaScript arrays are sparse
 	// Elements beyond len(a.elements) will return undefined when accessed
+
+	// ArraySetLength (ECMA-262 10.4.2.4) step 3.l: truncating length also
+	// deletes every own property whose key is an array index >= the new
+	// length - not just the dense elements just truncated above, but also
+	// any index stored in .properties instead (an index beyond
+	// maxDenseArraySetIndex/maxDenseArrayDefineIndex - see paserati#176,
+	// whose read-path fix is what exposed this: previously such an index
+	// always read back as undefined anyway, masking this never having run).
+	// The spec's refinement - a non-configurable such property instead
+	// clamps newLength rather than being deleted - isn't implemented here,
+	// matching this codebase's existing posture of not enforcing per-index
+	// non-configurability elsewhere (see ArrayDefineOwnProperty's comment).
+	//
+	// Only scan .properties when length actually *shrinks*: growing can
+	// never delete anything, and SetLength runs on every `arr.length = n`
+	// (plus push/pop's own length maintenance) - RegExp match results in
+	// particular always have .properties (index/input/groups via SetOwn),
+	// so an unconditional scan would tax that hot, unrelated path for
+	// every length write instead of only real truncations.
+	if newLength < a.length && a.properties != nil {
+		for key := range a.properties.m {
+			if idx, ok := tryParseArrayIndex(key); ok && idx >= newLength {
+				a.DeleteOwn(key)
+			}
+		}
+	}
+	// The same truncation removes index accessors and the attribute
+	// overrides of truncated elements: without this a later write at one of
+	// those indices revived a deleted getter or the old element's
+	// non-enumerable/non-writable attributes.
+	if newLength < a.length && (a.propertyDesc != nil || a.getters != nil || a.setters != nil) {
+		for _, m := range []map[string]Value{a.getters, a.setters} {
+			for key := range m {
+				if idx, ok := tryParseArrayIndex(key); ok && idx >= newLength {
+					delete(m, key)
+				}
+			}
+		}
+		for key := range a.propertyDesc {
+			if idx, ok := tryParseArrayIndex(key); ok && idx >= newLength {
+				delete(a.propertyDesc, key)
+			}
+		}
+	}
+
 	a.length = newLength
 }
 
 // Get returns the element at the given index, or Undefined if out of bounds
 func (a *ArrayObject) Get(index int) Value {
-	if index < 0 || index >= len(a.elements) {
+	if index < 0 {
+		return Undefined
+	}
+	if index >= len(a.elements) {
+		if v, ok := a.sparse.get(index); ok {
+			return v
+		}
 		return Undefined
 	}
 	elem := a.elements[index]
@@ -2134,35 +2745,155 @@ func (a *ArrayObject) Get(index int) Value {
 	return elem
 }
 
+// sparseMaxGap is how far past the dense end a write may land and still grow
+// the elements slice (filling the gap with holes). A write further out goes
+// to the sparse map instead, so storage stays proportional to the number of
+// elements, never to an index's value (paserati#544) - V8's kMaxGap rule for
+// dictionary elements. Relative allowances ("up to the current dense
+// length") don't work: writes at 2^k - 2 would double the slice each time
+// while holding only k elements.
+const sparseMaxGap = 1024
+
+// maxPreallocLength: a write below .length may also grow the dense slice
+// when .length is at most this, so new Array(n) (or arr.length = n) filled
+// in any order stays dense - V8's kInitialMaxFastElementArray.
+const maxPreallocLength = 100000
+
 // Set sets the element at the given index, expanding the array if necessary
 func (a *ArrayObject) Set(index int, value Value) {
+	if index >= 0 && index < len(a.elements) {
+		a.elements[index] = value // index < len(elements) <= length
+		return
+	}
+	a.setSlow(index, value)
+}
+
+// setSlow is Set past the dense slice: append, grow with holes, or store in
+// the sparse map.
+func (a *ArrayObject) setSlow(index int, value Value) {
 	if index < 0 {
 		return // Ignore negative indices
 	}
-
-	// Expand array if necessary
-	if index >= len(a.elements) {
-		for i := len(a.elements); i < index; i++ {
-			a.elements = append(a.elements, Hole) // Use Hole marker for gaps
-		}
-		a.elements = append(a.elements, value) // Append the actual value at index
-	} else {
+	n := len(a.elements)
+	switch {
+	case index < n:
 		a.elements[index] = value
+	case index == n && a.sparse == nil:
+		a.elements = append(a.elements, value)
+	case index-n <= sparseMaxGap || (index < a.length && a.length <= maxPreallocLength):
+		a.growElements(index + 1)
+		a.elements[index] = value
+	default:
+		if a.sparse == nil {
+			a.sparse = &sparseElements{m: make(map[int]Value), max: index}
+		} else if index > a.sparse.max {
+			a.sparse.max = index
+		}
+		a.sparse.m[index] = value
+		// Once the sparse entries fill at least half of the range between
+		// the dense end and sparse.max, growing the dense slice over it at
+		// most doubles that range's storage: switch back (e.g. new Array(n)
+		// filled from the end), as V8 does for dictionary elements. Holes
+		// in elements don't count - see sparseMaxGap.
+		if 2*len(a.sparse.m) > a.sparse.max-len(a.elements) {
+			a.growElements(a.sparse.max + 1)
+		}
 	}
 	if index >= a.length {
 		a.length = index + 1
 	}
 }
 
+// growElements extends elements to newLen, filling the new slots with holes
+// and then moving in any sparse elements they now cover.
+func (a *ArrayObject) growElements(newLen int) {
+	n := len(a.elements)
+	if newLen <= n {
+		return
+	}
+	if cap(a.elements) < newLen {
+		grown := make([]Value, n, max(newLen, 2*cap(a.elements)))
+		copy(grown, a.elements)
+		a.elements = grown
+	}
+	a.elements = a.elements[:newLen]
+	for i := n; i < newLen; i++ {
+		a.elements[i] = Hole
+	}
+	a.absorbSparse(n, newLen)
+}
+
+// absorbSparse moves the sparse elements at indices [from, to) - now inside
+// the dense slice - into elements. A slot the growing write already filled
+// keeps that newer value.
+func (a *ArrayObject) absorbSparse(from, to int) {
+	if a.sparse == nil {
+		return
+	}
+	m := a.sparse.m
+	take := func(i int, v Value) {
+		if a.elements[i].typ == TypeHole {
+			a.elements[i] = v
+		}
+		delete(m, i)
+	}
+	if to-from <= len(m) {
+		for i := from; i < to; i++ {
+			if v, ok := m[i]; ok {
+				take(i, v)
+			}
+		}
+	} else {
+		for i, v := range m {
+			if i >= from && i < to {
+				take(i, v)
+			}
+		}
+	}
+	if len(m) == 0 {
+		a.sparse = nil
+	}
+}
+
+// sparseOrNamed is the slow path of an index read that missed the dense
+// slice: the sparse store, then an index-keyed entry of the properties map.
+func (a *ArrayObject) sparseOrNamed(idx int) (Value, bool) {
+	if v, ok := a.sparse.get(idx); ok {
+		return v, true
+	}
+	if a.properties == nil {
+		return Undefined, false
+	}
+	return a.GetOwn(intToString(idx))
+}
+
+// SparseIndices returns the indices held in the sparse map, ascending.
+func (a *ArrayObject) SparseIndices() []int {
+	if a.sparse == nil {
+		return nil
+	}
+	idxs := make([]int, 0, len(a.sparse.m))
+	for i := range a.sparse.m {
+		idxs = append(idxs, i)
+	}
+	sort.Ints(idxs)
+	return idxs
+}
+
 // SetElements sets all elements at once and updates length
 func (a *ArrayObject) SetElements(elements []Value) {
 	a.elements = make([]Value, len(elements))
 	copy(a.elements, elements)
+	a.sparse = nil
 	a.length = len(elements)
 }
 
 // Append adds a value to the end of the array
 func (a *ArrayObject) Append(value Value) {
+	if a.length != len(a.elements) || a.sparse != nil {
+		a.setSlow(a.length, value)
+		return
+	}
 	a.elements = append(a.elements, value)
 	a.length++
 }
@@ -2170,55 +2901,184 @@ func (a *ArrayObject) Append(value Value) {
 // HasIndex returns true if the index has an actual value (not a hole in sparse array)
 func (a *ArrayObject) HasIndex(index int) bool {
 	// Check bounds first
-	if index < 0 || index >= len(a.elements) {
+	if index < 0 {
 		return false
+	}
+	if index >= len(a.elements) {
+		_, ok := a.sparse.get(index)
+		return ok
 	}
 	// Check if it's a hole (using the special Hole marker)
 	return a.elements[index].typ != TypeHole
 }
 
+// ArrayHasOwnIndex reports whether an array genuinely has an own property
+// at the given index - the correct check for `index in arr` / Reflect.has,
+// as opposed to `index < arr.Length()` (a bug that shipped in both: an
+// index numerically less than `.length` is NOT necessarily an own
+// property - `.length` can be inflated by an unrelated defineProperty call
+// at a completely different, possibly huge, index - see paserati#176/#178
+// and array_props.go's maxDenseArrayDefineIndex).
+//
+// Three cases, in order: a dense-range index with a real (non-hole) value
+// (HasIndex); an own accessor at that index (DefineAccessorProperty never
+// touches `elements` at all - not even for a plain in-bounds index - so
+// this must be checked regardless of whether idx is in the dense range);
+// and finally a sparse own data property tracked in the properties map for
+// an index past the dense range (GetOwnPropertyDescriptor).
+func ArrayHasOwnIndex(a *ArrayObject, idx int) bool {
+	if idx < 0 {
+		return false
+	}
+	if a.HasIndex(idx) {
+		return true
+	}
+	key := strconv.Itoa(idx)
+	if _, _, _, _, isAccessor := a.GetOwnAccessor(key); isAccessor {
+		return true
+	}
+	if _, _, ok := a.GetOwnPropertyDescriptor(key); ok {
+		return true
+	}
+	return false
+}
+
+// ArrayHasOwnNamedProperty reports whether an array has an own NAMED
+// (non-index) property under the given key - a plain data property
+// (`arr.foo = 1`, tracked in the properties map, checked via GetOwn) or an
+// own accessor (get/set installed via Object.defineProperty). The latter
+// needs its own check: DefineAccessorProperty never writes to `properties`
+// at all, for a named key exactly as much as for a numeric one (see
+// ArrayHasOwnIndex's identical reasoning) - so GetOwn alone silently
+// drops a named accessor property (`Object.defineProperty(arr, "foo",
+// {get(){...}})` would report as absent without this).
+func ArrayHasOwnNamedProperty(a *ArrayObject, name string) bool {
+	if _, ok := a.GetOwn(name); ok {
+		return true
+	}
+	if _, _, _, _, isAccessor := a.GetOwnAccessor(name); isAccessor {
+		return true
+	}
+	return false
+}
+
 // SetExecMeta stores exec result metadata for lazy property access.
 // This avoids allocating a map for index/input/groups on every exec call.
 func (a *ArrayObject) SetExecMeta(index int, input string) {
-	a.execMeta = &execResultMeta{index: index, input: input}
+	a.execMeta = &execResultMeta{index: index, input: input, groups: Undefined}
+}
+
+// SetExecGroups records an exec result's `groups`: the null-prototype object
+// of named captures, or Undefined when the pattern has no group names.
+func (a *ArrayObject) SetExecGroups(groups Value) {
+	if a.execMeta != nil {
+		a.execMeta.groups = groups
+	}
+}
+
+// SetExecIndices records the `indices` array a d-flag exec result carries.
+func (a *ArrayObject) SetExecIndices(indices Value) {
+	if a.execMeta != nil {
+		a.execMeta.indices = indices
+		a.execMeta.hasIndices = true
+	}
+}
+
+// materializeExecMeta moves an exec result's lazily held index/input/groups
+// (and indices) into ordinary named properties, so that a user write,
+// redefinition or delete of one of those keys then behaves as on any other
+// array instead of being shadowed by the lazy values.
+func (a *ArrayObject) materializeExecMeta() {
+	m := a.execMeta
+	if m == nil {
+		return
+	}
+	a.execMeta = nil
+	var created []string
+	for _, k := range m.keys() {
+		v, _ := m.get(k)
+		a.putNamed(k, v)
+		created = append(created, k)
+	}
+	// The exec-result properties were created before any other named
+	// property; putNamed just appended them, so move them to the front.
+	order := a.properties.order
+	rest := order[:len(order)-len(created)]
+	a.properties.order = append(append(make([]string, 0, len(order)), created...), rest...)
+}
+
+// isExecMetaKey reports whether name is one of the lazily held exec-result
+// properties of this array.
+func (a *ArrayObject) isExecMetaKey(name string) bool {
+	if a.execMeta == nil {
+		return false
+	}
+	_, ok := a.execMeta.get(name)
+	return ok
 }
 
 // GetOwn returns a named property from the array (e.g., "index", "input" for match results)
 func (a *ArrayObject) GetOwn(name string) (Value, bool) {
 	if a.execMeta != nil {
-		switch name {
-		case "index":
-			return NumberValue(float64(a.execMeta.index)), true
-		case "input":
-			return NewString(a.execMeta.input), true
-		case "groups":
-			return Undefined, true
+		if v, ok := a.execMeta.get(name); ok {
+			return v, true
 		}
 	}
 	if a.properties == nil {
 		return Undefined, false
 	}
-	v, ok := a.properties[name]
+	v, ok := a.properties.m[name]
 	return v, ok
 }
 
 // SetOwn sets a named property on the array (e.g., "index", "input" for match results)
 func (a *ArrayObject) SetOwn(name string, value Value) {
-	if a.properties == nil {
-		a.properties = make(map[string]Value)
+	if a.isExecMetaKey(name) {
+		a.materializeExecMeta()
 	}
-	a.properties[name] = value
+	a.putNamed(name, value)
+}
+
+// DeleteOwn removes a named (non-index) property, along with any tracked
+// accessor/descriptor state for it - unless propertyDesc marks it
+// non-configurable (e.g. Object.freeze/seal - see sealOrFreezeProperties,
+// or an explicit Object.defineProperty(..., {configurable: false})), in
+// which case it's left alone and this reports failure, matching
+// OrdinaryDelete's (10.1.7) [[Configurable]] check. A property with no
+// tracked descriptor at all (added via SetOwn, never through
+// DefineOwnProperty/DefineAccessorProperty) has the ES default
+// configurable: true.
+func (a *ArrayObject) DeleteOwn(name string) bool {
+	if a.isExecMetaKey(name) {
+		a.materializeExecMeta()
+	}
+	if a.propertyDesc != nil {
+		if desc, ok := a.propertyDesc[name]; ok && !desc.Configurable {
+			return false
+		}
+	}
+	a.dropNamed(name)
+	if a.propertyDesc != nil {
+		delete(a.propertyDesc, name)
+	}
+	if a.getters != nil {
+		delete(a.getters, name)
+	}
+	if a.setters != nil {
+		delete(a.setters, name)
+	}
+	return true
 }
 
 // DefineOwnProperty sets a named property with specified descriptor attributes
 func (a *ArrayObject) DefineOwnProperty(name string, value Value, writable, enumerable, configurable bool) {
-	if a.properties == nil {
-		a.properties = make(map[string]Value)
+	if a.isExecMetaKey(name) {
+		a.materializeExecMeta()
 	}
 	if a.propertyDesc == nil {
 		a.propertyDesc = make(map[string]PropertyDesc)
 	}
-	a.properties[name] = value
+	a.putNamed(name, value)
 	a.propertyDesc[name] = PropertyDesc{
 		Writable:     writable,
 		Enumerable:   enumerable,
@@ -2226,23 +3086,34 @@ func (a *ArrayObject) DefineOwnProperty(name string, value Value, writable, enum
 	}
 }
 
+// GetIndexAttributesOverride returns the writable/enumerable/configurable
+// combination ArrayDefineOwnProperty tracked for a dense-element index
+// (paserati#178), if any. Unlike GetOwnPropertyDescriptor, this isn't
+// gated on the .properties map: a dense index's value lives in .elements,
+// never in .properties, so GetOwnPropertyDescriptor would never find an
+// entry that lives only in propertyDesc for it. Callers reading a dense
+// element's descriptor (Object.getOwnPropertyDescriptor's array path) use
+// this to detect a non-default combination instead of assuming the ES
+// default.
+func (a *ArrayObject) GetIndexAttributesOverride(key string) (PropertyDesc, bool) {
+	if a.propertyDesc == nil {
+		return PropertyDesc{}, false
+	}
+	desc, ok := a.propertyDesc[key]
+	return desc, ok
+}
+
 // GetOwnPropertyDescriptor returns the descriptor for a named property
 func (a *ArrayObject) GetOwnPropertyDescriptor(name string) (Value, PropertyDesc, bool) {
 	if a.execMeta != nil {
-		desc := PropertyDesc{Writable: true, Enumerable: true, Configurable: true}
-		switch name {
-		case "index":
-			return NumberValue(float64(a.execMeta.index)), desc, true
-		case "input":
-			return NewString(a.execMeta.input), desc, true
-		case "groups":
-			return Undefined, desc, true
+		if v, ok := a.execMeta.get(name); ok {
+			return v, PropertyDesc{Writable: true, Enumerable: true, Configurable: true}, true
 		}
 	}
 	if a.properties == nil {
 		return Undefined, PropertyDesc{}, false
 	}
-	v, ok := a.properties[name]
+	v, ok := a.properties.m[name]
 	if !ok {
 		return Undefined, PropertyDesc{}, false
 	}
@@ -2271,7 +3142,7 @@ func (a *ArrayObject) IsFrozen() bool {
 	}
 	// Check properties that don't have explicit descriptors (default: writable+configurable)
 	if a.properties != nil {
-		for name := range a.properties {
+		for name := range a.properties.m {
 			if a.propertyDesc == nil {
 				return false // no descriptors means default (writable/configurable)
 			}
@@ -2291,35 +3162,163 @@ func (a *ArrayObject) SetFrozen(frozen bool) {
 	}
 }
 
-// SealProperties makes all named properties non-configurable (but preserves writable)
+// SealProperties makes all properties non-configurable (but preserves
+// writable): named ones via propertyDesc, elements via the sealed flag.
 func (a *ArrayObject) SealProperties() {
+	a.sealed = true
 	a.sealOrFreezeProperties(false)
 }
 
+// IndexAttributes returns the writable/enumerable/configurable attributes of
+// own element key: the ES defaults, an Object.defineProperty override
+// tracked in propertyDesc (paserati#178), then the array-wide seal/freeze
+// restrictions, which only ever take capabilities away (paserati#546).
+func (a *ArrayObject) IndexAttributes(key string) (writable, enumerable, configurable bool) {
+	writable, enumerable, configurable = true, true, true
+	if desc, ok := a.propertyDesc[key]; ok {
+		writable, enumerable, configurable = desc.Writable, desc.Enumerable, desc.Configurable
+	}
+	if a.sealed || a.frozen {
+		configurable = false
+	}
+	if a.frozen {
+		writable = false
+	}
+	return writable, enumerable, configurable
+}
+
+// TestIntegrity is TestIntegrityLevel(a, sealed|frozen): non-extensible,
+// every own property non-configurable, and for frozen every data property -
+// length included - non-writable.
+func (a *ArrayObject) TestIntegrity(frozen bool) bool {
+	if a.extensible {
+		return false
+	}
+	if frozen && a.IsLengthWritable() {
+		return false
+	}
+	elementOK := func(i int) bool {
+		key := intToString(i)
+		if _, _, _, c, isAccessor := a.GetOwnAccessor(key); isAccessor {
+			return !c
+		}
+		w, _, c := a.IndexAttributes(key)
+		return !c && !(frozen && w)
+	}
+	if !a.frozen && !(a.sealed && !frozen) {
+		for i := range a.elements {
+			if a.elements[i].typ != TypeHole && !elementOK(i) {
+				return false
+			}
+		}
+		for i := range a.sparse.entries() {
+			if !elementOK(i) {
+				return false
+			}
+		}
+	}
+	for _, name := range a.OwnNamedKeys() {
+		if _, _, _, c, isAccessor := a.GetOwnAccessor(name); isAccessor {
+			if c {
+				return false
+			}
+			continue
+		}
+		if _, desc, ok := a.GetOwnPropertyDescriptor(name); ok && (desc.Configurable || (frozen && desc.Writable)) {
+			return false
+		}
+	}
+	for _, key := range a.AccessorKeys() {
+		if _, isIndex := tryParseArrayIndex(key); isIndex {
+			if _, _, _, c, _ := a.GetOwnAccessor(key); c {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (a *ArrayObject) sealOrFreezeProperties(freeze bool) {
-	if a.properties == nil {
-		return
+	if a.properties != nil {
+		if a.propertyDesc == nil {
+			a.propertyDesc = make(map[string]PropertyDesc)
+		}
+		for name := range a.properties.m {
+			desc, hasDesc := a.propertyDesc[name]
+			if !hasDesc {
+				desc = PropertyDesc{Writable: true, Enumerable: true, Configurable: true}
+			}
+			desc.Configurable = false
+			if freeze {
+				desc.Writable = false
+			}
+			a.propertyDesc[name] = desc
+		}
 	}
-	if a.propertyDesc == nil {
-		a.propertyDesc = make(map[string]PropertyDesc)
+
+	// Accessor properties (data-less, so absent from .properties) must stop
+	// being configurable too, or a frozen/sealed array's accessor could still
+	// be redefined and IsFrozen would report false.
+	for _, name := range a.AccessorKeys() {
+		if a.propertyDesc == nil {
+			a.propertyDesc = make(map[string]PropertyDesc)
+		}
+		desc := a.propertyDesc[name]
+		desc.Configurable = false
+		a.propertyDesc[name] = desc
 	}
-	for name, val := range a.properties {
-		_ = val
-		desc, hasDesc := a.propertyDesc[name]
-		if !hasDesc {
-			desc = PropertyDesc{Writable: true, Enumerable: true, Configurable: true}
+
+	// A dense-element index can also carry its own propertyDesc entry -
+	// tracked by ArrayDefineOwnProperty when an explicit Object.defineProperty
+	// call requested a non-default writable/enumerable/configurable
+	// combination for it (paserati#178). Such an index has no entry in
+	// .properties (its value lives in .elements), so the loop above never
+	// reaches it. Lock it down the same way, or a leftover
+	// writable/configurable:true entry makes IsFrozen()'s own
+	// re-validation loop (which walks every propertyDesc entry looking for
+	// exactly this) incorrectly report the array as not frozen even though
+	// SetFrozen(true) just ran.
+	for key, desc := range a.propertyDesc {
+		idx, isIndex := tryParseArrayIndex(key)
+		if !isIndex || idx >= len(a.elements) || a.elements[idx].typ == TypeHole {
+			continue // not a dense-element override - e.g. an accessor's own entry, left alone
 		}
 		desc.Configurable = false
 		if freeze {
 			desc.Writable = false
 		}
-		a.propertyDesc[name] = desc
+		a.propertyDesc[key] = desc
 	}
 }
 
 // IsExtensible returns whether new properties can be added to this array
 func (a *ArrayObject) IsExtensible() bool {
 	return a.extensible
+}
+
+// IsLengthWritable reports whether "length" is currently a writable own
+// property: false once either Object.freeze (SetFrozen) or an explicit
+// Object.defineProperty(arr, "length", {writable: false}) - see
+// SetLengthWritable - has been applied. Array.prototype's length-setting
+// methods (push/pop/shift/unshift/splice/...) must check this before
+// mutating length and throw a TypeError if it's false, per Set(O, "length",
+// v, true) -> OrdinarySetWithOwnDescriptor's "IsDataDescriptor(ownDesc) is
+// true and ownDesc.[[Writable]] is false -> return false" rule - which
+// fires even when v equals the current length (no actual change).
+func (a *ArrayObject) IsLengthWritable() bool {
+	return !a.frozen && !a.lengthNonWritable
+}
+
+// SetLengthWritable implements the "writable" half of
+// Object.defineProperty(arr, "length", {writable: ...}) - see
+// IsLengthWritable's doc comment. Only the writable bit is tracked here;
+// a defineProperty call that also tries to change the length *value* is
+// handled by the caller (ArrayDefineOwnProperty's caller in
+// objectDefinePropertyWithVM), which still doesn't implement
+// ArraySetLength's truncate-from-the-top semantics for an actual value
+// change - see that function's doc comment.
+func (a *ArrayObject) SetLengthWritable(writable bool) {
+	a.lengthNonWritable = !writable
 }
 
 // SetExtensible sets whether new properties can be added to this array
@@ -2336,26 +3335,218 @@ func (a *ArrayObject) GetSymbolProp(sym *SymbolObject) (Value, bool) {
 	return v, ok
 }
 
-// SetSymbolProp sets a symbol-keyed property on the array object
+// SetSymbolProp sets a symbol-keyed property on the array object. Uses
+// noteSymbolPropOrder (which checks all of symbolProps/symbolGetters/
+// symbolSetters via HasOwnSymbolProp) rather than a bare `_, existed :=
+// a.symbolProps[sym]` check: since DefineSymbolAccessorProperty added a
+// second place a symbol key can already "exist" without an entry in
+// symbolProps (an accessor-only symbol has its data entry deleted - see
+// that method), the bare check alone would have missed that case and
+// appended a second symbolPropOrder entry for the same symbol, making
+// Object.getOwnPropertySymbols list it twice.
 func (a *ArrayObject) SetSymbolProp(sym *SymbolObject, val Value) {
 	if a.symbolProps == nil {
 		a.symbolProps = make(map[*SymbolObject]Value)
 	}
+	a.noteSymbolPropOrder(sym)
 	a.symbolProps[sym] = val
 }
 
-// HasOwnSymbolProp checks if the array object has an own symbol property
+// HasOwnSymbolProp checks if the array object has an own symbol property -
+// either a plain data value (symbolProps) or an accessor defined via
+// Object.defineProperty (symbolGetters/symbolSetters). Callers like `in`,
+// Reflect.has, and hasOwnProperty must see an accessor-only symbol (one
+// whose value was replaced entirely by DefineSymbolAccessorProperty, which
+// deletes the symbolProps entry) as present too.
 func (a *ArrayObject) HasOwnSymbolProp(sym *SymbolObject) bool {
-	if a.symbolProps == nil {
-		return false
+	if a.symbolProps != nil {
+		if _, ok := a.symbolProps[sym]; ok {
+			return true
+		}
 	}
-	_, ok := a.symbolProps[sym]
-	return ok
+	if a.symbolGetters != nil {
+		if _, ok := a.symbolGetters[sym]; ok {
+			return true
+		}
+	}
+	if a.symbolSetters != nil {
+		if _, ok := a.symbolSetters[sym]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// OwnSymbolKeys returns every symbol this array has an own property for, in
+// creation order - mirrors PlainObject.OwnSymbolKeys's shape/contract
+// (pkg/vm/object.go), used by Object.getOwnPropertySymbols and
+// Reflect.ownKeys (pkg/builtins). Array symbol-keyed properties previously
+// had no enumerator at all despite genuinely being stored (GetSymbolProp/
+// SetSymbolProp/HasOwnSymbolProp already worked) - Object.getOwnPropertySymbols
+// on an array with a real symbol property silently answered [] before this.
+func (a *ArrayObject) OwnSymbolKeys() []Value {
+	symbols := make([]Value, 0, len(a.symbolPropOrder))
+	for _, sym := range a.symbolPropOrder {
+		symbols = append(symbols, Value{typ: TypeSymbol, obj: unsafe.Pointer(sym)})
+	}
+	return symbols
+}
+
+// noteSymbolPropOrder records sym's creation-order position the first time
+// it becomes an own property by any means (plain value, attributed data
+// property, or accessor) - shared by SetSymbolProp and
+// DefineSymbolAccessorProperty so a symbol that starts as one kind and is
+// later redefined as the other (Object.defineProperty converting a data
+// property to an accessor or back) keeps its original position instead of
+// moving to the end, matching ordinary property semantics (redefining a key
+// doesn't move it) - the same rule ArrayDefineOwnProperty's named-property
+// path already follows.
+func (a *ArrayObject) noteSymbolPropOrder(sym *SymbolObject) {
+	if a.HasOwnSymbolProp(sym) {
+		return
+	}
+	a.symbolPropOrder = append(a.symbolPropOrder, sym)
+}
+
+// DefineSymbolProperty sets a symbol-keyed data property with an explicit
+// writable/enumerable/configurable combination - the symbol-keyed
+// counterpart of DefineOwnProperty, backing
+// Object.defineProperty(arr, sym, {value, writable, enumerable, configurable}).
+// Converts an existing accessor at this key back into a data property,
+// mirroring DefineOwnProperty's/ArrayDefineOwnProperty's handling of the
+// same conversion for named keys.
+func (a *ArrayObject) DefineSymbolProperty(sym *SymbolObject, value Value, writable, enumerable, configurable bool) {
+	if a.symbolGetters != nil {
+		delete(a.symbolGetters, sym)
+	}
+	if a.symbolSetters != nil {
+		delete(a.symbolSetters, sym)
+	}
+	a.noteSymbolPropOrder(sym)
+	if a.symbolProps == nil {
+		a.symbolProps = make(map[*SymbolObject]Value)
+	}
+	a.symbolProps[sym] = value
+	if a.symbolPropertyDesc == nil {
+		a.symbolPropertyDesc = make(map[*SymbolObject]PropertyDesc)
+	}
+	a.symbolPropertyDesc[sym] = PropertyDesc{
+		Writable:     writable,
+		Enumerable:   enumerable,
+		Configurable: configurable,
+	}
+}
+
+// GetSymbolPropertyDescriptor returns the descriptor for a symbol-keyed data
+// property - the symbol-keyed counterpart of GetOwnPropertyDescriptor. A
+// symbol whose value was set via the plain SetSymbolProp path (`arr[sym] =
+// v`, never touched by Object.defineProperty) has no entry in
+// symbolPropertyDesc and reports the ES ordinary-property default
+// (writable/enumerable/configurable all true), same as GetOwnPropertyDescriptor
+// does for a plain named property.
+func (a *ArrayObject) GetSymbolPropertyDescriptor(sym *SymbolObject) (Value, PropertyDesc, bool) {
+	v, ok := a.GetSymbolProp(sym)
+	if !ok {
+		return Undefined, PropertyDesc{}, false
+	}
+	if a.symbolPropertyDesc != nil {
+		if desc, hasDesc := a.symbolPropertyDesc[sym]; hasDesc {
+			return v, desc, true
+		}
+	}
+	return v, PropertyDesc{Writable: true, Enumerable: true, Configurable: true}, true
+}
+
+// DefineSymbolAccessorProperty defines a symbol-keyed accessor property - the
+// symbol-keyed counterpart of DefineAccessorProperty, backing
+// Object.defineProperty(arr, sym, {get, set, ...}).
+func (a *ArrayObject) DefineSymbolAccessorProperty(sym *SymbolObject, getter Value, hasGetter bool, setter Value, hasSetter bool, enumerable *bool, configurable *bool) {
+	a.noteSymbolPropOrder(sym)
+	if a.symbolGetters == nil {
+		a.symbolGetters = make(map[*SymbolObject]Value)
+	}
+	if a.symbolSetters == nil {
+		a.symbolSetters = make(map[*SymbolObject]Value)
+	}
+	if hasGetter {
+		a.symbolGetters[sym] = getter
+	}
+	if hasSetter {
+		a.symbolSetters[sym] = setter
+	}
+
+	desc := PropertyDesc{
+		Writable:     false, // accessors don't have writable
+		Enumerable:   false,
+		Configurable: true,
+	}
+	if enumerable != nil {
+		desc.Enumerable = *enumerable
+	}
+	if configurable != nil {
+		desc.Configurable = *configurable
+	}
+	if a.symbolPropertyDesc == nil {
+		a.symbolPropertyDesc = make(map[*SymbolObject]PropertyDesc)
+	}
+	a.symbolPropertyDesc[sym] = desc
+
+	// Converting a data property into an accessor: drop the plain value,
+	// mirroring DefineAccessorProperty's delete(a.properties, name).
+	if a.symbolProps != nil {
+		delete(a.symbolProps, sym)
+	}
+}
+
+// HasSymbolAccessors reports whether this array has ever had a symbol-keyed
+// accessor property defined on it - the symbol-keyed counterpart of
+// HasAccessors, letting hot per-symbol paths (opGetPropSymbol/opSetPropSymbol)
+// skip the GetOwnSymbolAccessor map probe on the overwhelmingly common array
+// that has never had one.
+func (a *ArrayObject) HasSymbolAccessors() bool {
+	return a.symbolGetters != nil || a.symbolSetters != nil
+}
+
+// GetOwnSymbolAccessor returns the getter and setter for a symbol-keyed
+// accessor property - the symbol-keyed counterpart of GetOwnAccessor.
+// Returns (getter, setter, enumerable, configurable, isAccessor).
+func (a *ArrayObject) GetOwnSymbolAccessor(sym *SymbolObject) (Value, Value, bool, bool, bool) {
+	hasGetter := a.symbolGetters != nil && a.symbolGetters[sym].Type() != 0
+	hasSetter := a.symbolSetters != nil && a.symbolSetters[sym].Type() != 0
+
+	if !hasGetter && !hasSetter {
+		return Undefined, Undefined, false, false, false
+	}
+
+	getter := Undefined
+	setter := Undefined
+	if a.symbolGetters != nil {
+		if g, ok := a.symbolGetters[sym]; ok {
+			getter = g
+		}
+	}
+	if a.symbolSetters != nil {
+		if s, ok := a.symbolSetters[sym]; ok {
+			setter = s
+		}
+	}
+
+	enumerable := false
+	configurable := true
+	if a.symbolPropertyDesc != nil {
+		if desc, ok := a.symbolPropertyDesc[sym]; ok {
+			enumerable = desc.Enumerable
+			configurable = desc.Configurable
+		}
+	}
+
+	return getter, setter, enumerable, configurable, true
 }
 
 // DefineAccessorProperty defines an accessor property on the array object
 func (a *ArrayObject) DefineAccessorProperty(name string, getter Value, hasGetter bool, setter Value, hasSetter bool, enumerable *bool, configurable *bool) {
 	noteAccessorKey(name)
+	a.noteNamedKey(name)
 	// Initialize maps if needed
 	if a.getters == nil {
 		a.getters = make(map[string]Value)
@@ -2389,16 +3580,31 @@ func (a *ArrayObject) DefineAccessorProperty(name string, getter Value, hasGette
 	}
 	a.propertyDesc[name] = desc
 
-	// Remove from regular properties if it was a data property
-	delete(a.properties, name)
+	// Remove from regular properties if it was a data property (it keeps
+	// its place in the creation order)
+	if a.properties != nil {
+		delete(a.properties.m, name)
+	}
+}
+
+// HasAccessors reports whether this array has ever had an accessor property
+// defined on it (via Object.defineProperty - see ArrayDefineOwnProperty).
+// Cheap nil-map check callers use to skip the GetOwnAccessor lookup (a
+// strconv.Itoa + map probe) on the overwhelmingly common array that has
+// never had one, on hot per-element paths like arrayLikeGet/Set and
+// OpGetIndex/OpSetIndex.
+func (a *ArrayObject) HasAccessors() bool {
+	return a.getters != nil || a.setters != nil
 }
 
 // GetOwnAccessor returns the getter and setter for an accessor property
 // Returns (getter, setter, enumerable, configurable, isAccessor)
 func (a *ArrayObject) GetOwnAccessor(name string) (Value, Value, bool, bool, bool) {
 	// Check if this is an accessor property
-	hasGetter := a.getters != nil && a.getters[name].Type() != 0
-	hasSetter := a.setters != nil && a.setters[name].Type() != 0
+	// Presence of the key, not of a callable: {get: undefined} is still an
+	// accessor property.
+	_, hasGetter := a.getters[name]
+	_, hasSetter := a.setters[name]
 
 	if !hasGetter && !hasSetter {
 		return Undefined, Undefined, false, false, false
@@ -2430,24 +3636,150 @@ func (a *ArrayObject) GetOwnAccessor(name string) (Value, Value, bool, bool, boo
 	return getter, setter, enumerable, configurable, true
 }
 
-// NamedPropertyKeys returns all named (non-numeric) property keys on the array
-func (a *ArrayObject) NamedPropertyKeys() []string {
-	if a.properties == nil {
+// AccessorKeys returns every property name this array has an own accessor
+// (getter and/or setter) tracked for - the union of the getters and
+// setters maps' keys, deduplicated. An accessor property (however it was
+// defined - a plain named key, or a numeric index at any position, dense
+// or sparse) is never written into `properties` (see DefineAccessorProperty:
+// it only ever touches getters/setters/propertyDesc), so NamedPropertyKeys
+// alone - which only reads `properties` - misses it entirely. A caller
+// enumerating every own key an array has (Object.keys/getOwnPropertyNames,
+// Reflect.ownKeys, ...) needs both this and NamedPropertyKeys to see the
+// complete set.
+func (a *ArrayObject) AccessorKeys() []string {
+	if a.getters == nil && a.setters == nil {
 		return nil
 	}
-	keys := make([]string, 0, len(a.properties))
-	for k := range a.properties {
-		keys = append(keys, k)
+	seen := make(map[string]bool, len(a.getters)+len(a.setters))
+	var keys []string
+	for k := range a.getters {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	for k := range a.setters {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
 	}
 	return keys
 }
 
+// ArraySparseIndices returns, ascending, every own array-index property this
+// array holds beyond DenseLength() - i.e. entries too far past
+// maxDenseArrayDefineIndex to live in the dense elements slice, tracked
+// instead in the properties map (data) or the getters/setters maps
+// (accessor) - see ArrayDefineOwnProperty in array_props.go and
+// paserati#176/#178. Walking these two maps directly is O(number of sparse
+// entries), never O(index value), which is what makes it safe to call from
+// a for-in/Object.keys/Reflect.ownKeys style enumeration that would
+// otherwise loop 0..Length() and hang for a huge sparse index.
+//
+// When enumerableOnly is true, only keys whose tracked descriptor reports
+// Enumerable are included (for-in, Object.keys/values/entries, Object.
+// assign's own-enumerable-properties rule); pass false for an operation
+// that wants every own index key regardless of enumerability (Object.
+// getOwnPropertyNames, Reflect.ownKeys).
+func ArraySparseIndices(a *ArrayObject, enumerableOnly bool) []int {
+	dense := a.DenseLength()
+	seen := make(map[int]bool)
+	var idxs []int
+	consider := func(key string) {
+		idx, isIndex := tryParseArrayIndex(key)
+		if !isIndex || idx < dense || seen[idx] {
+			return
+		}
+		if enumerableOnly {
+			if _, _, enumerable, _, isAccessor := a.GetOwnAccessor(key); isAccessor {
+				if !enumerable {
+					return
+				}
+			} else if _, desc, ok := a.GetOwnPropertyDescriptor(key); !ok || !desc.Enumerable {
+				return
+			}
+		}
+		seen[idx] = true
+		idxs = append(idxs, idx)
+	}
+	for _, key := range a.NamedPropertyKeys() {
+		consider(key)
+	}
+	for _, key := range a.AccessorKeys() {
+		consider(key)
+	}
+	for i := range a.sparse.entries() {
+		if seen[i] {
+			continue
+		}
+		if enumerableOnly {
+			if desc, ok := a.GetIndexAttributesOverride(intToString(i)); ok && !desc.Enumerable {
+				continue
+			}
+		}
+		seen[i] = true
+		idxs = append(idxs, i)
+	}
+	sort.Ints(idxs)
+	return idxs
+}
+
+// NamedPropertyKeys returns all named (non-numeric) property keys on the array
+func (a *ArrayObject) NamedPropertyKeys() []string {
+	var keys []string
+	if a.execMeta != nil {
+		// index, input, groups (and indices) are own enumerable properties
+		// of an exec result, created in this order right after the captures.
+		keys = append(keys, a.execMeta.keys()...)
+	}
+	if a.properties != nil {
+		for k := range a.properties.m {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// OwnNamedKeys returns every own string-keyed property that isn't an array
+// index - data or accessor - in property creation order, as
+// OrdinaryOwnPropertyKeys requires (paserati#548).
+func (a *ArrayObject) OwnNamedKeys() []string {
+	var keys []string
+	if a.execMeta != nil {
+		keys = append(keys, a.execMeta.keys()...)
+	}
+	if a.properties != nil {
+		keys = append(keys, a.properties.order...)
+	}
+	return keys
+}
+
+// LooksLikeArrayIndex reports whether key is a canonical array index string
+// ("0", "17", but never "01" or "length"), as opposed to a named property.
+func LooksLikeArrayIndex(key string) bool {
+	if key == "" || (len(key) > 1 && key[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // GetNamedPropertyDescriptor returns the value and descriptor for a named property
 func (a *ArrayObject) GetNamedPropertyDescriptor(name string) (Value, bool, bool) {
+	if a.execMeta != nil {
+		if v, ok := a.execMeta.get(name); ok {
+			return v, true, true
+		}
+	}
 	if a.properties == nil {
 		return Undefined, false, false
 	}
-	v, ok := a.properties[name]
+	v, ok := a.properties.m[name]
 	if !ok {
 		return Undefined, false, false
 	}
@@ -2468,8 +3800,8 @@ func (a *ArgumentsObject) Length() int {
 
 func (a *ArgumentsObject) Get(index int) Value {
 	// For mapped arguments (sloppy mode), read directly from the register
-	if index >= 0 && index < a.numMapped && a.mappedRegs != nil {
-		return a.mappedRegs[index]
+	if index >= 0 && index < a.numMapped && a.mapped != nil {
+		return a.mappedGet(index)
 	}
 	if index >= 0 && index < len(a.args) {
 		return a.args[index]
@@ -2486,12 +3818,33 @@ func (a *ArgumentsObject) Get(index int) Value {
 
 func (a *ArgumentsObject) Set(index int, value Value) {
 	// For mapped arguments (sloppy mode), write directly to the register
-	if index >= 0 && index < a.numMapped && a.mappedRegs != nil {
-		a.mappedRegs[index] = value
+	if index >= 0 && index < a.numMapped && a.mapped != nil {
+		a.mappedSet(index, value)
 		return
 	}
 	if index < 0 || index >= len(a.args) {
 		return // Arguments object doesn't expand like arrays
+	}
+	a.args[index] = value
+}
+
+// SetIndexed writes value at index, expanding the backing args slice as
+// needed - unlike Set (which is a no-op past the current length), this
+// mirrors how an arguments object behaves as a plain object with numeric
+// keys: `arguments[10] = x` on a 2-argument call creates the property.
+// Mapped (sloppy-mode) arguments still write through to the live parameter
+// register. Shared by op_setprop.go's OpSetProp handling and VM.SetProperty
+// so both stay in sync.
+func (a *ArgumentsObject) SetIndexed(index int, value Value) {
+	if index < 0 {
+		return
+	}
+	if index < a.numMapped && a.mapped != nil {
+		a.mappedSet(index, value)
+		return
+	}
+	for len(a.args) <= index {
+		a.args = append(a.args, Undefined)
 	}
 	a.args[index] = value
 }
@@ -2520,7 +3873,37 @@ func (a *ArgumentsObject) SetSymbolProp(sym *SymbolObject, val Value) {
 	if a.symbolProps == nil {
 		a.symbolProps = make(map[*SymbolObject]Value)
 	}
+	if _, had := a.symbolProps[sym]; !had {
+		a.symOrder = append(a.symOrder, sym)
+	}
 	a.symbolProps[sym] = val
+}
+
+// SetSymbolPropNonEnumerable is SetSymbolProp for a property that is created
+// non-enumerable (the arguments object's own Symbol.iterator).
+func (a *ArgumentsObject) SetSymbolPropNonEnumerable(sym *SymbolObject, val Value) {
+	a.SetSymbolProp(sym, val)
+	if a.symNonEnum == nil {
+		a.symNonEnum = make(map[*SymbolObject]bool)
+	}
+	a.symNonEnum[sym] = true
+}
+
+// SymbolPropAttrs reports a symbol property's attributes.
+func (a *ArgumentsObject) SymbolPropAttrs(sym *SymbolObject) (writable, enumerable, configurable bool) {
+	lock := a.symLocked[sym]
+	return lock < 2, !a.symNonEnum[sym], lock < 1
+}
+
+// OwnSymbolKeys returns the own symbol keys in creation order.
+func (a *ArgumentsObject) OwnSymbolKeys() []*SymbolObject {
+	out := make([]*SymbolObject, 0, len(a.symbolProps))
+	for _, sym := range a.symOrder {
+		if _, ok := a.symbolProps[sym]; ok {
+			out = append(out, sym)
+		}
+	}
+	return out
 }
 
 // HasOwnSymbolProp checks if the arguments object has an own symbol property
@@ -2530,6 +3913,20 @@ func (a *ArgumentsObject) HasOwnSymbolProp(sym *SymbolObject) bool {
 	}
 	_, ok := a.symbolProps[sym]
 	return ok
+}
+
+// DeleteSymbolProp removes a symbol-keyed property (e.g. Symbol.iterator,
+// which is configurable per spec) and reports whether it was present.
+func (a *ArgumentsObject) DeleteSymbolProp(sym *SymbolObject) bool {
+	if a.symbolProps == nil {
+		return false
+	}
+	_, existed := a.symbolProps[sym]
+	if existed && a.symLocked[sym] >= 1 {
+		return false
+	}
+	delete(a.symbolProps, sym)
+	return existed
 }
 
 // SetCallee sets the callee property on the arguments object
@@ -2556,7 +3953,13 @@ func (a *ArgumentsObject) SetNamedProp(name string, val Value) {
 	if a.namedProps == nil {
 		a.namedProps = make(map[string]Value)
 	}
+	if _, had := a.namedProps[name]; !had {
+		a.noteNamedKey(name)
+	}
 	a.namedProps[name] = val
+	if a.deletedProps != nil {
+		delete(a.deletedProps, name)
+	}
 }
 
 // HasNamedProp checks if the arguments object has a named property in overflow storage
@@ -2628,8 +4031,8 @@ func (m *MapObject) Delete(key Value) bool {
 func (m *MapObject) Clear() {
 	m.entries = make(map[mapKey]Value)
 	m.keys = make(map[mapKey]Value)
-	m.order = nil        // Reset insertion order
-	m.tombstones = nil   // Clear tombstones
+	m.order = nil      // Reset insertion order
+	m.tombstones = nil // Clear tombstones
 	m.size = 0
 }
 
@@ -2955,7 +4358,7 @@ func (v Value) GetArity() int {
 // tryBuiltinToString checks for specific built-in object patterns and formats them
 func tryBuiltinToString(obj *PlainObject) string {
 	// Check for Date objects with __timestamp__ property
-	if timestampValue, exists := obj.GetOwn("__timestamp__"); exists && timestampValue.IsNumber() {
+	if timestampValue, exists := obj.GetInternal("__timestamp__"); exists && timestampValue.IsNumber() {
 		return formatDateTimestamp(timestampValue.ToFloat())
 	}
 
@@ -2979,7 +4382,7 @@ func findToStringMethod(obj *PlainObject) Value {
 	for current != nil && depth < 10 { // Prevent infinite loops
 		// Move up the prototype chain
 		protoVal := current.GetPrototype()
-		if !protoVal.IsObject() {
+		if protoVal.Type() != TypeObject {
 			break
 		}
 
@@ -2997,7 +4400,7 @@ func findToStringMethod(obj *PlainObject) Value {
 
 // tryFormatAsDate attempts to format an object as a Date if it has the right structure
 func tryFormatAsDate(obj *PlainObject) string {
-	if timestampValue, exists := obj.GetOwn("__timestamp__"); exists && timestampValue.IsNumber() {
+	if timestampValue, exists := obj.GetInternal("__timestamp__"); exists && timestampValue.IsNumber() {
 		return formatDateTimestamp(timestampValue.ToFloat())
 	}
 	return ""
@@ -3009,4 +4412,49 @@ func formatDateTimestamp(timestamp float64) string {
 	// This should match the format used in date_init.go
 	t := time.UnixMilli(int64(timestamp))
 	return t.Format("Mon Jan 02 2006 15:04:05 GMT-0700 (MST)")
+}
+
+// DeleteSymbolProp removes a symbol-keyed own property from the array
+// object and reports whether the delete succeeded. A symbol with no own
+// property at all trivially succeeds (OrdinaryDelete 10.1.7 step 2: nothing
+// to reject). A symbol-keyed property with no tracked descriptor (a plain
+// `arr[sym] = v` assignment, never touched by Object.defineProperty) is an
+// ordinary configurable property and always comes off; one explicitly
+// defined non-configurable via Object.defineProperty(arr, sym,
+// {configurable: false, ...}) - now representable via symbolPropertyDesc,
+// see ArrayDefineOwnSymbolProperty (array_props.go) - must be left alone and
+// report failure instead, matching OrdinaryDelete's [[Configurable]] check
+// the same way DeleteOwn already does for named properties.
+func (a *ArrayObject) DeleteSymbolProp(sym *SymbolObject) bool {
+	if !a.HasOwnSymbolProp(sym) {
+		return true
+	}
+	if a.symbolPropertyDesc != nil {
+		if desc, ok := a.symbolPropertyDesc[sym]; ok && !desc.Configurable {
+			return false
+		}
+	}
+	if a.symbolProps != nil {
+		delete(a.symbolProps, sym)
+	}
+	if a.symbolGetters != nil {
+		delete(a.symbolGetters, sym)
+	}
+	if a.symbolSetters != nil {
+		delete(a.symbolSetters, sym)
+	}
+	if a.symbolPropertyDesc != nil {
+		delete(a.symbolPropertyDesc, sym)
+	}
+	// Keep symbolPropOrder in sync - a re-added key after deletion gets a
+	// fresh, later creation-order position via noteSymbolPropOrder's own
+	// "not already present" check, matching how deleting then redefining an
+	// ordinary property moves it to the end too.
+	for i, s := range a.symbolPropOrder {
+		if s == sym {
+			a.symbolPropOrder = append(a.symbolPropOrder[:i], a.symbolPropOrder[i+1:]...)
+			break
+		}
+	}
+	return true
 }

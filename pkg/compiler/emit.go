@@ -12,12 +12,28 @@ func (c *Compiler) emitOpCode(op vm.OpCode, line int) {
 	c.chunk.WriteOpCode(op, line)
 }
 
+// markPosition records that, from here on, the given column applies - keyed
+// on the current end of the chunk being emitted, in the chunk's sparse
+// Columns table (#153). Called only where the compiler already tracks the
+// current line (once per line entered during compileNode's traversal, not
+// per emitted instruction), so this stays far sparser than Lines'
+// one-entry-per-byte table while still giving a runtime error's
+// frame-synthesized position something better than a hardcoded column 1 to
+// report.
+func (c *Compiler) markPosition(column int) {
+	c.chunk.MarkColumn(len(c.chunk.Code), column)
+}
+
 func (c *Compiler) emitByte(b byte) {
 	c.chunk.EmitByte(b)
 }
 
 func (c *Compiler) emitUint16(val uint16) {
 	c.chunk.WriteUint16(val)
+}
+
+func (c *Compiler) emitUint32(val uint32) {
+	c.chunk.WriteUint32(val)
 }
 
 func (c *Compiler) emitLoadConstant(dest Register, constIdx uint16, line int) {
@@ -239,6 +255,7 @@ func (c *Compiler) emitCall(dest, funcReg Register, argCount byte, line int) {
 	c.emitByte(byte(dest))
 	c.emitByte(byte(funcReg))
 	c.emitByte(argCount)
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 func (c *Compiler) emitTailCall(dest, funcReg Register, argCount byte, line int) {
@@ -246,6 +263,7 @@ func (c *Compiler) emitTailCall(dest, funcReg Register, argCount byte, line int)
 	c.emitByte(byte(dest))
 	c.emitByte(byte(funcReg))
 	c.emitByte(argCount)
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 func (c *Compiler) emitTailCallMethod(dest, funcReg, thisReg Register, argCount byte, line int) {
@@ -254,6 +272,7 @@ func (c *Compiler) emitTailCallMethod(dest, funcReg, thisReg Register, argCount 
 	c.emitByte(byte(funcReg))
 	c.emitByte(byte(thisReg))
 	c.emitByte(argCount)
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 // emitCallMethod emits OpCallMethod with method call convention (this as implicit first parameter)
@@ -276,6 +295,7 @@ func (c *Compiler) emitCallMethod(dest, funcReg, thisReg Register, argCount byte
 	c.emitByte(byte(funcReg))
 	c.emitByte(byte(thisReg))
 	c.emitByte(argCount)
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 // emitCallFromWithContext emits OpCallFromWithContext for calls inside with blocks
@@ -297,6 +317,7 @@ func (c *Compiler) emitSpreadCall(dest, funcReg, spreadArgReg Register, line int
 	c.emitByte(byte(dest))
 	c.emitByte(byte(funcReg))
 	c.emitByte(byte(spreadArgReg))
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 // emitSpreadCallMethod emits OpSpreadCallMethod for method calls with spread arguments
@@ -306,6 +327,7 @@ func (c *Compiler) emitSpreadCallMethod(dest, funcReg, thisReg, spreadArgReg Reg
 	c.emitByte(byte(funcReg))
 	c.emitByte(byte(thisReg))
 	c.emitByte(byte(spreadArgReg))
+	c.lastCallEnd = len(c.chunk.Code)
 }
 
 // emitNew emits OpNew with constructor register, argument count, and flags
@@ -370,10 +392,12 @@ func (c *Compiler) emitLoadImportMeta(dest Register, line int) {
 // emitDynamicImport emits OpDynamicImport to dynamically import a module at runtime
 // dest: register to store the imported module namespace
 // specifierReg: register containing the module specifier string
-func (c *Compiler) emitDynamicImport(dest Register, specifierReg Register, line int) {
+func (c *Compiler) emitDynamicImport(dest Register, specifierReg Register, optionsReg Register, flags byte, line int) {
 	c.emitOpCode(vm.OpDynamicImport, line)
 	c.emitByte(byte(dest))
 	c.emitByte(byte(specifierReg))
+	c.emitByte(byte(optionsReg))
+	c.emitByte(flags)
 }
 
 // emitGetArguments emits OpGetArguments to create arguments object from current function arguments
@@ -576,6 +600,17 @@ func (c *Compiler) emitSetPrivateField(obj, val Register, nameConstIdx uint16, l
 	c.emitUint16(nameConstIdx)
 }
 
+// emitDefinePrivateField emits OpDefinePrivateField ObjReg, ValueReg, NameConstIdx(Uint16)
+// For ECMAScript private field initialization (PrivateFieldAdd): throws TypeError if
+// the private field already exists on the object (e.g. double construction of the
+// same instance via a base constructor that returns a pre-existing object).
+func (c *Compiler) emitDefinePrivateField(obj, val Register, nameConstIdx uint16, line int) {
+	c.emitOpCode(vm.OpDefinePrivateField, line)
+	c.emitByte(byte(obj))
+	c.emitByte(byte(val))
+	c.emitUint16(nameConstIdx)
+}
+
 // emitSetPrivateMethod emits OpSetPrivateMethod ObjReg, ValueReg, NameConstIdx(Uint16)
 // For ECMAScript private method definition: obj.#method = func (not writable)
 func (c *Compiler) emitSetPrivateMethod(obj, val Register, nameConstIdx uint16, line int) {
@@ -687,6 +722,23 @@ func (c *Compiler) emitGetGlobal(dest Register, globalIdx uint16, line int) {
 	c.emitUint16(globalIdx)
 }
 
+// emitArrayDestructFastCheck emits OpArrayDestructFastCheck: dest = true if src
+// is a plain array with the canonical Symbol.iterator (destructurable by index).
+func (c *Compiler) emitArrayDestructFastCheck(dest Register, src Register, line int) {
+	c.emitOpCode(vm.OpArrayDestructFastCheck, line)
+	c.emitByte(byte(dest))
+	c.emitByte(byte(src))
+}
+
+// emitArrayRawGetInt emits OpArrayRawGetInt: dest = src[idx] by direct array
+// read (undefined if out of range). Only valid after a passing fast check.
+func (c *Compiler) emitArrayRawGetInt(dest Register, src Register, idx int, line int) {
+	c.emitOpCode(vm.OpArrayRawGetInt, line)
+	c.emitByte(byte(dest))
+	c.emitByte(byte(src))
+	c.emitUint16(uint16(idx))
+}
+
 // emitSetGlobal emits OpSetGlobal instruction with direct global index
 func (c *Compiler) emitSetGlobal(globalIdx uint16, src Register, line int) {
 	c.emitOpCode(vm.OpSetGlobal, line)
@@ -699,6 +751,16 @@ func (c *Compiler) emitSetGlobal(globalIdx uint16, src Register, line int) {
 func (c *Compiler) emitSetGlobalInit(globalIdx uint16, src Register, line int) {
 	c.emitOpCode(vm.OpSetGlobalInit, line)
 	c.emitUint16(globalIdx)
+	c.emitByte(byte(src))
+}
+
+// emitDeclareGlobal emits OpDeclareGlobal (flags: vm.DeclareGlobal*); src
+// holds a function declaration's value.
+func (c *Compiler) emitDeclareGlobal(globalIdx uint16, name string, flags byte, src Register, line int) {
+	c.emitOpCode(vm.OpDeclareGlobal, line)
+	c.emitUint16(globalIdx)
+	c.emitUint16(c.chunk.AddConstant(vm.String(name)))
+	c.emitByte(flags)
 	c.emitByte(byte(src))
 }
 
@@ -755,24 +817,24 @@ func (c *Compiler) emitIsNullish(dest, src Register, line int) {
 }
 
 // emitJumpIfNull emits OpJumpIfNull instruction: jump to offset if src === null
-func (c *Compiler) emitJumpIfNull(src Register, offset int16, line int) {
+func (c *Compiler) emitJumpIfNull(src Register, offset int32, line int) {
 	c.emitOpCode(vm.OpJumpIfNull, line)
 	c.emitByte(byte(src))
-	c.emitUint16(uint16(offset))
+	c.emitUint32(uint32(offset))
 }
 
 // emitJumpIfUndefined emits OpJumpIfUndefined instruction: jump to offset if src === undefined
-func (c *Compiler) emitJumpIfUndefined(src Register, offset int16, line int) {
+func (c *Compiler) emitJumpIfUndefined(src Register, offset int32, line int) {
 	c.emitOpCode(vm.OpJumpIfUndefined, line)
 	c.emitByte(byte(src))
-	c.emitUint16(uint16(offset))
+	c.emitUint32(uint32(offset))
 }
 
 // emitJumpIfNullish emits OpJumpIfNullish instruction: jump to offset if src is null or undefined
-func (c *Compiler) emitJumpIfNullish(src Register, offset int16, line int) {
+func (c *Compiler) emitJumpIfNullish(src Register, offset int32, line int) {
 	c.emitOpCode(vm.OpJumpIfNullish, line)
 	c.emitByte(byte(src))
-	c.emitUint16(uint16(offset))
+	c.emitUint32(uint32(offset))
 }
 
 // --- With Statement Support ---
@@ -786,6 +848,30 @@ func (c *Compiler) emitPushWithObject(objReg Register, line int) {
 // emitPopWithObject emits OpPopWithObject instruction
 func (c *Compiler) emitPopWithObject(line int) {
 	c.emitOpCode(vm.OpPopWithObject, line)
+}
+
+// emitTruncateWith emits OpTruncateWith, keeping the current frame's first
+// depth with objects.
+func (c *Compiler) emitTruncateWith(depth int, line int) {
+	c.emitOpCode(vm.OpTruncateWith, line)
+	c.emitByte(byte(depth))
+}
+
+// emitWithTruncate drops the with objects of `with` statements entered since
+// a construct with the given currentFuncWithDepth/currentFuncWithCount
+// snapshot started, at a point control can reach by leaving them abruptly
+// (a loop's break landing, a catch or finally entry). Emits nothing unless a
+// `with` was compiled since the snapshot.
+func (c *Compiler) emitWithTruncate(depth, count int, line int) {
+	if c.currentFuncWithCount > count {
+		c.emitTruncateWith(depth, line)
+	}
+}
+
+// emitPushPrivateEnv emits OpPushPrivateEnv for class brand brandID.
+func (c *Compiler) emitPushPrivateEnv(brandID int, line int) {
+	c.emitOpCode(vm.OpPushPrivateEnv, line)
+	c.emitUint16(uint16(brandID))
 }
 
 // emitGetWithProperty emits OpGetWithProperty instruction
@@ -882,6 +968,22 @@ func (c *Compiler) emitCloseUpvalue(reg Register, line int) {
 	c.emitByte(byte(reg))
 }
 
+// emitCloseUpvalueSpill emits OpCloseUpvalueSpill(16) to close any open upvalue
+// pointing at a spill slot. Spill-slot counterpart to emitCloseUpvalue, needed
+// for per-iteration bindings that live in a spill slot instead of a register -
+// e.g. a class declared inside a loop body, whose name binding is always
+// spill-based (#128). Uses 8-bit opcode for indices 0-255, 16-bit for larger.
+func (c *Compiler) emitCloseUpvalueSpill(spillIdx uint16, line int) {
+	if spillIdx <= 255 {
+		c.emitOpCode(vm.OpCloseUpvalueSpill, line)
+		c.emitByte(byte(spillIdx))
+	} else {
+		c.emitOpCode(vm.OpCloseUpvalueSpill16, line)
+		c.emitByte(byte(spillIdx >> 8))   // High byte
+		c.emitByte(byte(spillIdx & 0xFF)) // Low byte
+	}
+}
+
 // emitIteratorCleanupAbrupt emits OpIteratorCleanupAbrupt for exception-triggered iterator cleanup.
 // Per ECMAScript spec, when an exception propagates out of a for-of loop, iterator.return()
 // must be called with error suppression - any errors from getting/calling return are ignored.
@@ -899,122 +1001,95 @@ func (c *Compiler) emitIteratorCleanupAbruptIfNotDone(iteratorReg Register, done
 	c.emitByte(byte(doneReg))
 }
 
-// emitTDZError emits code to throw a ReferenceError for accessing a variable
-// before it is initialized (Temporal Dead Zone violation in default parameters)
-func (c *Compiler) emitTDZError(hint Register, varName string, line int) {
-	// Allocate registers for function and result
-	funcReg := c.regAlloc.Alloc()
+// emitThrowNewError emits `throw new <ctorName>(msg)` for a global error
+// constructor. OpCall reads its argument from funcReg+1, so the callee and the
+// argument are allocated as one contiguous pair: writing to funcReg+1 without
+// reserving it left the frame one register short (the VM then indexed past the
+// register file) and could alias whatever local happened to live there.
+func (c *Compiler) emitThrowNewError(ctorName, msg string, line int) {
+	funcReg := c.regAlloc.AllocContiguous(2)
+	argReg := funcReg + 1
 	resultReg := c.regAlloc.Alloc()
 
-	// Load ReferenceError constructor
-	refErrorGlobalIdx := c.GetOrAssignGlobalIndex("ReferenceError")
-	c.emitGetGlobal(funcReg, refErrorGlobalIdx, line)
+	ctorGlobalIdx := c.GetOrAssignGlobalIndex(ctorName)
+	c.emitGetGlobal(funcReg, ctorGlobalIdx, line)
 
-	// Load error message - OpCall expects args at funcReg+1, so load directly there
-	msg := fmt.Sprintf("Cannot access '%s' before initialization", varName)
 	msgConstIdx := c.chunk.AddConstant(vm.String(msg))
-	argReg := funcReg + 1
 	c.emitLoadConstant(argReg, msgConstIdx, line)
 
-	// Call ReferenceError constructor
 	c.emitCall(resultReg, funcReg, 1, line)
 
-	// Throw the error
 	c.emitOpCode(vm.OpThrow, line)
 	c.emitByte(byte(resultReg))
 
-	// Free temporary registers
-	c.regAlloc.Free(funcReg)
 	c.regAlloc.Free(resultReg)
+	c.regAlloc.Free(argReg)
+	c.regAlloc.Free(funcReg)
+}
+
+// emitTDZError emits code to throw a ReferenceError for accessing a variable
+// before it is initialized (Temporal Dead Zone violation in default parameters)
+func (c *Compiler) emitTDZError(hint Register, varName string, line int) {
+	c.emitThrowNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", varName), line)
 }
 
 // emitStrictUnresolvableReferenceError emits code to throw a ReferenceError for assigning
 // to an undeclared variable in strict mode.
 // ECMAScript spec: In strict mode, assignment to undeclared variable is a ReferenceError.
 func (c *Compiler) emitStrictUnresolvableReferenceError(varName string, line int) {
-	// Allocate registers for function and result
-	funcReg := c.regAlloc.Alloc()
-	resultReg := c.regAlloc.Alloc()
+	c.emitThrowNewError("ReferenceError", fmt.Sprintf("%s is not defined", varName), line)
+}
 
-	// Load ReferenceError constructor
-	refErrorGlobalIdx := c.GetOrAssignGlobalIndex("ReferenceError")
-	c.emitGetGlobal(funcReg, refErrorGlobalIdx, line)
+// emitGlobalHasBinding sets dest to `name in globalThis`: the HasBinding test
+// of the global object environment record (ES 9.1.1.2.1).
+func (c *Compiler) emitGlobalHasBinding(dest Register, name string, line int) {
+	gReg := c.regAlloc.Alloc()
+	nReg := c.regAlloc.Alloc()
+	c.emitGetGlobal(gReg, c.GetOrAssignGlobalIndex("globalThis"), line)
+	c.emitLoadNewConstant(nReg, vm.String(name), line)
+	c.emitIn(dest, nReg, gReg, line)
+	c.regAlloc.Free(nReg)
+	c.regAlloc.Free(gReg)
+}
 
-	// Load error message - OpCall expects args at funcReg+1, so load directly there
-	msg := fmt.Sprintf("%s is not defined", varName)
-	msgConstIdx := c.chunk.AddConstant(vm.String(msg))
-	argReg := funcReg + 1
-	c.emitLoadConstant(argReg, msgConstIdx, line)
-
-	// Call ReferenceError constructor
-	c.emitCall(resultReg, funcReg, 1, line)
-
-	// Throw the error
-	c.emitOpCode(vm.OpThrow, line)
-	c.emitByte(byte(resultReg))
-
-	// Free temporary registers
-	c.regAlloc.Free(funcReg)
-	c.regAlloc.Free(resultReg)
+// emitStrictCheckedSetGlobal stores to a global whose binding wasn't known when
+// this code was compiled (a strict-mode assignment to an otherwise unresolved
+// name). PutValue on an object environment record (ES 9.1.1.2.5
+// SetMutableBinding) does a HasProperty on the global object and, in strict
+// code, throws ReferenceError if the binding is gone - e.g. a getter that
+// deleted its own property while the RHS was being computed. preHas, when not
+// nilRegister, holds the result of the same test taken before the RHS ran: a
+// reference that was unresolvable then stays unresolvable, even if the RHS
+// went on to create the global (`undeclared = (this.undeclared = 5)`).
+func (c *Compiler) emitStrictCheckedSetGlobal(name string, globalIdx uint16, valueReg, preHas Register, line int) {
+	hasReg := c.regAlloc.Alloc()
+	c.emitGlobalHasBinding(hasReg, name, line)
+	var toThrow []int
+	if preHas != nilRegister {
+		toThrow = append(toThrow, c.emitPlaceholderJump(vm.OpJumpIfFalse, preHas, line))
+	}
+	toThrow = append(toThrow, c.emitPlaceholderJump(vm.OpJumpIfFalse, hasReg, line))
+	c.emitSetGlobal(globalIdx, valueReg, line)
+	toEnd := c.emitPlaceholderJump(vm.OpJump, 0, line)
+	for _, j := range toThrow {
+		c.patchJump(j)
+	}
+	c.emitStrictUnresolvableReferenceError(name, line)
+	c.patchJump(toEnd)
+	c.regAlloc.Free(hasReg)
 }
 
 // emitStrictUndeclaredAssignmentError emits code to throw a ReferenceError for assigning to
 // an undeclared variable in strict mode.
 // ECMAScript spec 8.7.2: In strict mode, assignment to unresolvable reference throws ReferenceError.
 func (c *Compiler) emitStrictUndeclaredAssignmentError(varName string, line int) {
-	// Allocate registers for function and result
-	funcReg := c.regAlloc.Alloc()
-	resultReg := c.regAlloc.Alloc()
-
-	// Load ReferenceError constructor
-	refErrorGlobalIdx := c.GetOrAssignGlobalIndex("ReferenceError")
-	c.emitGetGlobal(funcReg, refErrorGlobalIdx, line)
-
-	// Load error message - OpCall expects args at funcReg+1, so load directly there
-	msg := fmt.Sprintf("%s is not defined", varName)
-	msgConstIdx := c.chunk.AddConstant(vm.String(msg))
-	argReg := funcReg + 1
-	c.emitLoadConstant(argReg, msgConstIdx, line)
-
-	// Call ReferenceError constructor
-	c.emitCall(resultReg, funcReg, 1, line)
-
-	// Throw the error
-	c.emitOpCode(vm.OpThrow, line)
-	c.emitByte(byte(resultReg))
-
-	// Free temporary registers
-	c.regAlloc.Free(funcReg)
-	c.regAlloc.Free(resultReg)
+	c.emitThrowNewError("ReferenceError", fmt.Sprintf("%s is not defined", varName), line)
 }
 
 // emitConstAssignmentError emits code to throw a TypeError for assigning to a const variable.
 // ECMAScript spec: Assignment to const is a TypeError.
 func (c *Compiler) emitConstAssignmentError(varName string, line int) {
-	// Allocate registers for function and result
-	funcReg := c.regAlloc.Alloc()
-	resultReg := c.regAlloc.Alloc()
-
-	// Load TypeError constructor
-	typeErrorGlobalIdx := c.GetOrAssignGlobalIndex("TypeError")
-	c.emitGetGlobal(funcReg, typeErrorGlobalIdx, line)
-
-	// Load error message - OpCall expects args at funcReg+1, so load directly there
-	msg := fmt.Sprintf("Assignment to constant variable '%s'", varName)
-	msgConstIdx := c.chunk.AddConstant(vm.String(msg))
-	argReg := funcReg + 1
-	c.emitLoadConstant(argReg, msgConstIdx, line)
-
-	// Call TypeError constructor
-	c.emitCall(resultReg, funcReg, 1, line)
-
-	// Throw the error
-	c.emitOpCode(vm.OpThrow, line)
-	c.emitByte(byte(resultReg))
-
-	// Free temporary registers
-	c.regAlloc.Free(funcReg)
-	c.regAlloc.Free(resultReg)
+	c.emitThrowNewError("TypeError", fmt.Sprintf("Assignment to constant variable '%s'", varName), line)
 }
 
 // emitMakeRegExp emits OpMakeRegExp to create a new RegExp object from pattern and flags constants.

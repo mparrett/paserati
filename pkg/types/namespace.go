@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -26,6 +27,10 @@ type NamespaceType struct {
 	// Declare is true if this namespace was introduced by `declare namespace ...`
 	// (no runtime emission, type-level only).
 	Declare bool
+	// Instantiated is true when some declaration of the namespace has a runtime
+	// value (anything but interfaces, type aliases and non-instantiated nested
+	// namespaces). A namespace without one cannot be used as a value (TS2708).
+	Instantiated bool
 }
 
 // NewNamespaceType creates an empty namespace type.
@@ -42,11 +47,16 @@ func (n *NamespaceType) typeNode() {}
 func (n *NamespaceType) String() string {
 	parts := []string{}
 	if n.ValueShape != nil {
-		for k := range n.ValueShape.Properties {
+		for _, k := range SortedPropertyNames(n.ValueShape.Props()) {
 			parts = append(parts, k)
 		}
 	}
+	typeNames := make([]string, 0, len(n.TypeMembers))
 	for k := range n.TypeMembers {
+		typeNames = append(typeNames, k)
+	}
+	sort.Strings(typeNames)
+	for _, k := range typeNames {
 		parts = append(parts, "type "+k)
 	}
 	return fmt.Sprintf("namespace %s { %s }", n.Name, strings.Join(parts, "; "))
@@ -69,7 +79,7 @@ func (n *NamespaceType) LookupTypeMember(name string) Type {
 		return t
 	}
 	if n.ValueShape != nil {
-		if t, ok := n.ValueShape.Properties[name]; ok {
+		if t, ok := n.ValueShape.Props()[name]; ok {
 			// For classes/enums stored as values, return their instance/value type.
 			if cls, isClass := t.(*ClassType); isClass {
 				return cls.InstanceType
@@ -80,4 +90,20 @@ func (n *NamespaceType) LookupTypeMember(name string) Type {
 		}
 	}
 	return nil
+}
+
+// ExportPair is a module export whose name means one thing as a value and
+// another as a type: zod's `export interface $ZodType<O, I, Internals>` with
+// `export declare const $ZodType: $constructor<$ZodType>`. An importer binds
+// Value on the value side and Type on the type side.
+type ExportPair struct {
+	Value Type
+	Type  Type
+}
+
+func (p *ExportPair) typeNode()      {}
+func (p *ExportPair) String() string { return p.Value.String() }
+func (p *ExportPair) Equals(other Type) bool {
+	o, ok := other.(*ExportPair)
+	return ok && (p == o || p.Value.Equals(o.Value) && p.Type.Equals(o.Type))
 }

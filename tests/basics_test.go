@@ -29,19 +29,19 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "LiteralFalse", input: "false;", expect: "false"},
 		{name: "LiteralNull", input: "null;", expect: "null"},
 		{name: "LiteralUndefinedLet", input: "let u; u;", expect: "undefined"},
-		{name: "LiteralUndefinedReturn", input: "return;", expect: "undefined"}, // Implicit undefined return
+		{name: "LiteralUndefinedReturn", input: "(function () { return; })();", expect: "undefined"}, // Implicit undefined return
 
 		// Prefix
 		{name: "PrefixMinusNum", input: "-15;", expect: "-15"},
 		{name: "PrefixMinusZero", input: "-0;", expect: "0"}, // JS: String(-0) === "0"
 		{name: "PrefixNotTrue", input: "!true;", expect: "false"},
 		{name: "PrefixNotFalse", input: "!false;", expect: "true"},
-		{name: "PrefixNotNull", input: "!null;", expect: "true"},
-		{name: "PrefixNotUndefined", input: "let u; !u;", expect: "true"}, // Need VM/Value check for undefined truthiness
-		{name: "PrefixNotZero", input: "!0;", expect: "true"},             // number 0 is falsey
-		{name: "PrefixNotNum", input: "!12;", expect: "false"},            // other numbers truthy
-		{name: "PrefixNotEMPTYStr", input: `!"";`, expect: "true"},        // empty string falsey
-		{name: "PrefixNotStr", input: `!"a";`, expect: "false"},           // non-empty string truthy
+		{name: "PrefixNotNull", input: "let v = null; !v;", expect: "true"},
+		{name: "PrefixNotUndefined", input: "let u; !u;", expect: "true"},     // Need VM/Value check for undefined truthiness
+		{name: "PrefixNotZero", input: "!0;", expect: "true"},                 // number 0 is falsey
+		{name: "PrefixNotNum", input: "let v = 12; !v;", expect: "false"},     // other numbers truthy
+		{name: "PrefixNotEMPTYStr", input: `let v = ""; !v;`, expect: "true"}, // empty string falsey
+		{name: "PrefixNotStr", input: `let v = "a"; !v;`, expect: "false"},    // non-empty string truthy
 
 		// Infix Arithmetic
 		{name: "InfixAddNum", input: "5 + 10;", expect: "15"},
@@ -51,7 +51,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "InfixAddStr", input: `"f" + "oo";`, expect: "foo"},
 		{name: "InfixDivZero", input: "1 / 0;", expect: "Infinity"}, // JS: 1/0 === Infinity
 		{name: "InfixAddMismatch", input: `1 + "a";`, expect: "1a"},
-		{name: "InfixSubMismatch", input: `"a" - 1;`, expect: "NaN"}, // JS: "a" - 1 === NaN (type coercion)
+		{name: "InfixSubMismatch", input: `("a" as any) - 1;`, expect: "NaN"}, // JS: "a" - 1 === NaN (type coercion; tsc rejects the bare string operand)
 
 		// Infix Comparison
 		{name: "InfixLT_T", input: "5 < 10;", expect: "true"},
@@ -73,7 +73,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "InfixEqStr_T", input: `"a" == "a";`, expect: "true"},
 		{name: "InfixEqStr_F", input: `let x = "a"; let y = "b"; x == y;`, expect: "false"},
 		{name: "InfixEqBool_T", input: "true == true;", expect: "true"},
-		{name: "InfixEqBool_F", input: "let x = true; let y = false; x == y;", expect: "false"},
+		{name: "InfixEqBool_F", input: "let x: any = true; let y: any = false; x == y;", expect: "false"},
 		{name: "InfixEqNull_T", input: "null == null;", expect: "true"},
 		{name: "InfixEqNull_F", input: "let x = null; let y = false; x == y;", expect: "false"},
 		{name: "InfixEqMixType", input: `let x: any = 10; let y: any = "10"; x == y;`, expect: "true"}, // JS: 10 == "10" is true (type coercion)
@@ -82,7 +82,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "InfixNeqStr_F", input: `"a" != "a";`, expect: "false"},
 		{name: "InfixNeqStr_T", input: `let x = "a"; let y = "b"; x != y;`, expect: "true"},
 		{name: "InfixNeqBool_F", input: "true != true;", expect: "false"},
-		{name: "InfixNeqBool_T", input: "let x = true; let y = false; x != y;", expect: "true"},
+		{name: "InfixNeqBool_T", input: "let x: any = true; let y: any = false; x != y;", expect: "true"},
 		{name: "InfixNeqNull_F", input: "null != null;", expect: "false"},
 		{name: "InfixNeqNull_T", input: "let x = null; let y = false; x != y;", expect: "true"},
 		{name: "InfixNeqMixType", input: `let x: any = 10; let y: any = "10"; x != y;`, expect: "false"}, // JS: 10 != "10" is false (type coercion)
@@ -93,7 +93,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "StrictEqStr_T", input: `"a" === "a";`, expect: "true"},
 		{name: "StrictEqStr_F", input: `let x = "a"; let y = "b"; x === y;`, expect: "false"},
 		{name: "StrictEqBool_T", input: "true === true;", expect: "true"},
-		{name: "StrictEqBool_F", input: "let x = true; let y = false; x === y;", expect: "false"},
+		{name: "StrictEqBool_F", input: "let x: any = true; let y: any = false; x === y;", expect: "false"},
 		{name: "StrictEqNull_T", input: "null === null;", expect: "true"},
 		{name: "StrictEqNull_F", input: "let x = null; let y = false; x === y;", expect: "false"},
 		{name: "StrictEqMixType", input: `let x: any = 10; let y: any = "10"; x === y;`, expect: "false"},
@@ -102,7 +102,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "StrictNeqStr_F", input: `"a" !== "a";`, expect: "false"},
 		{name: "StrictNeqStr_T", input: `let x = "a"; let y = "b"; x !== y;`, expect: "true"},
 		{name: "StrictNeqBool_F", input: "true !== true;", expect: "false"},
-		{name: "StrictNeqBool_T", input: "let x = true; let y = false; x !== y;", expect: "true"},
+		{name: "StrictNeqBool_T", input: "let x: any = true; let y: any = false; x !== y;", expect: "true"},
 		{name: "StrictNeqNull_F", input: "null !== null;", expect: "false"},
 		{name: "StrictNeqNull_T", input: "let x = null; let y = false; x !== y;", expect: "true"},
 		{name: "StrictNeqMixType", input: `let x: any = 10; let y: any = "10"; x !== y;`, expect: "true"},
@@ -127,15 +127,15 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{name: "Logical OR True R", input: "false || true;", expect: "true"},
 		{name: "Logical OR False", input: "false || false;", expect: "false"},
 		{name: "Logical OR ShortCircuit", input: "true || (1/0);", expect: "true"}, // Should not divide by zero
-		{name: "Logical OR Truthy Value L", input: `"a" || false;`, expect: "a"},
+		{name: "Logical OR Truthy Value L", input: `let v = "a"; v || false;`, expect: "a"},
 		{name: "Logical OR Truthy Value R", input: `false || "b";`, expect: "b"},
 		{name: "Logical OR Falsey Values", input: `0 || "";`, expect: ""}, // Returns last falsey
 
 		{name: "Logical AND True", input: "true && true;", expect: "true"},
 		{name: "Logical AND False L", input: "false && true;", expect: "false"},
 		{name: "Logical AND False R", input: "true && false;", expect: "false"},
-		{name: "Logical AND ShortCircuit", input: "false && (1/0);", expect: "false"}, // Should not divide by zero
-		{name: "Logical AND Truthy Values", input: `"a" && 1;`, expect: "1"},          // Returns last truthy
+		{name: "Logical AND ShortCircuit", input: "false && (1/0);", expect: "false"},   // Should not divide by zero
+		{name: "Logical AND Truthy Values", input: `let v = "a"; v && 1;`, expect: "1"}, // Returns last truthy
 		{name: "Logical AND Falsey Value L", input: `0 && true;`, expect: "0"},
 		{name: "Logical AND Falsey Value R", input: `true && "";`, expect: ""},
 
@@ -295,7 +295,7 @@ func TestOperatorsAndLiterals(t *testing.T) {
 		{
 			name:               "ConstReassignError",
 			input:              "const x = 10; x = 20;",
-			expect:             "cannot assign to constant variable 'x'",
+			expect:             "Cannot assign to 'x' because it is a constant.",
 			expectCompileError: true,
 		},
 

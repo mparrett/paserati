@@ -5,35 +5,109 @@ import (
 
 	"github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/parser"
-	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
 )
 
 // compileNestedPatternDeclaration handles nested pattern variable declarations
-func (c *Compiler) compileNestedPatternDeclaration(target parser.Expression, valueReg Register, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileNestedPatternDeclaration(target parser.Expression, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
 	switch targetNode := target.(type) {
 	case *parser.ArrayLiteral:
 		// Convert to ArrayDestructuringDeclaration and compile
-		return c.compileNestedArrayDeclaration(targetNode, valueReg, isConst, line)
+		return c.compileNestedArrayDeclaration(targetNode, valueReg, isConst, isVar, line)
 	case *parser.ObjectLiteral:
 		// Convert to ObjectDestructuringDeclaration and compile
-		return c.compileNestedObjectDeclaration(targetNode, valueReg, isConst, line)
+		return c.compileNestedObjectDeclaration(targetNode, valueReg, isConst, isVar, line)
 	case *parser.ArrayParameterPattern:
 		// Handle ArrayParameterPattern from transformed function parameters
-		return c.compileNestedArrayParameterPattern(targetNode, valueReg, isConst, line)
+		return c.compileNestedArrayParameterPattern(targetNode, valueReg, isConst, isVar, line)
 	case *parser.ObjectParameterPattern:
 		// Handle ObjectParameterPattern from transformed function parameters
-		return c.compileNestedObjectParameterPattern(targetNode, valueReg, isConst, line)
+		return c.compileNestedObjectParameterPattern(targetNode, valueReg, isConst, isVar, line)
 	case *parser.UndefinedLiteral:
 		// Elision in destructuring - no code to generate, just skip this element
 		return nil
+	case *parser.ObjectDestructuringAssignment:
+		// A nested pattern target that itself carries a default value, e.g.
+		// `{z: {} = 42}` or (one level deeper) `{x: {y: {z: {} = 42}}}`.
+		// This shape reaches here - rather than an ObjectLiteral wrapped in
+		// a plain *parser.AssignmentExpression, which compileNestedObjectDeclaration
+		// and compileNestedArrayDeclaration already know how to split into
+		// Target/Default - because the parser's parseAssignmentExpression
+		// special-cases an ObjectLiteral/ArrayLiteral on the left of `=` into
+		// a full ObjectDestructuringAssignment/ArrayDestructuringAssignment
+		// node (built for a *standalone* destructuring-assignment expression
+		// like `({a} = obj)`), even when that `pattern = default` appears
+		// nested inside another pattern instead. Its Properties/RestProperty
+		// are already the same shape a declaration uses, so resolve the
+		// default here (the same "undefined -> evaluate default" check every
+		// other nested-pattern default gets) and bind the rest exactly like
+		// an ObjectParameterPattern already does just above.
+		resolvedReg, err := c.resolveNestedPatternDefault(valueReg, targetNode.Value, line)
+		if err != nil {
+			return err
+		}
+		declaration := &parser.ObjectDestructuringDeclaration{
+			Token:        targetNode.Token,
+			IsConst:      isConst,
+			Properties:   targetNode.Properties,
+			RestProperty: targetNode.RestProperty,
+			Value:        nil, // We already have the value in resolvedReg
+		}
+		return c.compileObjectDestructuringDeclarationWithValueReg(declaration, isVar, resolvedReg, line)
+	case *parser.ArrayDestructuringAssignment:
+		// Array-literal analog of the ObjectDestructuringAssignment case
+		// above - e.g. a nested object property whose own value is an array
+		// pattern carrying a default, such as `{a: {b: [x, y] = [1, 2]}}`'s
+		// inner `[x, y] = [1, 2]` (one level down from the object property
+		// `b`, reached via ObjectLiteral's generic property-value parsing,
+		// same mechanism as the object case above).
+		resolvedReg, err := c.resolveNestedPatternDefault(valueReg, targetNode.Value, line)
+		if err != nil {
+			return err
+		}
+		declaration := &parser.ArrayDestructuringDeclaration{
+			Token:    targetNode.Token,
+			IsConst:  isConst,
+			Elements: targetNode.Elements,
+			Value:    nil, // We already have the value in resolvedReg
+		}
+		return c.compileArrayDestructuringIteratorPath(declaration, isVar, resolvedReg, line)
 	default:
 		return NewCompileError(target, fmt.Sprintf("unsupported nested pattern type: %T", target))
 	}
 }
 
+// resolveNestedPatternDefault implements `valueReg !== undefined ? valueReg :
+// defaultExpr`, returning a register holding the result. If defaultExpr is
+// nil, valueReg is returned unchanged - no code is emitted. Mirrors the
+// value/default resolution compileConditionalAssignmentForDeclaration does
+// for a DestructuringProperty/DestructuringElement's own Default field,
+// reused here for a nested pattern-with-default that arrives as a single
+// combined node (ObjectDestructuringAssignment/ArrayDestructuringAssignment)
+// instead of a separately-tracked Default.
+func (c *Compiler) resolveNestedPatternDefault(valueReg Register, defaultExpr parser.Expression, line int) (Register, errors.PaseratiError) {
+	if defaultExpr == nil {
+		return valueReg, nil
+	}
+
+	resultReg := c.regAlloc.Alloc()
+
+	jumpToDefault := c.emitPlaceholderJump(vm.OpJumpIfUndefined, valueReg, line)
+	c.emitMove(resultReg, valueReg, line)
+	jumpPastDefault := c.emitPlaceholderJump(vm.OpJump, 0, line)
+
+	c.patchJump(jumpToDefault)
+	if _, err := c.compileNode(defaultExpr, resultReg); err != nil {
+		c.patchJump(jumpPastDefault)
+		return BadRegister, err
+	}
+
+	c.patchJump(jumpPastDefault)
+	return resultReg, nil
+}
+
 // compileNestedArrayDeclaration handles nested array pattern declarations
-func (c *Compiler) compileNestedArrayDeclaration(arrayTarget *parser.ArrayLiteral, valueReg Register, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileNestedArrayDeclaration(arrayTarget *parser.ArrayLiteral, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// Convert ArrayLiteral to ArrayDestructuringDeclaration format
 	declaration := &parser.ArrayDestructuringDeclaration{
 		Token:   arrayTarget.Token,
@@ -77,11 +151,11 @@ func (c *Compiler) compileNestedArrayDeclaration(arrayTarget *parser.ArrayLitera
 	}
 
 	// Use iterator protocol for nested destructuring (handles arrays and iterables)
-	return c.compileArrayDestructuringIteratorPath(declaration, valueReg, line)
+	return c.compileArrayDestructuringIteratorPath(declaration, isVar, valueReg, line)
 }
 
 // compileNestedObjectDeclaration handles nested object pattern declarations
-func (c *Compiler) compileNestedObjectDeclaration(objectTarget *parser.ObjectLiteral, valueReg Register, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileNestedObjectDeclaration(objectTarget *parser.ObjectLiteral, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// Convert ObjectLiteral to ObjectDestructuringDeclaration format
 	declaration := &parser.ObjectDestructuringDeclaration{
 		Token:   objectTarget.Token,
@@ -91,10 +165,27 @@ func (c *Compiler) compileNestedObjectDeclaration(objectTarget *parser.ObjectLit
 
 	// Convert properties to destructuring properties
 	for _, prop := range objectTarget.Properties {
-		// Key can be identifier, number, or bigint (for array destructuring as object)
+		// A rest element inside a nested object pattern (`{a: {b, ...rr}}`).
+		// The parser stores it as a SpreadElement in Key with a nil Value - the
+		// nested pattern is a raw ObjectLiteral, so it has no RestProperty field
+		// of its own the way a top-level ObjectDestructuringDeclaration does.
+		// Route it to the synthesized declaration's RestProperty, where the
+		// existing top-level rest lowering picks it up.
+		if spread, ok := prop.Key.(*parser.SpreadElement); ok {
+			declaration.RestProperty = &parser.DestructuringElement{
+				Target: spread.Argument,
+				IsRest: true,
+			}
+			continue
+		}
+
+		// Key can be identifier, number, bigint, or a computed property name.
 		var keyIdent *parser.Identifier
+		var keyExpr parser.Expression
 		if ident, ok := prop.Key.(*parser.Identifier); ok {
 			keyIdent = ident
+		} else if computed, ok := prop.Key.(*parser.ComputedPropertyName); ok {
+			keyExpr = computed
 		} else if numLit, ok := prop.Key.(*parser.NumberLiteral); ok {
 			// Convert number to identifier for destructuring property
 			keyIdent = &parser.Identifier{Token: numLit.Token, Value: numLit.Token.Literal}
@@ -115,6 +206,21 @@ func (c *Compiler) compileNestedObjectDeclaration(objectTarget *parser.ObjectLit
 		// 4. {name: localVar = defaultVal} - explicit target with default
 		// 5. {name: [a, b]} - nested pattern target
 		// 6. {name: {x, y}} - nested pattern target
+
+		if keyExpr != nil {
+			// Computed key: never shorthand, so the property's value is always
+			// the explicit target (possibly with a default).
+			if assignExpr, ok := prop.Value.(*parser.AssignmentExpression); ok && assignExpr.Operator == "=" {
+				declaration.Properties = append(declaration.Properties, &parser.DestructuringProperty{
+					Key: keyExpr, Target: assignExpr.Left, Default: assignExpr.Value,
+				})
+			} else {
+				declaration.Properties = append(declaration.Properties, &parser.DestructuringProperty{
+					Key: keyExpr, Target: prop.Value,
+				})
+			}
+			continue
+		}
 
 		if valueIdent, ok := prop.Value.(*parser.Identifier); ok && valueIdent.Value == keyIdent.Value {
 			// Pattern 1: Shorthand without default {name}
@@ -147,11 +253,11 @@ func (c *Compiler) compileNestedObjectDeclaration(objectTarget *parser.ObjectLit
 	}
 
 	// Reuse existing compilation logic but with direct value register
-	return c.compileObjectDestructuringDeclarationWithValueReg(declaration, valueReg, line)
+	return c.compileObjectDestructuringDeclarationWithValueReg(declaration, isVar, valueReg, line)
 }
 
 // compileArrayDestructuringDeclarationWithValueReg compiles array destructuring declarations using an existing value register
-func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser.ArrayDestructuringDeclaration, valueReg Register, line int) errors.PaseratiError {
+func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser.ArrayDestructuringDeclaration, isVar bool, valueReg Register, line int) errors.PaseratiError {
 	// ECMAScript compliance: Throw TypeError if destructuring null or undefined
 	// This is required at runtime even if type checker catches it at compile time
 	c.emitDestructuringNullCheck(valueReg, line)
@@ -265,7 +371,7 @@ func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser
 				c.patchJump(jumpPastDefault)
 
 				// Now define the variable with the computed value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, resultReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, resultReg, line)
 				if err != nil {
 					c.regAlloc.Free(resultReg)
 					c.regAlloc.Free(extractedReg)
@@ -275,7 +381,7 @@ func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser
 				c.regAlloc.Free(resultReg)
 			} else {
 				// Define variable with extracted value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, extractedReg, line)
+				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, isVar, extractedReg, line)
 				if err != nil {
 					c.regAlloc.Free(extractedReg)
 					return err
@@ -285,14 +391,14 @@ func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser
 			// Nested pattern target (ArrayLiteral or ObjectLiteral)
 			if element.Default != nil {
 				// Handle conditional assignment for nested patterns
-				err := c.compileConditionalAssignmentForDeclaration(element.Target, extractedReg, element.Default, node.IsConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(element.Target, extractedReg, element.Default, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(extractedReg)
 					return err
 				}
 			} else {
 				// Direct nested pattern assignment using recursive compilation
-				err := c.compileNestedPatternDeclaration(element.Target, extractedReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(element.Target, extractedReg, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(extractedReg)
 					return err
@@ -308,7 +414,7 @@ func (c *Compiler) compileArrayDestructuringDeclarationWithValueReg(node *parser
 }
 
 // compileObjectDestructuringDeclarationWithValueReg compiles object destructuring declarations using an existing value register
-func (c *Compiler) compileObjectDestructuringDeclarationWithValueReg(node *parser.ObjectDestructuringDeclaration, valueReg Register, line int) errors.PaseratiError {
+func (c *Compiler) compileObjectDestructuringDeclarationWithValueReg(node *parser.ObjectDestructuringDeclaration, isVar bool, valueReg Register, line int) errors.PaseratiError {
 	// ECMAScript compliance: Throw TypeError if destructuring null or undefined
 	// This is required at runtime even if type checker catches it at compile time
 	c.emitDestructuringNullCheck(valueReg, line)
@@ -382,47 +488,26 @@ func (c *Compiler) compileObjectDestructuringDeclarationWithValueReg(node *parse
 
 		// Handle assignment based on target type (identifier vs nested pattern)
 		if ident, ok := prop.Target.(*parser.Identifier); ok {
-			// Simple identifier target
-			if prop.Default != nil {
-				// First, define the variable to reserve the name and get the target register
-				err := c.defineDestructuredVariable(ident.Value, node.IsConst, types.Any, line)
-				if err != nil {
-					c.regAlloc.Free(extractedReg)
-					return err
-				}
-
-				// Get the target identifier for conditional assignment
-				targetIdent := &parser.Identifier{
-					Token: ident.Token,
-					Value: ident.Value,
-				}
-
-				// Use conditional assignment: target = extractedReg !== undefined ? extractedReg : defaultExpr
-				err = c.compileConditionalAssignment(targetIdent, extractedReg, prop.Default, line)
-				if err != nil {
-					c.regAlloc.Free(extractedReg)
-					return err
-				}
-			} else {
-				// Define variable with extracted value
-				err := c.defineDestructuredVariableWithValue(ident.Value, node.IsConst, extractedReg, line)
-				if err != nil {
-					c.regAlloc.Free(extractedReg)
-					return err
-				}
+			// Simple identifier target. Compute default first so const
+			// bindings (pre-declared via DefineConstTDZ) are initialized
+			// rather than assigned after the fact.
+			err := c.defineIdentWithOptionalDefault(ident.Value, node.IsConst, isVar, extractedReg, prop.Default, line)
+			if err != nil {
+				c.regAlloc.Free(extractedReg)
+				return err
 			}
 		} else {
 			// Nested pattern target (ArrayLiteral or ObjectLiteral)
 			if prop.Default != nil {
 				// Handle conditional assignment for nested patterns
-				err := c.compileConditionalAssignmentForDeclaration(prop.Target, extractedReg, prop.Default, node.IsConst, line)
+				err := c.compileConditionalAssignmentForDeclaration(prop.Target, extractedReg, prop.Default, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(extractedReg)
 					return err
 				}
 			} else {
 				// Direct nested pattern assignment using recursive compilation
-				err := c.compileNestedPatternDeclaration(prop.Target, extractedReg, node.IsConst, line)
+				err := c.compileNestedPatternDeclaration(prop.Target, extractedReg, node.IsConst, isVar, line)
 				if err != nil {
 					c.regAlloc.Free(extractedReg)
 					return err
@@ -438,7 +523,7 @@ func (c *Compiler) compileObjectDestructuringDeclarationWithValueReg(node *parse
 	if node.RestProperty != nil {
 		if ident, ok := node.RestProperty.Target.(*parser.Identifier); ok {
 			// Create rest object with remaining properties
-			err := c.compileObjectRestDeclaration(valueReg, node.Properties, ident.Value, node.IsConst, line)
+			err := c.compileObjectRestDeclaration(valueReg, node.Properties, ident.Value, node.IsConst, isVar, line)
 			if err != nil {
 				return err
 			}
@@ -449,7 +534,7 @@ func (c *Compiler) compileObjectDestructuringDeclarationWithValueReg(node *parse
 }
 
 // compileConditionalAssignmentForDeclaration handles conditional assignment for nested patterns in declarations
-func (c *Compiler) compileConditionalAssignmentForDeclaration(target parser.Expression, valueReg Register, defaultExpr parser.Expression, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileConditionalAssignmentForDeclaration(target parser.Expression, valueReg Register, defaultExpr parser.Expression, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// This implements: target = (valueReg !== undefined) ? valueReg : defaultExpr
 	// IMPORTANT: We must only declare variables ONCE, not in both branches!
 	// Solution: Select the value at runtime, store in a single register, then declare once
@@ -481,7 +566,7 @@ func (c *Compiler) compileConditionalAssignmentForDeclaration(target parser.Expr
 
 	// 5. Now resultReg contains the correct value (either from valueReg or default)
 	// Declare variables once using resultReg
-	err = c.compileNestedPatternDeclaration(target, resultReg, isConst, line)
+	err = c.compileNestedPatternDeclaration(target, resultReg, isConst, isVar, line)
 	if err != nil {
 		return err
 	}
@@ -490,7 +575,7 @@ func (c *Compiler) compileConditionalAssignmentForDeclaration(target parser.Expr
 }
 
 // compileNestedArrayParameterPattern handles nested array parameter patterns from function parameters
-func (c *Compiler) compileNestedArrayParameterPattern(pattern *parser.ArrayParameterPattern, valueReg Register, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileNestedArrayParameterPattern(pattern *parser.ArrayParameterPattern, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// ArrayParameterPattern already has Elements as []*DestructuringElement
 	// Create a declaration and compile it
 	declaration := &parser.ArrayDestructuringDeclaration{
@@ -500,11 +585,11 @@ func (c *Compiler) compileNestedArrayParameterPattern(pattern *parser.ArrayParam
 		Value:    nil, // We already have the value in valueReg
 	}
 
-	return c.compileArrayDestructuringIteratorPath(declaration, valueReg, line)
+	return c.compileArrayDestructuringIteratorPath(declaration, isVar, valueReg, line)
 }
 
 // compileNestedObjectParameterPattern handles nested object parameter patterns from function parameters
-func (c *Compiler) compileNestedObjectParameterPattern(pattern *parser.ObjectParameterPattern, valueReg Register, isConst bool, line int) errors.PaseratiError {
+func (c *Compiler) compileNestedObjectParameterPattern(pattern *parser.ObjectParameterPattern, valueReg Register, isConst bool, isVar bool, line int) errors.PaseratiError {
 	// ObjectParameterPattern already has Properties as []*DestructuringProperty
 	// Create a declaration and compile it
 	declaration := &parser.ObjectDestructuringDeclaration{
@@ -515,5 +600,5 @@ func (c *Compiler) compileNestedObjectParameterPattern(pattern *parser.ObjectPar
 		Value:        nil, // We already have the value in valueReg
 	}
 
-	return c.compileObjectDestructuringDeclarationWithValueReg(declaration, valueReg, line)
+	return c.compileObjectDestructuringDeclarationWithValueReg(declaration, isVar, valueReg, line)
 }

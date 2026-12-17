@@ -2,6 +2,7 @@ package builtins
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"unicode"
 
@@ -30,7 +31,11 @@ func (f *FunctionInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("call", types.NewVariadicFunction([]types.Type{}, types.Any, &types.ArrayType{ElementType: types.Any})).
 		WithProperty("apply", types.NewSimpleFunction([]types.Type{types.Any, types.Any}, types.Any)).
 		WithProperty("bind", types.NewVariadicFunction([]types.Type{types.Any}, types.Any, &types.ArrayType{ElementType: types.Any})).
-		WithProperty("toString", types.NewSimpleFunction([]types.Type{}, types.String))
+		WithProperty("toString", types.NewSimpleFunction([]types.Type{}, types.String)).
+		WithProperty("arguments", types.Any).
+		WithReadOnlyProperty("name", types.String) // lib.es2015.core
+	// caller: Function
+	functionProtoType.WithProperty("caller", functionProtoType)
 
 	// Create Function constructor type using fluent API
 	functionCtorType := types.NewObjectType().
@@ -47,6 +52,15 @@ func (f *FunctionInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Store the prototype type for primitive "function"
 	ctx.SetPrimitivePrototype("function", functionProtoType)
+
+	// The Function interface: the members every function has.
+	functionProtoType.DisplayName = "Function"
+	functionProtoType.IsFunctionInterface = true
+	if ctx.DefineTypeAlias != nil {
+		if err := ctx.DefineTypeAlias("Function", functionProtoType); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -103,6 +117,7 @@ func (f *FunctionInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return functionHasInstanceImpl(vmInstance, thisFunc, args[0])
 	}
 	hasInstanceFn := vm.NewNativeFunction(1, false, "[Symbol.hasInstance]", hasInstanceImpl)
+	vmInstance.FunctionProtoHasInstance = hasInstanceFn
 	w, eHI, cHI := false, false, false
 	functionProtoObj.Properties.DefineOwnPropertyByKey(
 		vm.NewSymbolKey(vmInstance.SymbolHasInstance), hasInstanceFn, &w, &eHI, &cHI,
@@ -136,13 +151,14 @@ func (f *FunctionInitializer) InitRuntime(ctx *RuntimeContext) error {
 	})
 
 	// Make it a proper constructor with static methods
-	if ctorObj := functionCtor.AsNativeFunction(); ctorObj != nil {
+	if functionCtor.Type() == vm.TypeNativeFunction {
+		ctorObj := functionCtor.AsNativeFunction()
 		// Convert to object with properties
 		ctorWithProps := vm.NewConstructorWithProps(ctorObj.Arity, ctorObj.Variadic, ctorObj.Name, ctorObj.Fn)
 		ctorPropsObj := ctorWithProps.AsNativeFunctionWithProps()
 
 		// Add prototype property
-		ctorPropsObj.Properties.SetOwnNonEnumerable("prototype", functionProtoFn)
+		ctorPropsObj.Properties.DefineFixedProperty("prototype", functionProtoFn)
 
 		functionCtor = ctorWithProps
 	}
@@ -165,10 +181,13 @@ func (f *FunctionInitializer) InitRuntime(ctx *RuntimeContext) error {
 	asyncFunctionProto := vm.NewObject(functionProtoFn)
 	asyncFunctionProtoObj := asyncFunctionProto.AsPlainObject()
 
-	if ctorObj := asyncFunctionCtor.AsNativeFunction(); ctorObj != nil {
+	if asyncFunctionCtor.Type() == vm.TypeNativeFunction {
+		ctorObj := asyncFunctionCtor.AsNativeFunction()
 		ctorWithProps := vm.NewConstructorWithProps(ctorObj.Arity, ctorObj.Variadic, ctorObj.Name, ctorObj.Fn)
 		ctorPropsObj := ctorWithProps.AsNativeFunctionWithProps()
-		ctorPropsObj.Properties.SetOwnNonEnumerable("prototype", asyncFunctionProto)
+		ctorPropsObj.Properties.DefineFixedProperty("prototype", asyncFunctionProto)
+		// %AsyncFunction%'s [[Prototype]] is %Function%.
+		ctorPropsObj.Properties.SetPrototype(functionCtor)
 		asyncFunctionCtor = ctorWithProps
 
 		// Set constructor property on AsyncFunction.prototype
@@ -193,11 +212,29 @@ func (f *FunctionInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Create %ThrowTypeError% intrinsic - singleton function that throws TypeError
 	// Per ECMAScript spec, this is NOT extensible (unlike normal functions)
 	// Used for strict mode arguments.callee and arguments.caller accessors
+	throwTypeErrorRealm := vmInstance.CurrentRealm()
 	throwTypeErrorFunc := vm.NewNativeFunction(0, false, "ThrowTypeError", func(args []vm.Value) (vm.Value, error) {
-		vmInstance.ThrowTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-		return vm.Undefined, nil
+		// Returned, not thrown in-band: an in-band throw followed by a nil
+		// error was lost by vm.Call (a getter invocation) and by a plain
+		// call inside try, so strict arguments.callee read as undefined.
+		return vm.Undefined, vmInstance.NewTypeErrorInRealm(throwTypeErrorRealm, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
 	})
+	// %ThrowTypeError% is anonymous ("name" is ""), and it is frozen: its
+	// "length" and "name" are non-configurable and it is not extensible.
+	throwTypeErrorFunc.AsNativeFunction().Name = ""
+	if props := vm.EnsureOwnPropertiesTable(throwTypeErrorFunc); props != nil {
+		f := false
+		props.DefineOwnProperty("length", vm.IntegerValue(0), &f, &f, &f)
+		props.DefineOwnProperty("name", vm.NewString(""), &f, &f, &f)
+	}
+	if _, err := objectFreezeWithVM(vmInstance, []vm.Value{throwTypeErrorFunc}); err != nil {
+		return err
+	}
 	vmInstance.ThrowTypeErrorFunc = throwTypeErrorFunc
+	// Function.prototype.caller/arguments use this same %ThrowTypeError%
+	// (10.2.4 AddRestrictedFunctionProperties): one intrinsic, one identity.
+	functionProtoObj.Properties.DefineAccessorProperty("caller", throwTypeErrorFunc, true, throwTypeErrorFunc, true, &e, &c)
+	functionProtoObj.Properties.DefineAccessorProperty("arguments", throwTypeErrorFunc, true, throwTypeErrorFunc, true, &e, &c)
 
 	// Define globally
 	return ctx.DefineGlobal("Function", functionCtor)
@@ -266,13 +303,25 @@ func functionPrototypeApplyImpl(vmInstance *vm.VM, homeRealm *vm.Realm, args []v
 			// Handle any ECMAScript Object (plain objects, functions, maps, etc.)
 			// Per spec: CreateListFromArrayLike works on any Object type
 			// Use VM property access which handles all types generically
-			lengthVal, _ := vmInstance.GetProperty(argsArray, "length")
-			if lengthVal.Type() != vm.TypeUndefined {
-				length := int(lengthVal.ToInteger())
-				functionArgs = make([]vm.Value, length)
-				for i := 0; i < length; i++ {
-					functionArgs[i], _ = vmInstance.GetProperty(argsArray, fmt.Sprintf("%d", i))
+			// CreateListFromArrayLike: LengthOfArrayLike, then [[Get]] of
+			// each index - accessors run and abrupt completions propagate.
+			length, err := arrayLikeLength(vmInstance, argsArray)
+			if err != nil {
+				if err == ErrVMUnwinding {
+					return vm.Undefined, nil
 				}
+				return vm.Undefined, err
+			}
+			if err := checkArrayCreateLength(vmInstance, length); err != nil {
+				return vm.Undefined, err
+			}
+			functionArgs = make([]vm.Value, length)
+			for i := 0; i < length; i++ {
+				v, _, err := arrayLikeGet(vmInstance, argsArray, i)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				functionArgs[i] = v
 			}
 		} else {
 			// Per spec: CreateListFromArrayLike throws TypeError if arg is not an object
@@ -300,59 +349,39 @@ func functionPrototypeBindImpl(vmInstance *vm.VM, args []vm.Value) (vm.Value, er
 		partialArgs = args[1:] // Remaining arguments are partial arguments
 	}
 
-	// Create function name for debugging
-	functionName := "bound"
-	switch originalFunc.Type() {
-	case vm.TypeNativeFunction:
-		if nativeFunc := originalFunc.AsNativeFunction(); nativeFunc != nil {
-			functionName = "bound " + nativeFunc.Name
-		}
-	case vm.TypeNativeFunctionWithProps:
-		if nativeFuncWithProps := originalFunc.AsNativeFunctionWithProps(); nativeFuncWithProps != nil {
-			functionName = "bound " + nativeFuncWithProps.Name
-		}
-	case vm.TypeFunction:
-		if fn := originalFunc.AsFunction(); fn != nil {
-			functionName = "bound " + fn.Name
-		}
-	case vm.TypeClosure:
-		if closure := originalFunc.AsClosure(); closure != nil && closure.Fn != nil {
-			functionName = "bound " + closure.Fn.Name
-		}
-	case vm.TypeBoundFunction:
-		if boundFn := originalFunc.AsBoundFunction(); boundFn != nil {
-			functionName = "bound " + boundFn.Name
-		}
+	// BoundFunctionCreate, then steps 4-8 of Function.prototype.bind
+	// (20.2.3.2): length from the target's own "length" when it is a Number,
+	// name from its "name" when it is a String - both read with [[Get]], so
+	// accessors and Proxy traps run and may throw.
+	boundLength := 0.0
+	lenDesc, err := objectGetOwnPropertyDescriptorWithVM(vmInstance, []vm.Value{originalFunc, vm.NewString("length")})
+	if err != nil {
+		return vm.Undefined, err
 	}
-
-	// Compute bound function length per ECMAScript spec:
-	// Let targetHasLength be ? HasOwnProperty(Target, "length").
-	// If targetHasLength is true, then let targetLen be ? Get(Target, "length").
-	// If targetLen is not a Number, set L to 0. Else set L to max(0, targetLen - argCount).
-	// Else set L to 0.
-	var originalLength int
-	switch originalFunc.Type() {
-	case vm.TypeFunction:
-		originalLength = originalFunc.AsFunction().Length
-	case vm.TypeClosure:
-		originalLength = originalFunc.AsClosure().Fn.Length
-	case vm.TypeNativeFunction:
-		originalLength = originalFunc.AsNativeFunction().Arity
-	case vm.TypeNativeFunctionWithProps:
-		originalLength = originalFunc.AsNativeFunctionWithProps().Arity
-	case vm.TypeAsyncNativeFunction:
-		originalLength = originalFunc.AsAsyncNativeFunction().Arity
-	case vm.TypeBoundFunction:
-		bf := originalFunc.AsBoundFunction()
-		if bf.Properties != nil {
-			if lv, ok := bf.Properties.GetOwn("length"); ok && lv.IsNumber() {
-				originalLength = int(lv.ToFloat())
+	if lenDesc.Type() != vm.TypeUndefined {
+		targetLen, err := vmInstance.GetProperty(originalFunc, "length")
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if targetLen.IsNumber() {
+			f := targetLen.ToFloat()
+			switch {
+			case math.IsInf(f, 1):
+				boundLength = math.Inf(1)
+			case math.IsInf(f, -1) || math.IsNaN(f):
+				boundLength = 0
+			default:
+				boundLength = math.Max(math.Trunc(f)-float64(len(partialArgs)), 0)
 			}
 		}
 	}
-	boundLength := originalLength - len(partialArgs)
-	if boundLength < 0 {
-		boundLength = 0
+	targetName, err := vmInstance.GetProperty(originalFunc, "name")
+	if err != nil {
+		return vm.Undefined, err
+	}
+	functionName := "bound "
+	if targetName.Type() == vm.TypeString {
+		functionName += targetName.ToString()
 	}
 
 	// Create a bound function using the new BoundFunction type
@@ -362,7 +391,7 @@ func functionPrototypeBindImpl(vmInstance *vm.VM, args []vm.Value) (vm.Value, er
 	// with {writable: false, enumerable: false, configurable: true}
 	bf := result.AsBoundFunction()
 	w, e, c := false, false, true
-	bf.Properties.DefineOwnProperty("length", vm.NumberValue(float64(boundLength)), &w, &e, &c)
+	bf.Properties.DefineOwnProperty("length", vm.NumberValue(boundLength+0), &w, &e, &c)
 	bf.Properties.DefineOwnProperty("name", vm.NewString(functionName), &w, &e, &c)
 
 	return result, nil
@@ -388,12 +417,20 @@ func functionPrototypeToStringImpl(vmInstance *vm.VM, args []vm.Value) (vm.Value
 		name := thisFunction.AsNativeFunctionWithProps().Name
 		return vm.NewString(formatNativeFunctionString(name)), nil
 	case vm.TypeFunction:
-		name := thisFunction.AsFunction().Name
-		return vm.NewString(formatNativeFunctionString(name)), nil
+		fn := thisFunction.AsFunction()
+		// An ECMAScript function returns its source text (20.2.3.5 step 2,
+		// paserati#524); NativeFunction syntax is for built-ins only.
+		if fn.SourceText != "" {
+			return vm.NewString(fn.SourceText), nil
+		}
+		return vm.NewString(formatNativeFunctionString(fn.Name)), nil
 	case vm.TypeClosure:
 		cl := thisFunction.AsClosure()
 		name := ""
 		if cl.Fn != nil {
+			if cl.Fn.SourceText != "" {
+				return vm.NewString(cl.Fn.SourceText), nil
+			}
 			name = cl.Fn.Name
 		}
 		return vm.NewString(formatNativeFunctionString(name)), nil
@@ -444,7 +481,56 @@ func formatNativeFunctionString(name string) string {
 	return "function () { [native code] }"
 }
 
+// compileDynamicFunctionSource parses and compiles the synthesized source for
+// a Function()/AsyncFunction() constructor call. It contains any panic from
+// the parser or compiler - e.g. an internal limit like register exhaustion
+// hit by a large generated body (paserati#426 Symptom 2, seen compiling
+// ajv's bundled meta-schema validator via `new Function(...)`) - as a
+// catchable SyntaxError instead of letting it escape as a raw Go panic and
+// crash the whole process. An internal engine limit should always surface as
+// a normal error, never an uncaught panic.
+func compileDynamicFunctionSource(vmInstance *vm.VM, driver interface{}, source string, constructorName string) (chunk *vm.Chunk, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			chunk = nil
+			err = vmInstance.NewSyntaxError(fmt.Sprintf("%s constructor: internal compiler error: %v", constructorName, r))
+		}
+	}()
+
+	// Define interface for accessing compiler without state modification
+	// Use CompileProgramAsScript which forces script mode (disallows import.meta)
+	type driverInterface interface {
+		CompileProgramAsScript(*parser.Program) (*vm.Chunk, []errors.PaseratiError)
+	}
+
+	d, ok := driver.(driverInterface)
+	if !ok {
+		return nil, vmInstance.NewSyntaxError(constructorName + " constructor - driver doesn't implement CompileProgramAsScript")
+	}
+
+	// Parse the source code
+	lx := lexer.NewLexer(source)
+	p := parser.NewParser(lx)
+	// Per ECMA-262 20.2.1.1.1 CreateDynamicFunction, the body parses with the
+	// FunctionBody goal - reject import/export declarations and import.meta.
+	p.SetDisallowModuleSyntax(true)
+	// The body is wrapped as `return (function ...)`, a top-level return.
+	p.SetAllowTopLevelReturn(true)
+	prog, parseErrs := p.ParseProgram()
+	if len(parseErrs) > 0 {
+		return nil, vmInstance.NewSyntaxError(parseErrs[0].Error())
+	}
+
+	// Compile the program as Script code (not Module) - import.meta not allowed
+	c, compileErrs := d.CompileProgramAsScript(prog)
+	if len(compileErrs) > 0 {
+		return nil, vmInstance.NewSyntaxError(compileErrs[0].Error())
+	}
+	return c, nil
+}
+
 func functionConstructorImpl(vmInstance *vm.VM, driver interface{}, args []vm.Value, homeRealm *vm.Realm) (vm.Value, error) {
+	newTarget := vmInstance.GetNewTarget() // before any call below can change it
 	// The Function constructor has signature:
 	// Function(param1, param2, ..., paramN, body)
 	// Where all arguments are strings
@@ -452,19 +538,21 @@ func functionConstructorImpl(vmInstance *vm.VM, driver interface{}, args []vm.Va
 	var params []string
 	var body string
 
-	if len(args) == 0 {
-		// Function() - no parameters, empty body
-		body = ""
-	} else if len(args) == 1 {
-		// Function(body) - no parameters, just body
-		// Per spec: use ToString abstract operation (calls ToPrimitive for objects)
-		body = vmInstance.ToPrimitive(args[0], "string").ToString()
-	} else {
-		// Function(param1, ..., paramN, body) - last arg is body, rest are parameters
-		for i := 0; i < len(args)-1; i++ {
-			params = append(params, vmInstance.ToPrimitive(args[i], "string").ToString())
+	// CreateDynamicFunction: ToString each parameter, then the body, in
+	// order; the first exception propagates.
+	for i, arg := range args {
+		str, err := getStringValueWithVM(vmInstance, arg)
+		if err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
 		}
-		body = vmInstance.ToPrimitive(args[len(args)-1], "string").ToString()
+		if i == len(args)-1 {
+			body = str
+		} else {
+			params = append(params, str)
+		}
 	}
 
 	// Construct the function source code as an IIFE that returns the function
@@ -495,29 +583,9 @@ func functionConstructorImpl(vmInstance *vm.VM, driver interface{}, args []vm.Va
 		return vm.Undefined, vmInstance.NewSyntaxError("Function constructor - driver is nil")
 	}
 
-	// Define interface for accessing compiler without state modification
-	// Use CompileProgramAsScript which forces script mode (disallows import.meta)
-	type driverInterface interface {
-		CompileProgramAsScript(*parser.Program) (*vm.Chunk, []errors.PaseratiError)
-	}
-
-	d, ok := driver.(driverInterface)
-	if !ok {
-		return vm.Undefined, vmInstance.NewSyntaxError("Function constructor - driver doesn't implement CompileProgramAsScript")
-	}
-
-	// Parse the source code
-	lx := lexer.NewLexer(source)
-	p := parser.NewParser(lx)
-	prog, parseErrs := p.ParseProgram()
-	if len(parseErrs) > 0 {
-		return vm.Undefined, vmInstance.NewSyntaxError(parseErrs[0].Error())
-	}
-
-	// Compile the program as Script code (not Module) - import.meta not allowed
-	chunk, compileErrs := d.CompileProgramAsScript(prog)
-	if len(compileErrs) > 0 {
-		return vm.Undefined, vmInstance.NewSyntaxError(compileErrs[0].Error())
+	chunk, err := compileDynamicFunctionSource(vmInstance, driver, source, "Function")
+	if err != nil {
+		return vm.Undefined, err
 	}
 
 	if chunk == nil {
@@ -543,119 +611,149 @@ func functionConstructorImpl(vmInstance *vm.VM, driver interface{}, args []vm.Va
 		return vm.Undefined, vmInstance.NewTypeError("Function() constant is not callable (got " + functionValue.TypeName() + ")")
 	}
 
-	// Set the function's HomeRealm to the realm where the Function constructor was defined
-	// This is critical for cross-realm behavior (GetFunctionRealm spec)
-	// If homeRealm was captured at constructor init time, use it; otherwise fall back to current realm
-	if fnObj := functionValue.AsFunction(); fnObj != nil {
-		if homeRealm != nil {
-			fnObj.HomeRealm = homeRealm
-		} else {
-			fnObj.HomeRealm = vmInstance.CurrentRealm()
-		}
+	// CreateDynamicFunction's source text (20.2.1.1.1 steps 17-19): the
+	// function is compiled unnamed, but toString shows it as "anonymous"
+	// with the parameter and body strings on their own lines (paserati#524).
+	functionValue, err = finishDynamicFunction(vmInstance, functionValue, "function", "function anonymous("+strings.Join(params, ",")+"\n) {\n"+body+"\n}", homeRealm, newTarget)
+	if err != nil {
+		return vm.Undefined, err
 	}
-
 	return functionValue, nil
 }
 
 func asyncFunctionConstructorImpl(vmInstance *vm.VM, driver interface{}, args []vm.Value, homeRealm *vm.Realm) (vm.Value, error) {
-	// The AsyncFunction constructor has signature:
-	// AsyncFunction(param1, param2, ..., paramN, body)
-	// Where all arguments are strings, creates an async function
+	return createDynamicFunction(vmInstance, driver, args, homeRealm, "async function", "AsyncFunction")
+}
 
+// createDynamicFunction implements CreateDynamicFunction (20.2.1.1.1) for the
+// AsyncFunction, GeneratorFunction and AsyncGeneratorFunction constructors:
+// kind is the source prefix ("async function", "function*",
+// "async function*") and ctorName the constructor's name for errors. The
+// parameter and body strings are compiled as an unnamed function
+// expression, and the result's source text is the spec's
+// "<kind> anonymous(<params>\n) {\n<body>\n}" (paserati#524).
+func createDynamicFunction(vmInstance *vm.VM, driver interface{}, args []vm.Value, homeRealm *vm.Realm, kind, ctorName string) (vm.Value, error) {
+	newTarget := vmInstance.GetNewTarget() // before any call below can change it
 	var params []string
 	var body string
-
-	if len(args) == 0 {
-		// AsyncFunction() - no parameters, empty body
-		body = ""
-	} else if len(args) == 1 {
-		// AsyncFunction(body) - no parameters, just body
+	if len(args) == 1 {
 		body = vmInstance.ToPrimitive(args[0], "string").ToString()
-	} else {
-		// AsyncFunction(param1, ..., paramN, body) - last arg is body, rest are parameters
+	} else if len(args) > 1 {
 		for i := 0; i < len(args)-1; i++ {
 			params = append(params, vmInstance.ToPrimitive(args[i], "string").ToString())
 		}
 		body = vmInstance.ToPrimitive(args[len(args)-1], "string").ToString()
 	}
+	paramStr := strings.Join(params, ",")
 
-	// Construct the async function source code as an IIFE that returns the function
-	// ECMAScript spec requires newlines between parameter strings and around body
-	// to handle single-line comments (//) correctly
 	var source string
 	if len(params) == 0 {
-		source = fmt.Sprintf("return (async function() {\n%s\n});", body)
+		source = fmt.Sprintf("return (%s() {\n%s\n});", kind, body)
 	} else {
-		// Join parameters with commas
-		// Per ECMAScript spec section 20.2.1.1: each parameter string is separated
-		// by ',' but we need newlines to handle // comments within parameter strings
-		paramStr := ""
-		for i, param := range params {
-			if i > 0 {
-				paramStr += ","
-			}
-			paramStr += param
-		}
-		source = fmt.Sprintf("return (async function(%s\n) {\n%s\n});", paramStr, body)
+		source = fmt.Sprintf("return (%s(%s\n) {\n%s\n});", kind, paramStr, body)
 	}
 
-	// We need access to the driver to compile this source code
 	if driver == nil {
-		return vm.Undefined, vmInstance.NewSyntaxError("AsyncFunction constructor - driver is nil")
+		return vm.Undefined, vmInstance.NewSyntaxError(ctorName + " constructor - driver is nil")
 	}
-
-	// Define interface for accessing compiler without state modification
-	// Use CompileProgramAsScript which forces script mode (disallows import.meta)
-	type driverInterface interface {
-		CompileProgramAsScript(*parser.Program) (*vm.Chunk, []errors.PaseratiError)
+	chunk, err := compileDynamicFunctionSource(vmInstance, driver, source, ctorName)
+	if err != nil {
+		return vm.Undefined, err
 	}
-
-	d, ok := driver.(driverInterface)
-	if !ok {
-		return vm.Undefined, vmInstance.NewSyntaxError("AsyncFunction constructor - driver doesn't implement CompileProgramAsScript")
-	}
-
-	// Parse the source code
-	lx := lexer.NewLexer(source)
-	p := parser.NewParser(lx)
-	prog, parseErrs := p.ParseProgram()
-	if len(parseErrs) > 0 {
-		return vm.Undefined, vmInstance.NewSyntaxError(parseErrs[0].Error())
-	}
-
-	// Compile the program as Script code (not Module) - import.meta not allowed
-	chunk, compileErrs := d.CompileProgramAsScript(prog)
-	if len(compileErrs) > 0 {
-		return vm.Undefined, vmInstance.NewSyntaxError(compileErrs[0].Error())
-	}
-
 	if chunk == nil {
 		return vm.Undefined, vmInstance.NewSyntaxError("compilation returned nil chunk")
 	}
-
 	if len(chunk.Constants) == 0 {
-		return vm.Undefined, vmInstance.NewTypeError("compiled AsyncFunction() code has no constants")
+		return vm.Undefined, vmInstance.NewTypeError("compiled " + ctorName + "() code has no constants")
 	}
-
-	// The first constant is the async function object we created
 	functionValue := chunk.Constants[0]
-
-	// Verify it's actually a function
 	if !functionValue.IsCallable() {
-		return vm.Undefined, vmInstance.NewTypeError("AsyncFunction() constant is not callable (got " + functionValue.TypeName() + ")")
+		return vm.Undefined, vmInstance.NewTypeError(ctorName + "() constant is not callable (got " + functionValue.TypeName() + ")")
 	}
+	functionValue, err = finishDynamicFunction(vmInstance, functionValue, kind, kind+" anonymous("+paramStr+"\n) {\n"+body+"\n}", homeRealm, newTarget)
+	if err != nil {
+		return vm.Undefined, err
+	}
+	return functionValue, nil
+}
 
-	// Set the function's HomeRealm to the realm where the AsyncFunction constructor was defined
-	// This is critical for cross-realm behavior (GetFunctionRealm spec)
-	if fnObj := functionValue.AsFunction(); fnObj != nil {
-		if homeRealm != nil {
-			fnObj.HomeRealm = homeRealm
-		} else {
-			fnObj.HomeRealm = vmInstance.CurrentRealm()
+// finishDynamicFunction turns the function template the dynamic-function
+// source compiled to into the function CreateDynamicFunction returns. The
+// template is the unexecuted constant of `return (function ...)`, not a
+// function value: it has no closure, [[Prototype]] or own properties, so it
+// is wrapped in a closure here, the way OpClosure would (#114). kind is the
+// source prefix ("function", "function*", "async function", ...).
+func finishDynamicFunction(vmInstance *vm.VM, template vm.Value, kind, sourceText string, homeRealm *vm.Realm, newTarget vm.Value) (vm.Value, error) {
+	if template.Type() != vm.TypeFunction {
+		return template, nil
+	}
+	fnObj := template.AsFunction()
+	fnObj.SourceText = sourceText
+	fnObj.Name = "anonymous"
+	if homeRealm == nil {
+		homeRealm = vmInstance.CurrentRealm()
+	}
+	fnObj.HomeRealm = homeRealm
+
+	closure := vm.NewClosure(fnObj, make([]*vm.Upvalue, fnObj.UpvalueCount))
+	// The [[Prototype]] is the home realm's, by kind.
+	var proto vm.Value
+	switch kind {
+	case "function*":
+		proto = homeRealm.GeneratorFunctionPrototype
+	case "async function*":
+		proto = homeRealm.AsyncGeneratorFunctionPrototype
+	case "async function":
+		proto = homeRealm.AsyncFunctionPrototype
+	default:
+		proto = homeRealm.FunctionPrototype
+	}
+	if proto.IsUndefined() {
+		proto = homeRealm.FunctionPrototype
+	}
+	// GetPrototypeFromConstructor(newTarget, ...): `class X extends Function`
+	// and Reflect.construct pick the prototype from newTarget.
+	if !newTarget.IsUndefined() {
+		intrinsic := map[string]string{
+			"function*":       "%GeneratorFunction.prototype%",
+			"async function*": "%AsyncGeneratorFunction.prototype%",
+			"async function":  "%AsyncFunction.prototype%",
+		}[kind]
+		if intrinsic == "" {
+			intrinsic = "%FunctionPrototype%"
+		}
+		p, err := vmInstance.GetPrototypeFromConstructor(newTarget, intrinsic)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		if p.IsObject() || p.IsCallable() {
+			proto = p
 		}
 	}
+	closure.AsClosure().SetProto(proto)
+	return closure, nil
+}
 
-	return functionValue, nil
+// installDynamicFunctionConstructor creates a constructor like %GeneratorFunction%
+// whose .prototype is proto, and sets proto.constructor to it ({writable:
+// false, enumerable: false, configurable: true}). These constructors aren't
+// globals, only reachable as e.g. Object.getPrototypeOf(function*(){}).constructor;
+// without them that lookup fell through to plain Function (paserati#524).
+func installDynamicFunctionConstructor(ctx *RuntimeContext, proto *vm.PlainObject, kind, name string) {
+	vmInstance := ctx.VM
+	realm := vmInstance.CurrentRealm()
+	ctor := vm.NewConstructorWithProps(1, true, name, func(args []vm.Value) (vm.Value, error) {
+		return createDynamicFunction(vmInstance, ctx.Driver, args, realm, kind, name)
+	})
+	ctor.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(proto))
+	// Its [[Prototype]] is %Function%.
+	if fp := vmInstance.FunctionPrototype; fp.Type() == vm.TypeNativeFunctionWithProps {
+		if functionCtor, ok := fp.AsNativeFunctionWithProps().Properties.GetOwn("constructor"); ok && functionCtor.IsCallable() {
+			ctor.AsNativeFunctionWithProps().Properties.SetPrototype(functionCtor)
+		}
+	}
+	f, t := false, true
+	proto.DefineOwnProperty("constructor", ctor, &f, &f, &t)
 }
 
 // functionHasInstanceImpl implements OrdinaryHasInstance (ES 7.3.21)
@@ -746,6 +844,11 @@ func getPrototypeOfValue(vmInstance *vm.VM, val vm.Value) (vm.Value, error) {
 		return vmInstance.PromisePrototype, nil
 	case vm.TypeFunction:
 		fn := val.AsFunction()
+		// An explicit [[Prototype]] (class heritage, Object.setPrototypeOf)
+		// wins over the intrinsic default, as in Object.getPrototypeOf (#565).
+		if p := fn.Prototype; p.Type() != vm.TypeNull && p.Type() != vm.TypeUndefined {
+			return p, nil
+		}
 		if fn.IsAsync && fn.IsGenerator {
 			return vmInstance.AsyncGeneratorFunctionPrototype, nil
 		} else if fn.IsGenerator {
@@ -756,6 +859,9 @@ func getPrototypeOfValue(vmInstance *vm.VM, val vm.Value) (vm.Value, error) {
 		return vmInstance.FunctionPrototype, nil
 	case vm.TypeClosure:
 		cl := val.AsClosure()
+		if p := cl.GetProto(); p.Type() != vm.TypeNull && p.Type() != vm.TypeUndefined {
+			return p, nil
+		}
 		if cl.Fn.IsAsync && cl.Fn.IsGenerator {
 			return vmInstance.AsyncGeneratorFunctionPrototype, nil
 		} else if cl.Fn.IsGenerator {
@@ -765,10 +871,16 @@ func getPrototypeOfValue(vmInstance *vm.VM, val vm.Value) (vm.Value, error) {
 		}
 		return vmInstance.FunctionPrototype, nil
 	case vm.TypeNativeFunctionWithProps:
-		// All functions (including built-in constructors) have Function.prototype as [[Prototype]]
-		// Special case: Function.prototype itself has Object.prototype
+		// Function.prototype itself has Object.prototype
 		if val.Is(vmInstance.FunctionPrototype) {
 			return vmInstance.ObjectPrototype, nil
+		}
+		// Built-ins default to Function.prototype unless one was set
+		// explicitly (e.g. RangeError's is Error, TypedArray ctors' is %TypedArray%).
+		if nfp := val.AsNativeFunctionWithProps(); nfp.Properties != nil {
+			if p := nfp.Properties.GetPrototype(); p.Type() != vm.TypeUndefined && p.Type() != vm.TypeNull && p != vm.DefaultObjectPrototype {
+				return p, nil
+			}
 		}
 		return vmInstance.FunctionPrototype, nil
 	case vm.TypeNativeFunction, vm.TypeBoundFunction:
@@ -778,23 +890,32 @@ func getPrototypeOfValue(vmInstance *vm.VM, val vm.Value) (vm.Value, error) {
 	case vm.TypeAsyncGenerator:
 		return vmInstance.AsyncGeneratorPrototype, nil
 	case vm.TypeArrayBuffer:
-		return vmInstance.ObjectPrototype, nil
+		return vmInstance.ArrayBufferPrototype, nil
 	case vm.TypeSharedArrayBuffer:
 		return vmInstance.SharedArrayBufferPrototype, nil
+	case vm.TypeDataView:
+		return vmInstance.DataViewPrototype, nil
+	case vm.TypeTypedArray:
+		return vmInstance.TypedArrayPrototypeForKind(val.AsTypedArray().GetElementType()), nil
+	case vm.TypeWeakMap:
+		return vmInstance.WeakMapPrototype, nil
+	case vm.TypeWeakSet:
+		return vmInstance.WeakSetPrototype, nil
+	case vm.TypeWeakRef:
+		return vmInstance.WeakRefPrototype, nil
+	case vm.TypeFinalizationRegistry:
+		return vmInstance.FinalizationRegistryPrototype, nil
 	case vm.TypeProxy:
 		proxy := val.AsProxy()
 		if proxy.Revoked {
 			return vm.Undefined, vmInstance.NewTypeError("Cannot perform 'getPrototypeOf' on a proxy that has been revoked")
 		}
 		handler := proxy.Handler()
-		var trap vm.Value
-		var hasTrap bool
-		switch handler.Type() {
-		case vm.TypeObject:
-			trap, hasTrap = handler.AsPlainObject().GetOwn("getPrototypeOf")
-		case vm.TypeDictObject:
-			trap, hasTrap = handler.AsDictObject().GetOwn("getPrototypeOf")
-		}
+		// GetMethod(handler, "getPrototypeOf") per spec: an inherited trap
+		// counts, not just an own one - vmInstance.ProxyGetTrap (not a bare
+		// handler.AsPlainObject().GetOwn("getPrototypeOf")) for the same
+		// reason documented on its pkg/vm definition.
+		trap, hasTrap := vmInstance.ProxyGetTrap(handler, "getPrototypeOf")
 		if hasTrap && trap.IsCallable() {
 			result, err := vmInstance.Call(trap, handler, []vm.Value{proxy.Target()})
 			if err != nil {

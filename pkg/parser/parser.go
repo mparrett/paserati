@@ -2,16 +2,37 @@ package parser
 
 import (
 	"fmt"
+	"math"
+	"math/big"
+	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/jsregex"
 	"github.com/nooga/paserati/pkg/lexer"
 	"github.com/nooga/paserati/pkg/source"
 )
 
 // --- Debug Flag ---
 const debugParser = false
+
+// isIdentifierNameToken reports whether tok can serve as an IdentifierName
+// (per ECMAScript grammar, IdentifierName = IDENT or any reserved word - e.g.
+// 'class', 'default', 'if'). Used for contexts that accept IdentifierName
+// rather than plain BindingIdentifier, such as ModuleExportName positions
+// ('export * as class from ...') and property/member names after '.'.
+// A keyword token's Type always equals lexer.LookupIdent(tok.Literal), since
+// that's how the lexer assigns it in the first place - reusing that lookup
+// here avoids hand-maintaining a duplicate keyword list.
+func (p *Parser) isIdentifierNameToken(tok *lexer.Token) bool {
+	if tok.Type == lexer.IDENT {
+		return true
+	}
+	return lexer.LookupIdent(tok.Literal) == tok.Type
+}
 
 func debugPrint(format string, args ...interface{}) {
 	if debugParser {
@@ -23,9 +44,62 @@ func debugPrint(format string, args ...interface{}) {
 
 // Parser takes a lexer and builds an AST.
 type Parser struct {
+	// funcTypeOptional is the optional-parameter flags of the most recent
+	// parseFunctionTypeParameterList call.
+	funcTypeOptional []bool
+	// funcTypeThis is the explicit `this` type of the same parameter list.
+	funcTypeThis Expression
+	// funcTypeNames is the parameter names of the same parameter list.
+	funcTypeNames []string
+
 	l      *lexer.Lexer
 	source *source.SourceFile // cached from lexer
 	errors []errors.PaseratiError
+
+	// tscDiagnostics parses the way tsc does for a caller that only
+	// type-checks: invalid assignment and ++/-- targets are left to the
+	// checker (TS2364/TS2357), and malformed for-of/for-in heads are
+	// recovered with tsc's grammar errors.
+	tscDiagnostics bool
+
+	// jsFile marks a JavaScript source, where JSDoc tags type declarations;
+	// jsdocSub marks the throwaway parser of a JSDoc tag type.
+	jsFile, jsdocSub bool
+	// jsdocDiags collects the JSDoc tag errors of a JS file (see
+	// Program.JSDocDiagnostics); jsdocDiagAt dedupes them by position.
+	jsdocDiags []JSDocDiagnostic
+	// jsdocTypedefNames are the names (and offsets) of the file's typedefs.
+	jsdocTypedefNames []jsdocNamePos
+	jsdocDiagAt       map[int]bool
+	// jsdocTemplates caches the names declared by the file's @template tags.
+	jsdocTemplates map[string]bool
+	jsdocDeclared  map[string]bool
+	// classTplLocals are the @template names of the enclosing JS class.
+	classTplLocals map[string]bool
+	// unresolvedPrivateNames are the private-name references no enclosing
+	// class declares (tscDiagnostics mode), mapped to whether they sit in
+	// a class body; see Program.UnresolvedPrivateNames.
+	unresolvedPrivateNames map[*lexer.Token]bool
+	// target is tsc's --target as a year (5 for ES5); 0 means current. Only
+	// consulted in tscDiagnostics mode.
+	target int
+	// experimentalDecorators is tsc's --experimentalDecorators.
+	experimentalDecorators bool
+	// usesImportMeta: see Program.UsesImportMeta.
+	usesImportMeta bool
+
+	// JS redeclaration early errors, re-labelled by finishBinding.
+	redeclarationErrors []*errors.SyntaxError
+	// varShadowErrors are the redeclaration errors raised for a var against a
+	// lexical name (see varShadowError), with the name.
+	varShadowErrors map[*errors.SyntaxError]string
+	// classBodyName names the class whose body is about to be parsed, for
+	// diagnostics that quote it.
+	classBodyName string
+	// abstractClassPending is set just before parsing a class that is
+	// declared abstract; classBodyAbstract says whether the body being
+	// parsed belongs to one.
+	abstractClassPending, classBodyAbstract bool
 
 	curToken  *lexer.Token
 	peekToken *lexer.Token
@@ -47,12 +121,135 @@ type Parser struct {
 	inAsyncFunction    int // Counter for nested async function contexts (0 = not in async function)
 	inNonAsyncFunction int // Counter for nested non-async function contexts (for await-as-identifier)
 	inAmbientContext   int // Counter for nested ambient contexts (declare namespace / declare module bodies)
+	// ambientFile marks a declaration file (.d.ts, .d.mts, .d.cts): every
+	// top-level declaration is ambient, with or without `declare`.
+	ambientFile bool
+	// jsx marks a .tsx or .jsx file, where '<' in an expression starts JSX.
+	// prePeek is the lexer state before peekToken was scanned, which is just
+	// after prePeekCur (see parse_jsx.go).
+	jsx        bool
+	prePeek    lexer.LexerState
+	prePeekCur *lexer.Token
+
+	// speculating > 0 while a parse attempt is running whose failure the caller
+	// detects (and undoes) by return value; error recovery must stay off there,
+	// since "recovering" would turn the failure into a bogus success.
+	speculating int
+	// stepBackPos/stepBackCount bound repeated missing-expression step-backs at
+	// one token so a caller that retries cannot loop forever.
+	stepBackPos   int
+	stepBackCount int
+	// uncheckedSpans are [start, end) source offsets of code tsc's checker
+	// never visits (a `with` body), where its grammar checks do not run.
+	uncheckedSpans [][2]int
+
+	// Jump-statement context for the current function: how many iteration
+	// statements / switches enclose the statement being parsed, and how many
+	// function-like bodies (including class static blocks) enclose it.
+	iterDepth, switchDepth, inFunctionLike int
+
+	// blockKinds is the stack of statement-list blocks being parsed (true = a
+	// namespace/module body); nextBlockIsModule marks the next one as such. tsc's
+	// grammar check for stray modifiers on a statement depends on the parent.
+	blockKinds        []bool
+	nextBlockIsModule bool
+
+	// inHeritage > 0 while parsing a class `extends` clause, where a '{' (or
+	// `implements`) after `a.b<T>` closes the type arguments.
+	inHeritage int
+	// heritageTypeArgs are the type arguments of the instantiation expression
+	// last parsed in an `extends` clause.
+	heritageTypeArgs []Expression
+
+	// inStaticBlock is true directly inside a class static block (not within a
+	// nested function), where `return` has its own diagnostic.
+	inStaticBlock bool
+
+	// disallowCondType is true while parsing the extends clause of a conditional
+	// type, outside any nested bracketed type (mirrors tsc's
+	// DisallowConditionalTypes context): it makes `infer U extends C` always take
+	// the constraint instead of leaving `extends` to an enclosing conditional.
+	disallowCondType bool
 
 	// Eval context flags
 	disallowSuper bool // When true, super expressions throw SyntaxError (for indirect eval)
 
+	// disallowModuleSyntax is set when parsing with the Script or FunctionBody
+	// grammar goal (eval, new Function/AsyncFunction) rather than the Module
+	// goal. Per ECMA-262 19.2.1.1 (PerformEval) and 20.2.1.1.1
+	// (CreateDynamicFunction), such code must raise an early SyntaxError for
+	// import/export declarations and import.meta, which are Module-only
+	// productions.
+	disallowModuleSyntax bool
+
 	// Strict mode tracking
 	strictMode bool // True when parsing strict mode code
+	// classBodyDepth counts enclosing class bodies; all class code is strict.
+	classBodyDepth int
+	// abortToClassMember is set (tsc mode) when a statement list inside a
+	// class body met a class member modifier that cannot start a statement:
+	// like tsc's abortParsingListOrMoveToNextToken, every enclosing block
+	// ends there and the class body takes the token as its next member.
+	abortToClassMember bool
+	// usingModifierError is set while parsing a using declaration whose
+	// export/declare modifier was already reported.
+	usingModifierError bool
+
+	// Function-context tracking for early errors. labels holds the labels
+	// enclosing the current statement within the current function body;
+	// functionDepth counts enclosing function bodies (return is legal when
+	// > 0); newTargetDepth counts enclosing non-arrow function bodies and
+	// class bodies (new.target is legal when > 0).
+	labels         []labelEntry
+	functionDepth  int
+	newTargetDepth int
+	// tscNewTargetBad is tsc's checkNewTargetMetaProperty: whether the
+	// nearest `this` container (arrows are transparent) is not a function
+	// declaration/expression or constructor. tscCtorBody marks the next
+	// bodyMethod as a constructor body.
+	tscNewTargetBad bool
+	tscCtorBody     bool
+	// propertyModifierError: the class property being parsed already has a
+	// modifier/decorator grammar error, so its property grammar is not checked.
+	propertyModifierError bool
+	// subStatementModifierError: the single-statement body just parsed had
+	// a modifier error, which stops tsc's grammar checks of that statement.
+	subStatementModifierError bool
+	// ambientClass counts enclosing `declare class` bodies.
+	ambientClass int
+	// arrowEnd is EndPos+1 of the last token of the most recently parsed
+	// arrow function (tsc mode stops binary operators after an arrow).
+	arrowEnd int
+	// noArrowReturnType is tsc's !allowReturnTypeInArrowFunction: in the
+	// true branch of a conditional, `(x): T => body` is an arrow only when
+	// another ':' follows it (else the ':' belongs to the conditional).
+	noArrowReturnType bool
+	// parsingFunctionDeclaration tells parseFunctionLiteral that it parses a
+	// declaration (whose missing body is "'{' or ';' expected").
+	parsingFunctionDeclaration bool
+	// tscForIn hands parseRegularForOrForIn the for-in that
+	// parseRegularForStatement found instead of a for.
+	tscForIn *ForInStatement
+	// noIn is tsc's disallowIn context: `in` is not a binary operator in a
+	// for-statement declaration initializer (tsc mode only).
+	noIn bool
+	// superPropertyDepth > 0 where `super.x` / `super[x]` is legal: method
+	// bodies and class bodies, and arrows within them.
+	superPropertyDepth  int
+	allowTopLevelReturn bool
+	// inSubStatement is set by parseSubStatement for the one parseStatement
+	// call that parses a single-statement body (if/loop/with/label).
+	inSubStatement bool
+
+	// Private names: one scope per class body being parsed, plus the names
+	// visible to a direct eval from its calling context. See
+	// class_early_errors.go.
+	privateScopes     []*privateNameScope
+	outerPrivateNames map[string]bool
+
+	// prevToken is the token consumed before curToken, for ASI decisions that
+	// need the line of the last token of a construct.
+	prevToken *lexer.Token
 
 	// Arena allocator for AST nodes - reduces GC pressure
 	arena *ASTArena
@@ -203,12 +400,23 @@ var typePrecedences = map[lexer.TokenType]int{
 
 // NewParser creates a new Parser.
 func NewParser(l *lexer.Lexer) *Parser {
+	src := l.GetSource()
 	p := &Parser{
-		l:         l,
-		source:    l.GetSource(), // Cache source from lexer
-		errors:    []errors.PaseratiError{},
-		arena:     NewASTArena(),  // Initialize arena for AST node allocation
-		tokenPool: NewTokenPool(), // Initialize pool for *lexer.Token storage
+		l:               l,
+		source:          src, // Cache source from lexer
+		errors:          []errors.PaseratiError{},
+		tscNewTargetBad: true,                 // the source file is not a new.target container
+		arena:           newASTArenaSized(0),  // Initialize arena for AST node allocation (grows on demand)
+		tokenPool:       newTokenPoolSized(0), // Initialize pool for *lexer.Token storage (grows by doubling)
+	}
+	if src != nil {
+		name := src.Path
+		if name == "" {
+			name = src.Name
+		}
+		p.ambientFile = IsDeclarationFile(name)
+		p.jsx = isJSXFile(name)
+		p.jsFile = isJSFileName(name)
 	}
 
 	// Initialize Pratt parser maps for VALUE expressions
@@ -224,8 +432,8 @@ func NewParser(l *lexer.Lexer) *Parser {
 	p.registerPrefix(lexer.NUMBER, p.parseNumberLiteral)
 	p.registerPrefix(lexer.BIGINT, p.parseBigIntLiteral)
 	p.registerPrefix(lexer.STRING, p.parseStringLiteral)
-	p.registerPrefix(lexer.REGEX_LITERAL, p.parseRegexLiteral)     // NEW: Regex literals
-	p.registerPrefix(lexer.TEMPLATE_START, p.parseTemplateLiteral) // NEW: Template literals
+	p.registerPrefix(lexer.REGEX_LITERAL, p.parseRegexLiteral) // NEW: Regex literals
+	p.registerPrefix(lexer.TEMPLATE_START, p.parseUntaggedTemplateLiteral)
 	p.registerPrefix(lexer.TRUE, p.parseBooleanLiteral)
 	p.registerPrefix(lexer.FALSE, p.parseBooleanLiteral)
 	p.registerPrefix(lexer.NULL, p.parseNullLiteral)
@@ -245,12 +453,17 @@ func NewParser(l *lexer.Lexer) *Parser {
 	p.registerPrefix(lexer.PRIVATE, p.parseIdentifier)
 	p.registerPrefix(lexer.PROTECTED, p.parseIdentifier)
 	p.registerPrefix(lexer.PUBLIC, p.parseIdentifier)
-	p.registerPrefix(lexer.OF, p.parseIdentifier)       // OF is a contextual keyword, can be used as identifier
-	p.registerPrefix(lexer.FROM, p.parseIdentifier)     // FROM is a contextual keyword (import/export), can be used as identifier
-	p.registerPrefix(lexer.TYPE, p.parseIdentifier)     // TYPE is a contextual keyword (TypeScript), can be used as identifier in JS
-	p.registerPrefix(lexer.READONLY, p.parseIdentifier) // READONLY is a contextual keyword, can be used as identifier
-	p.registerPrefix(lexer.OVERRIDE, p.parseIdentifier) // OVERRIDE is a contextual keyword, can be used as identifier
-	p.registerPrefix(lexer.ABSTRACT, p.parseIdentifier) // ABSTRACT is a contextual keyword, can be used as identifier
+	p.registerPrefix(lexer.OF, p.parseIdentifier)        // OF is a contextual keyword, can be used as identifier
+	p.registerPrefix(lexer.FROM, p.parseIdentifier)      // FROM is a contextual keyword (import/export), can be used as identifier
+	p.registerPrefix(lexer.TYPE, p.parseIdentifier)      // TYPE is a contextual keyword (TypeScript), can be used as identifier in JS
+	p.registerPrefix(lexer.READONLY, p.parseIdentifier)  // READONLY is a contextual keyword, can be used as identifier
+	p.registerPrefix(lexer.OVERRIDE, p.parseIdentifier)  // OVERRIDE is a contextual keyword, can be used as identifier
+	p.registerPrefix(lexer.ABSTRACT, p.parseIdentifier)  // ABSTRACT is a contextual keyword, can be used as identifier
+	p.registerPrefix(lexer.IS, p.parseIdentifier)        // IS is a contextual keyword (type predicates), can be used as identifier in JS
+	p.registerPrefix(lexer.SATISFIES, p.parseIdentifier) // SATISFIES is a TS operator, but also a valid binding name (e.g. semver)
+	p.registerPrefix(lexer.AS, p.parseIdentifier)        // AS is a TS operator (type assertions), but also a valid binding name
+	p.registerPrefix(lexer.KEYOF, p.parseIdentifier)     // KEYOF is a TS type operator, but also a valid binding name in JS
+	p.registerPrefix(lexer.INFER, p.parseIdentifier)     // INFER is a TS type operator, but also a valid binding name in JS
 	p.registerPrefix(lexer.FUNCTION, func() Expression { return p.parseFunctionLiteral(false) })
 	p.registerPrefix(lexer.ASYNC, p.parseAsyncExpression) // Added for async functions and async arrows
 	p.registerPrefix(lexer.CLASS, p.parseClassExpression)
@@ -349,13 +562,21 @@ func NewParser(l *lexer.Lexer) *Parser {
 	p.registerTypePrefix(lexer.VOID, p.parseVoidTypeLiteral)               // 'void' type
 	p.registerTypePrefix(lexer.KEYOF, p.parseKeyofTypeExpression)          // 'keyof' type operator
 	p.registerTypePrefix(lexer.TYPEOF, p.parseTypeofTypeExpression)        // 'typeof' type operator
+	p.registerTypePrefix(lexer.IMPORT, p.parseImportTypeExpression)        // import("x").T
 	p.registerTypePrefix(lexer.INFER, p.parseInferTypeExpression)          // 'infer' type operator
 	p.registerTypePrefix(lexer.TEMPLATE_START, p.parseTemplateLiteralType) // Template literal types
 	// NEW: Constructor types that start with 'new'
 	p.registerTypePrefix(lexer.NEW, p.parseConstructorTypeExpression) // Constructor types like 'new () => T'
 	p.registerTypePrefix(lexer.READONLY, func() Expression {          // 'readonly T[]' (readonly array type)
+		tok := p.curToken
 		p.nextToken() // consume 'readonly', parse the inner type
-		return p.parseTypeExpressionRecursive(TYPE_LOWEST)
+		// A type operator binds tighter than & and |: `readonly T[] | U`
+		// is (readonly T[]) | U.
+		inner := p.parseTypeExpressionRecursive(TYPE_INTERSECTION)
+		if inner == nil {
+			return nil
+		}
+		return &ReadonlyTypeExpression{Token: tok, Type: inner}
 	})
 	p.registerTypePrefix(lexer.ABSTRACT, func() Expression { // 'abstract new (...) => T'
 		p.nextToken() // consume 'abstract', next should be 'new'
@@ -363,7 +584,11 @@ func NewParser(l *lexer.Lexer) *Parser {
 			p.addError(p.curToken, fmt.Sprintf("expected 'new' after 'abstract' in type, got %s", p.curToken.Type))
 			return nil
 		}
-		return p.parseConstructorTypeExpression()
+		ct := p.parseConstructorTypeExpression()
+		if c, ok := ct.(*ConstructorTypeExpression); ok && c != nil {
+			c.IsAbstract = true
+		}
+		return ct
 	})
 	// Literal types in TYPE context too
 	p.registerTypePrefix(lexer.STRING, p.parseStringLiteral)
@@ -382,6 +607,15 @@ func NewParser(l *lexer.Lexer) *Parser {
 	p.registerTypePrefix(lexer.LBRACKET, p.parseTupleTypeExpression) // NEW: Tuple type literals like [string, number, boolean?]
 	// --- NEW: Leading pipe union types that start with '|' ---
 	p.registerTypePrefix(lexer.PIPE, p.parseLeadingPipeUnionType) // NEW: Leading pipe union types like | A | B
+	p.registerTypePrefix(lexer.BITWISE_AND, func() Expression {   // Leading ampersand: & A & B
+		p.nextToken()
+		return p.parseTypeExpression()
+	})
+	// Contextual keywords that name types or namespaces: `type.JSON` (a
+	// namespace named type), `from<T>`, `async.X`.
+	for _, kw := range []lexer.TokenType{lexer.TYPE, lexer.ASYNC, lexer.FROM, lexer.OF, lexer.GET, lexer.SET, lexer.STATIC, lexer.AS, lexer.OVERRIDE, lexer.SATISFIES, lexer.IS} {
+		p.registerTypePrefix(kw, p.parseKeywordTypeIdentifier)
+	}
 
 	// --- Register TYPE Infix Functions ---
 	p.registerTypeInfix(lexer.PIPE, p.parseUnionTypeExpression)               // TYPE context: '|' is union
@@ -405,23 +639,246 @@ func (p *Parser) Errors() []errors.PaseratiError {
 
 // SetDisallowSuper sets whether super expressions should be disallowed.
 // When true, parsing super will emit a SyntaxError (used for indirect eval).
+// SetTscDiagnostics makes the parser report and recover from errors the way
+// tsc does (see Parser.tscDiagnostics). Only for callers that type-check and do
+// not run the program: some early SyntaxErrors are left to the checker.
+func (p *Parser) SetTscDiagnostics(on bool) {
+	p.tscDiagnostics = on
+}
+
+// SetTarget sets tsc's --target as a year (5 for ES5, 2015 for ES6), for
+// target-dependent diagnostics in tscDiagnostics mode.
+func (p *Parser) SetTarget(year int) {
+	p.target = year
+}
+
+// SetExperimentalDecorators sets tsc's --experimentalDecorators, for the
+// placement rules of decorators in tscDiagnostics mode.
+func (p *Parser) SetExperimentalDecorators(on bool) {
+	p.experimentalDecorators = on
+}
+
 func (p *Parser) SetDisallowSuper(disallow bool) {
 	p.disallowSuper = disallow
+}
+
+// SetDisallowModuleSyntax switches this parse to the Script/FunctionBody
+// grammar goal: import/export declarations and import.meta become early
+// SyntaxErrors, matching PerformEval (ECMA-262 19.2.1.1) and
+// CreateDynamicFunction (20.2.1.1.1). Call this immediately after
+// constructing the parser, before any tokens are consumed - it also bumps
+// the "inside a non-async function" context so an unparenthesized top-level
+// 'await' in this parse is treated as a plain identifier reference rather
+// than an AwaitExpression, exactly as it already is inside an ordinary
+// (non-async) function body: neither eval nor a Function()/AsyncFunction()
+// body's outermost statement list is Module top-level, so top-level await
+// never applies there.
+func (p *Parser) SetDisallowModuleSyntax(disallow bool) {
+	p.disallowModuleSyntax = disallow
+	if disallow {
+		p.inNonAsyncFunction++
+	}
+}
+
+// SetAllowTopLevelReturn permits `return` outside any function. The
+// Function constructors use it: they compile their body as the top level of a
+// program that returns the function.
+func (p *Parser) SetAllowTopLevelReturn(allow bool) {
+	p.allowTopLevelReturn = allow
+}
+
+// SetAllowNewTarget permits new.target at the top level. Direct eval inside a
+// function uses it: the eval code sees the function's new.target.
+func (p *Parser) SetAllowNewTarget(allow bool) {
+	if allow {
+		p.newTargetDepth++
+	}
+}
+
+// SetAllowSuperProperty permits super property access at the top level.
+// Direct eval inside a function uses it: when that function is a method, the
+// eval code may reference its home object.
+func (p *Parser) SetAllowSuperProperty(allow bool) {
+	if allow {
+		p.superPropertyDepth++
+	}
 }
 
 // SetStrictMode sets whether the parser should operate in strict mode.
 // This is used for eval() to inherit strict mode from the calling context.
 func (p *Parser) SetStrictMode(strict bool) {
 	p.strictMode = strict
+	p.checkLegacyOctal(p.curToken)
+}
+
+// checkLegacyOctal reports a legacy octal / non-octal-decimal numeric literal
+// or string escape sequence met in strict mode code (ECMA-262 12.9.3.1,
+// 12.9.4.1). It runs as each token becomes current, since such tokens can
+// appear anywhere a literal can (including property names).
+func (p *Parser) checkLegacyOctal(tok *lexer.Token) {
+	if tok == nil || !tok.LegacyOctal {
+		return
+	}
+	if p.tscDiagnostics && tok.Type == lexer.NUMBER {
+		p.reportLegacyNumericLiteral(tok)
+		return
+	}
+	if !p.strictMode {
+		return
+	}
+	if tok.Type == lexer.NUMBER {
+		p.addError(tok, "Octal literals are not allowed in strict mode.")
+	} else {
+		p.addError(tok, "Octal escape sequences are not allowed in strict mode.")
+	}
+}
+
+// tokenAfter returns a position token for the first non-whitespace character
+// after tok (where tsc's scanner would start the next token), skipping
+// comments only when they are on the same line.
+func (p *Parser) tokenAfter(tok *lexer.Token) *lexer.Token {
+	src := p.l.Input()
+	line, col, pos := tok.Line, tok.Column+(tok.EndPos-tok.StartPos), tok.EndPos
+	for pos < len(src) {
+		switch src[pos] {
+		case ' ', '\t', '\r':
+			col++
+		case '\n':
+			line, col = line+1, 1
+		default:
+			return &lexer.Token{Line: line, Column: col, StartPos: pos, EndPos: pos}
+		}
+		pos++
+	}
+	return &lexer.Token{Line: line, Column: col, StartPos: pos, EndPos: pos}
+}
+
+// reportLegacyNumericLiteral reports a legacy octal (TS1121) or a decimal with
+// a leading zero (TS1489) the way tsc's scanner does: in any mode, with the
+// octal suggestion covering a preceding minus sign.
+func (p *Parser) reportLegacyNumericLiteral(tok *lexer.Token) {
+	digits := tok.Literal
+	if strings.ContainsAny(digits, "89.eE") {
+		p.addErrorWithCode(tok, "TS1489", "Decimals with leading zeros are not allowed.")
+		return
+	}
+	v, err := strconv.ParseUint(digits, 8, 64)
+	if err != nil {
+		return
+	}
+	at, literal := tok, "0o"+strconv.FormatUint(v, 8)
+	if p.prevToken != nil && p.prevToken.Type == lexer.MINUS {
+		at, literal = p.prevToken, "-"+literal
+	}
+	p.addErrorWithCode(at, "TS1121", "Octal literals are not allowed. Use the syntax '"+literal+"'.")
+}
+
+// dropSuppressedGrammarErrors implements tsc's rule that checker grammar errors
+// are not reported for a file that already has parse diagnostics.
+func (p *Parser) dropSuppressedGrammarErrors() []errors.PaseratiError {
+	if len(p.uncheckedSpans) > 0 {
+		kept := p.errors[:0:0]
+		for _, e := range p.errors {
+			if se, ok := e.(*errors.SyntaxError); ok && se.Grammar && p.inUncheckedSpan(se.Position.StartPos) {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		p.errors = kept
+	}
+	hasParse := false
+	for _, e := range p.errors {
+		if se, ok := e.(*errors.SyntaxError); !ok || (!se.Grammar && !se.Semantic) {
+			hasParse = true
+			break
+		}
+	}
+	if !hasParse {
+		return p.errors
+	}
+	kept := p.errors[:0:0]
+	for _, e := range p.errors {
+		if se, ok := e.(*errors.SyntaxError); ok && se.Grammar {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	p.errors = kept
+	return kept
+}
+
+func (p *Parser) inUncheckedSpan(pos int) bool {
+	for _, s := range p.uncheckedSpans {
+		if pos >= s[0] && pos < s[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// speculatively runs f with error recovery disabled (see Parser.speculating).
+func (p *Parser) speculatively(f func()) {
+	p.speculating++
+	defer func() { p.speculating-- }()
+	f()
+}
+
+// reportTokenDiags reports scanner diagnostics carried by a token (bad
+// escapes, unterminated literals, ...), like tsc's scanner error callback.
+func (p *Parser) reportTokenDiags(diags []lexer.TokenDiag) {
+	for _, d := range diags {
+		p.addErrorWithCode(&lexer.Token{Line: d.Line, Column: d.Column, StartPos: d.StartPos, EndPos: d.StartPos}, d.Code, d.Msg)
+	}
 }
 
 // nextToken advances the current and peek tokens.
 func (p *Parser) nextToken() {
+	p.prevToken = p.curToken
 	p.curToken = p.peekToken
+	p.checkLegacyOctal(p.curToken)
+	if p.curToken != nil && len(p.curToken.Diags) > 0 {
+		p.reportTokenDiags(p.curToken.Diags)
+	}
+	if p.jsx {
+		p.prePeek = p.l.SaveState()
+		p.prePeekCur = p.curToken
+	}
 	p.peekToken = p.tokenPool.Take(p.l.NextToken())
 	if debugParser && p.curToken != nil {
 		debugPrint("nextToken(): cur='%s' (%s), peek='%s' (%s)", p.curToken.Literal, p.curToken.Type, p.peekToken.Literal, p.peekToken.Type)
 	}
+}
+
+// skipObjectMemberMarker drops a `?` or `!` after an object literal member
+// name: tsc parses them on any member and its checker's
+// checkGrammarObjectLiteralExpression reports them (grammar errors).
+func (p *Parser) skipObjectMemberMarker() {
+	if !p.tscDiagnostics || !p.canRecover() || p.jsx || (!p.peekTokenIs(lexer.QUESTION) && !p.peekTokenIs(lexer.BANG)) {
+		return
+	}
+	switch p.lookAhead(1).Type {
+	case lexer.COLON, lexer.COMMA, lexer.RBRACE, lexer.LPAREN, lexer.LT, lexer.ASSIGN:
+	default:
+		return
+	}
+	marker := p.peekToken
+	p.peekToken = p.tokenPool.Take(p.l.NextToken())
+	if marker.Type == lexer.QUESTION {
+		p.addGrammarErrorWithCode(marker, "TS1162", "An object member cannot be declared optional.")
+	} else {
+		p.addGrammarErrorWithCode(marker, "TS1255", "A definite assignment assertion '!' is not permitted in this context.")
+	}
+}
+
+// skipEqualsAfterBlock is the end of tsc's parseBlock: an `=` right after a
+// block (`{ a } = b`, a destructuring assignment that needed parentheses) is
+// reported (TS2809) and skipped. cur is the block's '}'.
+func (p *Parser) skipEqualsAfterBlock() {
+	if !p.tscDiagnostics || !p.canRecover() || !p.curTokenIs(lexer.RBRACE) || !p.peekTokenIs(lexer.ASSIGN) {
+		return
+	}
+	p.addErrorWithCode(p.peekToken, "TS2809", "Declaration or statement expected. This '=' follows a block of statements, so if you intended to write a destructuring assignment, you might need to wrap the whole assignment in parentheses.")
+	p.nextToken()
 }
 
 // rescanPeekAsRegex rescans the peek token as a regex literal if it's a SLASH.
@@ -490,9 +947,13 @@ func (p *Parser) ParseProgram() (*Program, []errors.PaseratiError) {
 	program.Statements = []Statement{}
 	program.HoistedDeclarations = make(map[string]Expression) // Initialize map with Expression
 	program.Source = p.source                                 // Set source context for error reporting
+	initialStrict := p.strictMode
 
 	// Track if we're still in the directive prologue (for "use strict" detection)
 	inDirectivePrologue := true
+	// An earlier directive with a legacy octal escape becomes an error once a
+	// later "use strict" directive makes the whole prologue strict.
+	var octalDirective *lexer.Token
 
 	for p.curToken.Type != lexer.EOF {
 		if p.curTokenIs(lexer.RBRACE) {
@@ -503,14 +964,23 @@ func (p *Parser) ParseProgram() (*Program, []errors.PaseratiError) {
 		}
 		stmt := p.parseStatement()
 		if stmt != nil {
-			program.Statements = append(program.Statements, stmt)
+			program.Statements = appendFlatteningGroups(program.Statements, stmt)
 
 			// --- Directive Prologue Check for "use strict" ---
 			if inDirectivePrologue {
 				if exprStmt, isExprStmt := stmt.(*ExpressionStatement); isExprStmt && exprStmt != nil {
 					if strLit, isStrLit := exprStmt.Expression.(*StringLiteral); isStrLit && strLit != nil {
-						if strLit.Value == "use strict" {
+						// Directive Prologue matching is on the raw source text, not the
+						// cooked value - a literal with an escape sequence or line
+						// continuation (e.g. 'use str\ict' or 'use strict') must NOT
+						// be recognized as the "use strict" directive.
+						if strLit.Value == "use strict" && !strLit.HasEscape {
+							if octalDirective != nil && !p.strictMode {
+								p.addError(octalDirective, "Octal escape sequences are not allowed in strict mode.")
+							}
 							p.strictMode = true
+						} else if strLit.Token.LegacyOctal && octalDirective == nil {
+							octalDirective = strLit.Token
 						}
 						// Continue in directive prologue - more directives may follow
 					} else {
@@ -528,7 +998,7 @@ func (p *Parser) ParseProgram() (*Program, []errors.PaseratiError) {
 			// Check if the statement IS an ExpressionStatement containing a FunctionLiteral
 			if exprStmt, isExprStmt := stmt.(*ExpressionStatement); isExprStmt && exprStmt != nil {
 				if exprStmt.Expression != nil {
-					if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
+					if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil && !funcLit.Parenthesized {
 						// In JavaScript, duplicate function declarations are allowed
 						// The last declaration wins due to hoisting
 						program.HoistedDeclarations[funcLit.Name.Value] = funcLit // Store Expression
@@ -541,12 +1011,19 @@ func (p *Parser) ParseProgram() (*Program, []errors.PaseratiError) {
 				// Check if the exported declaration is a function
 				if exprStmt, isExprStmt := exportDecl.Declaration.(*ExpressionStatement); isExprStmt && exprStmt != nil {
 					if exprStmt.Expression != nil {
-						if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
+						if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil && !funcLit.Parenthesized {
 							// In JavaScript, duplicate function declarations are allowed
 							// The last declaration wins due to hoisting
 							program.HoistedDeclarations[funcLit.Name.Value] = funcLit // Store Expression
 						}
 					}
+				}
+			}
+			// `export default function F() {}` declares F like any other
+			// function declaration.
+			if exportDefault, ok := stmt.(*ExportDefaultDeclaration); ok && exportDefault != nil && exportDefault.IsDeclaration {
+				if funcLit, isFuncLit := exportDefault.Declaration.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
+					program.HoistedDeclarations[funcLit.Name.Value] = funcLit
 				}
 			}
 			// --- End Hoisting Check ---
@@ -558,29 +1035,146 @@ func (p *Parser) ParseProgram() (*Program, []errors.PaseratiError) {
 		}
 	}
 
-	return program, p.errors
+	p.checkScriptScope(program.Statements)
+	// Identifier/strict-mode early errors need the whole tree (strictness and
+	// function kinds are only known once bodies are parsed); skip them when
+	// parsing already failed, since the tree may be partial.
+	if !p.hasSyntaxErrors() {
+		p.checkEarlyErrors(program, initialStrict)
+	}
+	p.safeFinishBinding(program)
+	if p.jsFile && !p.jsdocSub {
+		if p.tscDiagnostics {
+			p.reportJSOnlySyntax(program)
+			p.checkJSDocFunctionTypes()
+		}
+		p.prependJSDocDeclarations(program)
+	}
+	program.UnresolvedPrivateNames = p.unresolvedPrivateNames
+	program.JSDocDiagnostics = p.jsdocDiags
+	program.UsesImportMeta = p.usesImportMeta
+
+	errs := p.dropSuppressedGrammarErrors()
+	program.HasParseErrors = len(errs) > 0
+	for _, e := range errs {
+		if se, ok := e.(*errors.SyntaxError); !ok || !se.Grammar && !se.Semantic {
+			program.HasParseDiagnostics = true
+			break
+		}
+	}
+	return program, errs
 }
 
 // --- Statement Parsing ---
 
 func (p *Parser) parseStatement() Statement {
+	start := p.curToken.StartPos
+	stmt := p.parseStatementNoDoc()
+	// A statement parser that gave up returns a nil *XStatement, which as a
+	// Statement interface is not == nil; callers append it to statement lists
+	// and the checker then trips over it. Make the failure an untyped nil.
+	if isTypedNilNode(stmt) {
+		return nil
+	}
+	if stmt != nil {
+		if doc := p.l.DocBefore(start); doc != "" {
+			attachDeclarationDoc(stmt, doc)
+			if p.jsFile {
+				if ds, de, ok := p.l.DocRangeBefore(start); ok {
+					p.applyJSDocToStatement(stmt, [2]int{ds, de})
+				}
+			}
+		}
+	}
+	return stmt
+}
+
+// isTypedNilNode reports whether n is a non-nil interface holding a nil pointer.
+func isTypedNilNode(n Node) bool {
+	if n == nil {
+		return false
+	}
+	v := reflect.ValueOf(n)
+	return v.Kind() == reflect.Ptr && v.IsNil()
+}
+
+// attachDeclarationDoc stores a JSDoc comment on the declaration a statement
+// introduces, looking through `export`, `export default` and function
+// declaration wrappers.
+func attachDeclarationDoc(stmt Statement, doc string) {
+	switch n := stmt.(type) {
+	case *ExportNamedDeclaration:
+		if n != nil && n.Declaration != nil {
+			attachDeclarationDoc(n.Declaration, doc)
+		}
+	case *ExportDefaultDeclaration:
+		if n != nil {
+			attachExpressionDoc(n.Declaration, doc)
+		}
+	case *ExpressionStatement:
+		if n != nil {
+			attachExpressionDoc(n.Expression, doc)
+		}
+	case *InterfaceDeclaration:
+		if n != nil {
+			n.Doc = doc
+		}
+	case *ClassDeclaration:
+		if n != nil {
+			n.Doc = doc
+		}
+	case *TypeAliasStatement:
+		if n != nil {
+			n.Doc = doc
+		}
+	}
+}
+
+func attachExpressionDoc(e Expression, doc string) {
+	switch n := e.(type) {
+	case *FunctionLiteral:
+		if n != nil {
+			n.Doc = doc
+		}
+	case *EnumDeclaration:
+		if n != nil {
+			n.Doc = doc
+		}
+	}
+}
+
+func (p *Parser) parseStatementNoDoc() Statement {
 	debugPrint("parseStatement: cur='%s' (%s), peek='%s' (%s)", p.curToken.Literal, p.curToken.Type, p.peekToken.Literal, p.peekToken.Type)
+	inSubStatement := p.inSubStatement
+	p.inSubStatement = false
+	if p.tscDiagnostics && p.canRecover() && p.curTokenIs(lexer.IDENT) && p.curToken.Literal == "accessor" && p.peekToken.Line == p.curToken.Line {
+		if stmt, ok := p.tscStatementModifier(); ok {
+			return stmt
+		}
+	}
 	switch p.curToken.Type {
 	case lexer.LET:
-		// Check if this is actually a let declaration or just 'let' as an identifier
-		// If followed by [, {, or identifier ON THE SAME LINE, it's a declaration
-		// If there's a newline before the next token, ASI applies and 'let' is an identifier
-		// Per ECMAScript, ExpressionStatement has lookahead restriction for `let [` but NOT `let {`
-		// However, if there's a LineTerminator between `let` and `{`, ASI inserts a semicolon
+		// Check if this is actually a let declaration or just 'let' as an identifier.
+		// In a statement list, `let` followed by [, {, or an identifier starts a
+		// LexicalDeclaration even across a line break - the declaration parses
+		// without ASI, so ASI never applies (`let \n x = 1` declares x).
+		// Where only a Statement is allowed (an if/loop body), a line break
+		// makes `let` an identifier expression statement ended by ASI; on the
+		// same line it is still parsed as a declaration, so that
+		// parseSubStatement can reject it.
 		hasNewlineBefore := p.peekToken.Line > p.curToken.Line
-		if !hasNewlineBefore &&
-			(p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LBRACE) || p.peekTokenIs(lexer.IDENT) ||
-				p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) {
+		startsBinding := p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LBRACE) || p.peekTokenIs(lexer.IDENT)
+		// An ExpressionStatement may never start with `let [`, so that is a
+		// declaration even across a line break (and rejected in a sub-statement).
+		if p.peekTokenIs(lexer.LBRACKET) || !hasNewlineBefore && (startsBinding || p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) {
 			return p.parseLetStatement()
-		} else {
-			// Treat 'let' as an identifier in an expression statement
-			return p.parseExpressionStatement()
 		}
+		if hasNewlineBefore && !inSubStatement && (startsBinding || p.peekTokenIs(lexer.LET) ||
+			p.peekTokenIs(lexer.YIELD) || p.peekTokenIs(lexer.AWAIT) || isContextualKeywordType(p.peekToken.Type)) {
+			return p.parseLetStatement()
+		}
+		// Treat 'let' as an identifier in an expression statement
+		return p.parseExpressionStatement()
 	case lexer.CONST:
 		return p.parseConstStatement()
 	case lexer.VAR: // Added case
@@ -593,14 +1187,22 @@ func (p *Parser) parseStatement() Statement {
 		p.rescanPeekAsRegex()
 		return stmt
 	case lexer.WHILE:
+		p.iterDepth++
 		stmt := p.parseWhileStatement()
+		p.iterDepth--
 		// After while body ending with }, next / should be regex
 		p.rescanPeekAsRegex()
 		return stmt
 	case lexer.DO:
-		return p.parseDoWhileStatement()
+		p.iterDepth++
+		doStmt := p.parseDoWhileStatement()
+		p.iterDepth--
+		return doStmt
 	case lexer.FOR:
+		p.iterDepth++
 		stmt := p.parseForStatement()
+		p.iterDepth--
+		p.checkForScope(stmt)
 		// After for body ending with }, next / should be regex
 		p.rescanPeekAsRegex()
 		return stmt
@@ -615,6 +1217,29 @@ func (p *Parser) parseStatement() Statement {
 		return p.parseEmptyStatement()
 	case lexer.CONTINUE:
 		return p.parseContinueStatement()
+	case lexer.PUBLIC, lexer.PRIVATE, lexer.PROTECTED, lexer.STATIC, lexer.READONLY:
+		if p.tscDiagnostics && p.canRecover() {
+			if stmt, ok := p.tscStatementModifier(); ok {
+				return stmt
+			}
+		}
+		if p.curTokenIs(lexer.STATIC) || p.curTokenIs(lexer.READONLY) {
+			return p.parseExpressionStatement()
+		}
+		// `public class A {}`: an accessibility modifier on a statement. tsc parses
+		// the declaration and its checker reports the modifier (TS1044 in a module
+		// body or at the top level, TS1184 in a block).
+		if p.canRecover() && p.peekToken.Line == p.curToken.Line && p.startsDeclaration(p.peekToken) {
+			modTok := p.curToken
+			if n := len(p.blockKinds); n == 0 || p.blockKinds[n-1] {
+				p.addGrammarErrorWithCode(modTok, "TS1044", "'"+modTok.Literal+"' modifier cannot appear on a module or namespace element.")
+			} else {
+				p.addGrammarErrorWithCode(modTok, "TS1184", "Modifiers cannot appear here.")
+			}
+			p.nextToken()
+			return p.parseStatement()
+		}
+		return p.parseExpressionStatement()
 	case lexer.TYPE:
 		// In TypeScript, 'type' is only a keyword when starting a type alias declaration.
 		// A type alias is: type Name = ... (where Name is an identifier or contextual keyword)
@@ -624,12 +1249,20 @@ func (p *Parser) parseStatement() Statement {
 		}
 		return p.parseExpressionStatement()
 	case lexer.INTERFACE:
+		// tsc: `interface` starts a declaration only when an identifier
+		// follows on the same line; otherwise it is an identifier (ASI).
+		if p.peekToken.Line != p.curToken.Line {
+			return p.parseExpressionStatement()
+		}
 		stmt := p.parseInterfaceDeclaration()
 		// After interface ending with }, next / should be regex
 		p.rescanPeekAsRegex()
 		return stmt
 	case lexer.SWITCH:
+		p.switchDepth++
 		stmt := p.parseSwitchStatement()
+		p.switchDepth--
+		p.checkSwitchScope(stmt)
 		// After switch ending with }, next / should be regex
 		p.rescanPeekAsRegex()
 		return stmt
@@ -637,6 +1270,7 @@ func (p *Parser) parseStatement() Statement {
 		stmt := p.parseFunctionDeclarationStatement()
 		// After function declaration ending with }, next / should be regex
 		p.rescanPeekAsRegex()
+		p.skipEqualsAfterBlock()
 		return stmt
 	case lexer.ASYNC:
 		// Check if this is 'async function' (declaration) or async arrow expression
@@ -647,6 +1281,17 @@ func (p *Parser) parseStatement() Statement {
 			// After async function declaration ending with }, next / should be regex
 			p.rescanPeekAsRegex()
 			return stmt
+		}
+		// `async class C {}`, `async enum E {}`, ...: a misplaced modifier. tsc parses
+		// the declaration and its checker reports TS1042 at the modifier.
+		if p.canRecover() && p.peekToken.Line == p.curToken.Line {
+			switch {
+			case p.peekTokenIs(lexer.CLASS), p.peekTokenIs(lexer.ENUM), p.peekTokenIs(lexer.INTERFACE),
+				p.peekTokenIs(lexer.IDENT) && (p.peekToken.Literal == "namespace" || p.peekToken.Literal == "module"):
+				p.addErrorWithCode(p.curToken, errors.TS1042, "'async' modifier cannot be used here.")
+				p.nextToken()
+				return p.parseStatement()
+			}
 		}
 		// Otherwise, treat as expression (async arrow function or 'async' as identifier)
 		return p.parseExpressionStatement()
@@ -670,6 +1315,35 @@ func (p *Parser) parseStatement() Statement {
 		// After abstract class declaration ending with }, next / should be regex
 		p.rescanPeekAsRegex()
 		return stmt
+	case lexer.DEFAULT:
+		// tsc takes `default` before a declaration for the modifier of a
+		// missing `export`, then parses the declaration.
+		if p.tscDiagnostics && p.canRecover() && p.peekToken.Line == p.curToken.Line {
+			switch p.peekToken.Type {
+			case lexer.CLASS, lexer.ABSTRACT, lexer.FUNCTION, lexer.INTERFACE, lexer.ASYNC:
+				p.addErrorWithCode(p.curToken, errors.TS1005, "'export' expected.")
+				p.nextToken()
+				return p.parseStatement()
+			}
+		}
+		if cannotStartStatement(p.curToken.Type) {
+			p.reportStatementStart()
+			return nil
+		}
+		return p.parseExpressionStatement()
+	case lexer.CATCH, lexer.FINALLY:
+		if !p.canRecover() || !p.stepBackForMissing() {
+			p.reportStatementStart()
+			return nil
+		}
+		// tsc parses a try statement whose 'try' and block are missing.
+		p.addErrorWithCode(p.peekToken, errors.TS1005, "'try' expected.")
+		stmt := &TryStatement{Token: p.peekToken, Body: &BlockStatement{Token: p.peekToken, HoistedDeclarations: map[string]Expression{}}}
+		if !p.parseTryClauses(stmt) {
+			return nil
+		}
+		p.rescanPeekAsRegex()
+		return stmt
 	case lexer.TRY:
 		stmt := p.parseTryStatement()
 		// After try/catch/finally ending with }, next / should be regex
@@ -682,15 +1356,48 @@ func (p *Parser) parseStatement() Statement {
 	case lexer.IMPORT:
 		// Check if this is import.meta, import(), or import declaration
 		if p.peekTokenIs(lexer.DOT) {
-			// This is import.meta, parse as expression statement
+			// This is import.meta/import.defer/import.source - parse as an
+			// expression statement; parseImportMetaExpression rejects it
+			// itself when disallowModuleSyntax is set.
 			return p.parseExpressionStatement()
 		}
 		if p.peekTokenIs(lexer.LPAREN) {
-			// This is import(), parse as expression statement (dynamic import)
+			// This is import(), parse as expression statement (dynamic
+			// import) - a Script-goal production, always allowed.
 			return p.parseExpressionStatement()
 		}
-		return p.parseImportDeclaration()
+		if p.disallowModuleSyntax {
+			p.addError(p.curToken, "SyntaxError: 'import' declarations are only valid in module code")
+		}
+		if p.isImportEquals() {
+			if decl := p.parseImportEqualsDeclaration(false); decl != nil {
+				return decl
+			}
+			return nil
+		}
+		// A nil *ImportDeclaration must not escape as a non-nil Statement.
+		if decl := p.parseImportDeclaration(); decl != nil {
+			return decl
+		}
+		return nil
 	case lexer.EXPORT:
+		if p.disallowModuleSyntax {
+			p.addError(p.curToken, "SyntaxError: 'export' declarations are only valid in module code")
+		}
+		// tsc parses `export <declaration>` anywhere; off the top level and
+		// out of a module body its checker reports the modifier (TS1184).
+		if p.tscDiagnostics && p.canRecover() && (inSubStatement || (len(p.blockKinds) > 0 && !p.blockKinds[len(p.blockKinds)-1])) &&
+			p.peekToken.Line == p.curToken.Line && p.startsDeclaration(p.peekToken) {
+			exportTok := p.curToken
+			p.addGrammarErrorWithCode(exportTok, "TS1184", "Modifiers cannot appear here.")
+			p.nextToken()
+			p.subStatementModifierError = inSubStatement
+			// Still an export to the checker, which binds it in the file scope.
+			if decl := p.parseStatement(); decl != nil && !reflect.ValueOf(decl).IsNil() {
+				return &ExportNamedDeclaration{Token: exportTok, Declaration: decl}
+			}
+			return nil
+		}
 		return p.parseExportDeclaration()
 	case lexer.LBRACE:
 		// Check if this is a block statement or destructuring assignment
@@ -701,6 +1408,7 @@ func (p *Parser) parseStatement() Statement {
 		stmt := p.parseBlockStatement()
 		// After block statement ending with }, next / should be regex
 		p.rescanPeekAsRegex()
+		p.skipEqualsAfterBlock()
 		return stmt
 	case lexer.RBRACE:
 		// End of current block scope; let the caller handle it
@@ -708,7 +1416,15 @@ func (p *Parser) parseStatement() Statement {
 	case lexer.IDENT:
 		// Handle TypeScript 'declare' keyword for ambient declarations
 		// declare const/let/var/function/class/interface/type/enum — no code emitted
-		if p.curToken.Literal == "declare" {
+		// tsc's isDeclaration: a modifier keyword followed by a line break
+		// is an identifier expression (ASI), not the start of a declaration.
+		if p.curToken.Literal == "declare" && p.peekToken.Line == p.curToken.Line {
+			if p.tscDiagnostics && p.canRecover() && p.peekToken.Line == p.curToken.Line &&
+				(p.peekToken.Literal == "using" || p.peekTokenIs(lexer.AWAIT)) && p.tscIsDeclaration() {
+				mod := p.curToken
+				p.nextToken()
+				return p.parseModifiedUsing(mod)
+			}
 			switch p.peekToken.Type {
 			case lexer.CONST, lexer.LET, lexer.VAR, lexer.FUNCTION, lexer.CLASS, lexer.INTERFACE, lexer.TYPE, lexer.ENUM, lexer.ASYNC, lexer.ABSTRACT:
 				return p.parseDeclareStatement()
@@ -718,6 +1434,15 @@ func (p *Parser) parseStatement() Statement {
 					p.nextToken() // move to 'namespace'
 					return p.parseNamespaceDeclaration(true)
 				}
+				// declare module "m" { ... } / declare global { ... }
+				// Always parsed: a body of only functions and constants
+				// declares them (@types/node's `declare module "net" {
+				// function connect(): Socket; }`).
+				if next := p.lookAhead(1); (p.peekToken.Literal == "module" && next.Type == lexer.STRING) ||
+					(p.peekToken.Literal == "global" && next.Type == lexer.LBRACE) {
+					p.nextToken() // move to 'module' / 'global'
+					return p.parseAmbientModuleDeclaration()
+				}
 				// declare module/global with empty body — skip silently.
 				// Only skip empty bodies to avoid suppressing TS1038 errors inside non-empty bodies.
 				if (p.peekToken.Literal == "module" || p.peekToken.Literal == "global") &&
@@ -726,10 +1451,25 @@ func (p *Parser) parseStatement() Statement {
 				}
 			}
 		}
+		// `global { ... }` inside `declare module "m" { ... }`: augments the
+		// global scope.
+		if p.curToken.Literal == "global" && p.peekTokenIs(lexer.LBRACE) && p.inAmbientContext > 0 {
+			if ns := p.parseAmbientModule(true); ns != nil {
+				return ns
+			}
+			return nil
+		}
 		// `namespace X { ... }` — TypeScript namespace declaration (contextual keyword).
-		if p.curToken.Literal == "namespace" &&
+		if p.curToken.Literal == "namespace" && p.peekToken.Line == p.curToken.Line &&
 			(p.peekTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) {
 			return p.parseNamespaceDeclaration(false)
+		}
+		// `using x = expr` — explicit resource management (contextual keyword).
+		if p.tscDiagnostics && p.curToken.Literal == "using" && p.tscIsDeclaration() {
+			return p.parseUsingStatement(p.curToken, false)
+		}
+		if p.startsUsingDeclaration() {
+			return p.parseUsingStatement(p.curToken, false)
 		}
 		// Check if this is a labeled statement (identifier followed by colon)
 		if p.peekTokenIs(lexer.COLON) {
@@ -747,13 +1487,39 @@ func (p *Parser) parseStatement() Statement {
 		if p.peekTokenIs(lexer.COLON) && p.inAsyncFunction == 0 {
 			return p.parseLabeledStatement()
 		}
+		// `await using x = expr` — async explicit resource management.
+		if p.tscDiagnostics && p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "using" {
+			// tsc's isAwaitUsingDeclaration; otherwise an await expression.
+			if p.tscIsDeclaration() {
+				awaitToken := p.curToken
+				p.nextToken() // Move to 'using'
+				return p.parseUsingStatement(awaitToken, true)
+			}
+			return p.parseExpressionStatement()
+		}
+		if p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "using" && p.peekToken.Line == p.curToken.Line {
+			awaitToken := p.curToken
+			p.nextToken() // Move to 'using'
+			if p.startsUsingDeclaration() {
+				return p.parseUsingStatement(awaitToken, true)
+			}
+			// Not a declaration after all (e.g. `await using` as an expression);
+			// fall through with 'using' as the current token.
+			return p.parseExpressionStatement()
+		}
 		return p.parseExpressionStatement()
 	case lexer.ILLEGAL:
-		// Handle ILLEGAL tokens by adding error and advancing
-		p.addError(p.curToken, fmt.Sprintf("illegal token: %s", p.curToken.Literal))
-		p.nextToken() // Advance past the ILLEGAL token to avoid infinite loop
+		// Report an ILLEGAL token (unless the scanner already did)
+		if len(p.curToken.Diags) == 0 {
+			p.reportIllegalToken(p.curToken)
+		}
+		// Statements end on their last token; the enclosing loop advances.
 		return nil
 	default:
+		if cannotStartStatement(p.curToken.Type) {
+			p.reportStatementStart()
+			return nil
+		}
 		return p.parseExpressionStatement()
 	}
 }
@@ -772,7 +1538,12 @@ func (p *Parser) isDestructuringAssignment() bool {
 
 // --- Function Declaration Statement Parsing ---
 func (p *Parser) parseFunctionDeclarationStatement() *ExpressionStatement {
+	// tsc: a statement-level `function` is a declaration and needs a name.
+	if p.tscDiagnostics && !p.peekTokenIs(lexer.ASTERISK) && !isIdentifierOrKeywordToken(p.peekToken) {
+		p.addErrorWithCode(p.peekToken, errors.TS1003, "Identifier expected.")
+	}
 	// Parse the function as an expression (FunctionLiteral)
+	p.parsingFunctionDeclaration = true
 	funcExpr := p.parseFunctionLiteral(false)
 	if funcExpr == nil {
 		// If function parsing failed, return an empty expression statement
@@ -800,6 +1571,7 @@ func (p *Parser) parseFunctionDeclarationStatement() *ExpressionStatement {
 // --- Async Function Declaration Statement Parsing ---
 func (p *Parser) parseAsyncFunctionDeclarationStatement() *ExpressionStatement {
 	// We're at the 'async' token, peek should be 'function'
+	asyncStart := p.curToken.StartPos // an async function's source text starts at 'async'
 	if !p.expectPeek(lexer.FUNCTION) {
 		return &ExpressionStatement{
 			Token:      p.curToken,
@@ -808,7 +1580,11 @@ func (p *Parser) parseAsyncFunctionDeclarationStatement() *ExpressionStatement {
 	}
 
 	// Parse the function as an expression (FunctionLiteral with IsAsync=true)
+	p.parsingFunctionDeclaration = true
 	funcExpr := p.parseFunctionLiteral(true)
+	if fl, ok := funcExpr.(*FunctionLiteral); ok {
+		fl.SourceStart = asyncStart + 1
+	}
 	if funcExpr == nil {
 		return &ExpressionStatement{
 			Token:      p.curToken,
@@ -833,11 +1609,38 @@ func (p *Parser) parseAsyncFunctionDeclarationStatement() *ExpressionStatement {
 // --- Class Declaration Statement Parsing ---
 func (p *Parser) parseClassDeclarationStatement() Statement {
 	// Parse the class as a proper declaration statement
-	return p.parseClassDeclaration()
+	stmt := p.parseClassDeclaration()
+	if cd, ok := stmt.(*ClassDeclaration); ok && cd != nil && cd.Body != nil && p.inAmbientContext == 0 {
+		p.checkAccessorsHaveBodies(cd.Body)
+	}
+	return stmt
+}
+
+// checkAccessorsHaveBodies reports, like tsc's checkGrammarAccessor, an accessor
+// without a body in a class that is neither ambient nor abstract.
+func (p *Parser) checkAccessorsHaveBodies(body *ClassBody) {
+	for _, sig := range body.MethodSigs {
+		if (sig.Kind == "getter" || sig.Kind == "setter") && !sig.IsAbstract {
+			p.addGrammarErrorWithCode(sig.Token, errors.TS1005, "'{' expected.")
+		}
+	}
 }
 
 func (p *Parser) parseAbstractClassDeclarationStatement() Statement {
 	// We're at the 'abstract' token, peek should be 'class'
+	if p.tscDiagnostics && p.canRecover() && p.peekToken.Line == p.curToken.Line {
+		// tsc takes `abstract` as a modifier of any declaration; its checker
+		// rejects it on anything but a class.
+		switch {
+		case p.peekTokenIs(lexer.INTERFACE), p.peekTokenIs(lexer.ENUM), p.peekTokenIs(lexer.FUNCTION),
+			p.peekTokenIs(lexer.VAR), p.peekTokenIs(lexer.LET), p.peekTokenIs(lexer.CONST),
+			p.peekTokenIs(lexer.TYPE),
+			p.peekTokenIs(lexer.IDENT) && (p.peekToken.Literal == "namespace" || p.peekToken.Literal == "module"):
+			p.addGrammarErrorWithCode(p.curToken, "TS1242", "'abstract' modifier can only appear on a class, method, or property declaration.")
+			p.nextToken()
+			return p.parseStatement()
+		}
+	}
 	if !p.expectPeek(lexer.CLASS) {
 		return &ExpressionStatement{
 			Token:      p.curToken,
@@ -846,6 +1649,7 @@ func (p *Parser) parseAbstractClassDeclarationStatement() Statement {
 	}
 
 	// Parse the class as a declaration (ClassDeclaration)
+	p.abstractClassPending = true
 	classDeclStmt := p.parseClassDeclaration()
 	if classDeclStmt == nil {
 		return &ExpressionStatement{
@@ -885,17 +1689,29 @@ func (p *Parser) parseDeclareStatement() Statement {
 	case lexer.INTERFACE, lexer.TYPE:
 		return p.parseStatement()
 	case lexer.CONST:
+		if p.peekTokenIs(lexer.ENUM) {
+			return p.skipDeclareBody() // declare const enum
+		}
 		return p.parseDeclareVarStatement()
 	case lexer.LET:
 		return p.parseDeclareVarStatement()
 	case lexer.VAR:
 		return p.parseDeclareVarStatement()
+	case lexer.ASYNC:
+		if !p.peekTokenIs(lexer.FUNCTION) {
+			break
+		}
+		if p.tscDiagnostics {
+			p.addGrammarErrorWithCode(p.curToken, "TS1040", "'async' modifier cannot be used in an ambient context.")
+		}
+		p.nextToken()
+		fallthrough
 	case lexer.FUNCTION:
 		sig := p.parseFunctionSignatureAllowOmittedReturn()
 		if sig == nil {
 			return nil
 		}
-		if p.peekTokenIs(lexer.LBRACE) {
+		if p.peekTokenIs(lexer.LBRACE) && !p.curTokenIs(lexer.SEMICOLON) {
 			p.addError(p.peekToken, "An implementation cannot be declared in ambient contexts.")
 			return sig
 		}
@@ -903,12 +1719,80 @@ func (p *Parser) parseDeclareStatement() Statement {
 		return sig
 	case lexer.CLASS:
 		return p.parseDeclareClassStatement()
+	case lexer.ABSTRACT:
+		if p.peekTokenIs(lexer.CLASS) {
+			return p.finishDeclareClass(p.parseAbstractClassDeclarationStatement())
+		}
+	case lexer.IDENT:
+		// `export declare namespace util { ... }` (a bare `declare namespace`
+		// is handled before this is reached).
+		if p.curToken.Literal == "namespace" &&
+			(p.peekTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) {
+			if ns := p.parseNamespaceDeclaration(true); ns != nil {
+				return ns
+			}
+			return nil
+		}
 	}
 
-	// For all other forms (enum, async, abstract, namespace),
+	// For all other forms (enum, async, namespace),
 	// skip tokens with balanced bracket tracking until we find a terminating semicolon
 	// at depth 0, or reach a point where ASI should apply.
 	return p.skipDeclareBody()
+}
+
+// IsDeclarationFile reports whether path names a TypeScript declaration file.
+func IsDeclarationFile(path string) bool {
+	if strings.HasSuffix(path, ".d.ts") || strings.HasSuffix(path, ".d.mts") || strings.HasSuffix(path, ".d.cts") {
+		return true
+	}
+	return ArbitraryDeclarationExtension(path) != ""
+}
+
+// ArbitraryDeclarationExtension is ".html" for a declaration file of a
+// file with an arbitrary extension ("component.d.html.ts"), or "".
+func ArbitraryDeclarationExtension(path string) string {
+	base, ok := strings.CutSuffix(path, ".ts")
+	if !ok {
+		return ""
+	}
+	i := strings.LastIndex(base, ".d.")
+	if i < 0 {
+		return ""
+	}
+	ext := base[i+2:]
+	if len(ext) < 2 || strings.ContainsAny(ext[1:], "./\\") {
+		return ""
+	}
+	return ext
+}
+
+// parseAmbientInitializer parses the initializer an ambient constant may
+// have (`declare const VERSION = "1.0";`, as .d.ts files declare literal
+// constants). It is not evaluated; a literal initializer without an
+// annotation gives the constant its literal type.
+func (p *Parser) parseAmbientInitializer(d *VarDeclarator) {
+	if !p.peekTokenIs(lexer.ASSIGN) {
+		return
+	}
+	p.nextToken() // '='
+	p.nextToken() // initializer
+	init := p.parseExpression(ASSIGNMENT)
+	if d.TypeAnnotation != nil || init == nil {
+		return
+	}
+	switch v := init.(type) {
+	case *StringLiteral, *NumberLiteral, *BigIntLiteral, *BooleanLiteral:
+		d.TypeAnnotation = init
+	case *PrefixExpression:
+		if _, ok := v.Right.(*NumberLiteral); ok && v.Operator == "-" {
+			d.TypeAnnotation = &PrefixExpression{Token: v.Token, Operator: "-", Right: v.Right}
+		}
+	case *TemplateLiteral:
+		if len(v.Parts) <= 1 {
+			d.TypeAnnotation = &Identifier{Token: v.Token, Value: "string"}
+		}
+	}
 }
 
 // parseDeclareVarStatement parses `declare const/let/var name: Type;`
@@ -920,9 +1804,24 @@ func (p *Parser) parseDeclareVarStatement() Statement {
 
 	p.nextToken() // Move past const/let/var to the identifier
 
+	// A binding pattern (`declare var [a, b];`) declares names tsc ignores in
+	// ambient code; skip the pattern.
+	if p.curTokenIs(lexer.LBRACKET) || p.curTokenIs(lexer.LBRACE) {
+		p.skipBalancedPattern()
+		if p.peekTokenIs(lexer.COLON) {
+			p.nextToken()
+			p.nextToken()
+			p.parseTypeExpression()
+		}
+		if p.peekTokenIs(lexer.SEMICOLON) {
+			p.nextToken()
+		}
+		return nil
+	}
+
 	// Parse declarator: name: Type
 	declarator := &VarDeclarator{}
-	if !p.curTokenIsIdentLike() {
+	if !p.curTokenIsIdentLike() && !p.isKeywordThatCanBeIdentifier(p.curToken.Type) {
 		p.addError(p.curToken, fmt.Sprintf("expected identifier after 'declare %s', got %s", varToken.Literal, p.curToken.Type))
 		return nil
 	}
@@ -934,6 +1833,7 @@ func (p *Parser) parseDeclareVarStatement() Statement {
 		p.nextToken() // Move to type expression start
 		declarator.TypeAnnotation = p.parseTypeExpression()
 	}
+	p.parseAmbientInitializer(declarator)
 
 	declarations := []*VarDeclarator{declarator}
 
@@ -952,6 +1852,7 @@ func (p *Parser) parseDeclareVarStatement() Statement {
 			p.nextToken()
 			d.TypeAnnotation = p.parseTypeExpression()
 		}
+		p.parseAmbientInitializer(d)
 		declarations = append(declarations, d)
 	}
 
@@ -1023,17 +1924,19 @@ func (p *Parser) isEmptyDeclareNamespace() bool {
 	// Don't skip if body has: declare (TS1038), export (TS2304), interface (TS1036), class —
 	// those tests need errors preserved via random-error LOOSE MODE.
 	depth := 1
-	scan := pos + 1
-	for depth > 0 {
-		tok := p.lookAhead(scan)
-		if tok.Type == lexer.EOF {
-			return false
-		}
+	empty := false
+	p.scanAhead(pos+1, func(tok lexer.Token) bool {
 		switch tok.Type {
+		case lexer.EOF:
+			return false
 		case lexer.LBRACE:
 			depth++
 		case lexer.RBRACE:
 			depth--
+			if depth == 0 {
+				empty = true
+				return false
+			}
 		default:
 			if depth == 1 {
 				if tok.Type == lexer.EXPORT || tok.Type == lexer.CLASS || tok.Type == lexer.INTERFACE {
@@ -1044,9 +1947,9 @@ func (p *Parser) isEmptyDeclareNamespace() bool {
 				}
 			}
 		}
-		scan++
-	}
-	return true
+		return true
+	})
+	return empty
 }
 
 // isEmptyNamespaceDeclaration checks via lookahead whether the current 'namespace' token
@@ -1085,17 +1988,19 @@ func (p *Parser) isEmptyNamespaceDeclaration() bool {
 	// 2. At depth ≥ 2: if we find 'declare' IDENT, it signals a nested ambient context that
 	//    TypeScript will flag TS1038 (declare inside ambient). Those tests need their errors.
 	depth := 1
-	scan := pos + 1
-	for depth > 0 {
-		tok := p.lookAhead(scan)
-		if tok.Type == lexer.EOF {
-			return false
-		}
+	empty := false
+	p.scanAhead(pos+1, func(tok lexer.Token) bool {
 		switch tok.Type {
+		case lexer.EOF:
+			return false
 		case lexer.LBRACE:
 			depth++
 		case lexer.RBRACE:
 			depth--
+			if depth == 0 {
+				empty = true
+				return false
+			}
 		default:
 			if depth == 1 && tok.Type != lexer.IDENT && tok.Type != lexer.DOT {
 				return false // real code at depth 1
@@ -1104,9 +2009,9 @@ func (p *Parser) isEmptyNamespaceDeclaration() bool {
 				return false // nested declare (TS1038 territory) — preserve random errors
 			}
 		}
-		scan++
-	}
-	return true
+		return true
+	})
+	return empty
 }
 
 // skipDeclareBody skips the body of a declare statement using balanced bracket tracking.
@@ -1152,8 +2057,11 @@ func (p *Parser) skipDeclareBody() Statement {
 func (p *Parser) parseTypeAliasStatement() *TypeAliasStatement {
 	stmt := &TypeAliasStatement{Token: p.curToken} // 'type' token
 
-	if !p.expectPeek(lexer.IDENT) {
-		return nil // Expected identifier after 'type'
+	// The name may be a contextual keyword: `type override<T> = ...`.
+	p.nextToken()
+	if !p.curTokenIsIdentLike() || p.curTokenIs(lexer.UNDEFINED) || p.curTokenIs(lexer.NULL) {
+		p.addError(p.curToken, "Identifier expected.")
+		return nil
 	}
 
 	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
@@ -1162,7 +2070,12 @@ func (p *Parser) parseTypeAliasStatement() *TypeAliasStatement {
 	stmt.TypeParameters = p.tryParseTypeParameters()
 
 	if !p.expectPeek(lexer.ASSIGN) {
-		return nil // Expected '=' after identifier
+		if !p.tscDiagnostics || !p.canRecover() {
+			return nil // Expected '=' after identifier
+		}
+		// tsc's parseExpected: the alias keeps its name (it still declares
+		// it, e.g. for duplicate checks) and the type is parsed from here
+		// (a missing one is "Type expected." at the same spot, deduplicated).
 	}
 
 	p.nextToken() // Consume '=', move to the start of the type expression
@@ -1184,8 +2097,22 @@ func (p *Parser) parseTypeAliasStatement() *TypeAliasStatement {
 
 // parseTypeExpression parses a type annotation, potentially including union types.
 func (p *Parser) parseTypeExpression() Expression {
+	// Any fresh type (tuple element, type argument, parenthesized type, ...)
+	// leaves the DisallowConditionalTypes context of an enclosing extends clause.
+	saved := p.disallowCondType
+	p.disallowCondType = false
+	defer func() { p.disallowCondType = saved }()
 	// Start parsing with the lowest type precedence
 	return p.parseTypeExpressionRecursive(TYPE_LOWEST)
+}
+
+// contextualTypeNameKeywords are keywords tsc's scanner treats as
+// identifiers, so they can name a type.
+var contextualTypeNameKeywords = map[lexer.TokenType]bool{
+	lexer.AWAIT: true, lexer.YIELD: true, lexer.ASYNC: true, lexer.GET: true, lexer.SET: true,
+	lexer.OF: true, lexer.FROM: true, lexer.AS: true, lexer.SATISFIES: true, lexer.IS: true,
+	lexer.TYPE: true, lexer.ABSTRACT: true, lexer.OVERRIDE: true, lexer.STATIC: true,
+	lexer.LET: true, lexer.INTERFACE: true, lexer.IMPLEMENTS: true,
 }
 
 // parseTypeExpressionRecursive handles precedence for type operators.
@@ -1195,6 +2122,28 @@ func (p *Parser) parseTypeExpressionRecursive(precedence int) Expression {
 
 	// --- MODIFIED: Use typePrefixParseFns ---
 	prefix := p.typePrefixParseFns[p.curToken.Type]
+	if prefix == nil && p.tscDiagnostics && (contextualTypeNameKeywords[p.curToken.Type] || lexerKeywordTypes[p.curToken.Type]) {
+		// A contextual keyword names a type like any identifier (tsc then
+		// fails to resolve it, e.g. `var v: await`).
+		tok := *p.curToken
+		tok.Type = lexer.IDENT
+		p.curToken = &tok
+		prefix = p.parseTypeIdentifier
+	}
+	if prefix == nil && p.canRecover() && p.curToken.Type != lexer.ILLEGAL {
+		// tsc parses a type reference whose name is missing: "Type expected."
+		// at the token (at the end of the previous one for end of input), which
+		// is left for the enclosing construct.
+		at := p.curToken
+		if at.Type == lexer.EOF && p.prevToken != nil {
+			at = &lexer.Token{Line: p.prevToken.Line, Column: p.prevToken.Column, StartPos: p.prevToken.EndPos, EndPos: p.prevToken.EndPos}
+		}
+		p.addErrorWithCode(at, "TS1110", "Type expected.")
+		if p.stepBackForMissing() {
+			return p.missingExpression()
+		}
+		return nil
+	}
 	if prefix == nil {
 		// Error: No function found to start parsing this token as a type
 		msg := fmt.Sprintf("unexpected token %s (%q) at start of type annotation",
@@ -1220,6 +2169,20 @@ func (p *Parser) parseTypeExpressionRecursive(precedence int) Expression {
 		if peekType == lexer.LBRACKET && p.peekToken.Line != p.curToken.Line {
 			return leftExp
 		}
+		if peekType == lexer.IS && p.peekToken.Line != p.curToken.Line {
+			// `x\n is T`: a type predicate needs `is` on the same line; otherwise the
+			// `is` starts the next member/statement.
+			return leftExp
+		}
+		if peekType == lexer.DOT && p.tscDiagnostics {
+			// A qualified name only extends a type name; after `this`, a
+			// literal or anything else the `.` is left for the caller.
+			switch leftExp.(type) {
+			case *Identifier, *MemberExpression, *ImportTypeExpression:
+			default:
+				return leftExp
+			}
+		}
 		infix := p.typeInfixParseFns[peekType] // Look in the TYPE infix map
 		if infix == nil {
 			// No infix type operator found or lower precedence for the peek token
@@ -1227,7 +2190,9 @@ func (p *Parser) parseTypeExpressionRecursive(precedence int) Expression {
 			return leftExp
 		}
 
-		debugPrint("parseTypeExpressionRecursive: Found TYPE infix for peek='%s' (%s), type precedence=%d", p.peekToken.Literal, peekType, p.peekTypePrecedence())
+		if debugParser {
+			debugPrint("parseTypeExpressionRecursive: Found TYPE infix for peek='%s' (%s), type precedence=%d", p.peekToken.Literal, peekType, p.peekTypePrecedence())
+		}
 		p.nextToken() // Consume the type operator token (e.g., '|' or '[')
 		debugPrint("parseTypeExpressionRecursive: After infix nextToken(), cur='%s' (%s)", p.curToken.Literal, p.curToken.Type)
 
@@ -1250,12 +2215,12 @@ func (p *Parser) parseFunctionTypeExpression() Expression {
 	startToken := p.curToken // '(' token
 
 	// Try to parse as function type parameter list
-	var parseErr error
-	params, restParam, parseErr := p.parseFunctionTypeParameterList()
-	if parseErr != nil {
+	sig, sigOK := p.parseTypeSignatureParams()
+	if !sigOK {
 		// Error already added by helper
 		return nil
 	}
+	params, restParam := sig.params, sig.rest
 
 	// Check if this is a function type (followed by '=>') or a parenthesized type
 	if p.peekTokenIs(lexer.ARROW) {
@@ -1263,6 +2228,9 @@ func (p *Parser) parseFunctionTypeExpression() Expression {
 		funcType := &FunctionTypeExpression{Token: startToken}
 		funcType.Parameters = params
 		funcType.RestParameter = restParam
+		funcType.OptionalParams = sig.optional
+		funcType.ThisType = sig.this
+		funcType.ParameterNames = sig.paramNames
 
 		p.nextToken() // Consume '=>'
 		p.nextToken() // Move to the return type
@@ -1275,6 +2243,9 @@ func (p *Parser) parseFunctionTypeExpression() Expression {
 	}
 
 	// Not followed by '=>', so this is a parenthesized type: (T)
+	if sig.bareName != nil {
+		return sig.bareName
+	}
 	// The "params" should contain exactly one type expression
 	if len(params) != 1 || restParam != nil {
 		// Invalid: parenthesized type must contain exactly one type
@@ -1287,168 +2258,19 @@ func (p *Parser) parseFunctionTypeExpression() Expression {
 	return params[0]
 }
 
-// --- NEW: Helper for parsing function type parameter list: (), (T1), (name: T1, T2) ---
-// This function should also correctly use parseTypeExpression internally.
+var errParamListReported = fmt.Errorf("parameter list error already reported")
+
+// parseFunctionTypeParameterList parses the `( ... )` of a function or
+// constructor type. See parseTypeSignatureParams.
 func (p *Parser) parseFunctionTypeParameterList() ([]Expression, Expression, error) {
-	// ... existing implementation looks okay, relies on parseTypeExpression calls ...
-	params := []Expression{}
-	var restParam Expression
-
-	if !p.curTokenIs(lexer.LPAREN) {
-		// Should not happen if called correctly
-		msg := fmt.Sprintf("internal parser error: parseFunctionTypeParameterList called without LPAREN, got %s", p.curToken.Type)
-		p.addError(p.curToken, msg)
-		return nil, nil, fmt.Errorf("%s", msg)
+	res, ok := p.parseTypeSignatureParams()
+	p.funcTypeOptional = res.optional
+	p.funcTypeThis = res.this
+	p.funcTypeNames = res.paramNames
+	if !ok {
+		return nil, nil, errParamListReported
 	}
-
-	// Handle empty parameter list: () => ...
-	if p.peekTokenIs(lexer.RPAREN) {
-		p.nextToken() // Consume ')'
-		return params, nil, nil
-	}
-
-	// Parse first parameter type
-	p.nextToken() // Consume '('
-
-	// Check for rest parameter
-	if p.curTokenIs(lexer.SPREAD) {
-		// This is a rest parameter: ...type
-		restParam = p.parseRestParameterType()
-		if restParam == nil {
-			return nil, nil, fmt.Errorf("failed to parse rest parameter type")
-		}
-		// Expect closing parenthesis after rest parameter
-		if p.curTokenIs(lexer.RPAREN) {
-			return params, restParam, nil
-		}
-		if !p.expectPeek(lexer.RPAREN) {
-			return nil, nil, fmt.Errorf("missing closing parenthesis after rest parameter")
-		}
-		return params, restParam, nil
-	}
-
-	// --- MODIFIED: Handle optional parameter name and 'this' parameter ---
-	if p.curTokenIs(lexer.THIS) && p.peekTokenIs(lexer.COLON) {
-		// 'this' parameter: (this: Type, ...) — consume and skip it, not part of call signature
-		p.nextToken()           // Consume 'this'
-		p.nextToken()           // Consume ':'
-		p.parseTypeExpression() // consume the type but discard it
-		if p.peekTokenIs(lexer.COMMA) {
-			p.nextToken() // Consume ','
-			p.nextToken() // Move to next parameter
-		} else {
-			// 'this' was the only parameter
-			if !p.expectPeek(lexer.RPAREN) {
-				return nil, nil, fmt.Errorf("missing closing parenthesis")
-			}
-			return params, restParam, nil
-		}
-	}
-	parsedFirstParam := false
-	if p.curTokenIs(lexer.IDENT) {
-		if p.peekTokenIs(lexer.QUESTION) {
-			// Optional parameter: name?: type
-			p.nextToken() // Consume IDENT
-			p.nextToken() // Consume '?'
-			if !p.curTokenIs(lexer.COLON) {
-				return nil, nil, fmt.Errorf("expected ':' after '?' in optional parameter")
-			}
-			p.nextToken() // Move to the actual type
-		} else if p.peekTokenIs(lexer.COLON) {
-			// Required parameter: name: type
-			p.nextToken() // Consume IDENT
-			p.nextToken() // Consume ':', move to the actual type
-		} else if p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RPAREN) {
-			params = append(params, &Identifier{
-				Token: &lexer.Token{Type: lexer.IDENT, Literal: "any"},
-				Value: "any",
-			})
-			parsedFirstParam = true
-		}
-		// else: just a type without parameter name
-	} // Now curToken should be the start of the type expression
-	// --- END MODIFICATION ---
-
-	if !parsedFirstParam {
-		paramType := p.parseTypeExpression() // This call will use the updated recursive function
-		if paramType == nil {
-			return nil, nil, fmt.Errorf("failed to parse first function type parameter")
-		}
-		params = append(params, paramType)
-	}
-
-	// Parse subsequent parameter types
-	for p.peekTokenIs(lexer.COMMA) {
-		p.nextToken() // Consume ','
-		p.nextToken() // Move to next token (could be IDENT or start of type)
-
-		// Handle trailing comma - if we see ')' after a comma, we're done
-		if p.curTokenIs(lexer.RPAREN) {
-			// This is a trailing comma, we're already at the closing paren
-			// Just return without expecting another RPAREN
-			return params, restParam, nil
-		}
-
-		// Check for rest parameter
-		if p.curTokenIs(lexer.SPREAD) {
-			// This is a rest parameter: ...type
-			restParam = p.parseRestParameterType()
-			if restParam == nil {
-				return nil, nil, fmt.Errorf("failed to parse rest parameter type")
-			}
-			// Expect closing parenthesis after rest parameter
-			if p.curTokenIs(lexer.RPAREN) {
-				return params, restParam, nil
-			}
-			if !p.expectPeek(lexer.RPAREN) {
-				return nil, nil, fmt.Errorf("missing closing parenthesis after rest parameter")
-			}
-			return params, restParam, nil
-		}
-
-		// --- MODIFIED: Handle optional parameter name ---
-		parsedParam := false
-		if p.curTokenIs(lexer.IDENT) {
-			if p.peekTokenIs(lexer.QUESTION) {
-				// Optional parameter: name?: type
-				p.nextToken() // Consume IDENT
-				p.nextToken() // Consume '?'
-				if !p.curTokenIs(lexer.COLON) {
-					return nil, nil, fmt.Errorf("expected ':' after '?' in optional parameter")
-				}
-				p.nextToken() // Move to the actual type
-			} else if p.peekTokenIs(lexer.COLON) {
-				// Required parameter: name: type
-				p.nextToken() // Consume IDENT
-				p.nextToken() // Consume ':', move to the actual type
-			} else if p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RPAREN) {
-				params = append(params, &Identifier{
-					Token: &lexer.Token{Type: lexer.IDENT, Literal: "any"},
-					Value: "any",
-				})
-				parsedParam = true
-			}
-			// else: just a type without parameter name
-		} // Now curToken should be the start of the type expression
-		// --- END MODIFICATION ---
-
-		if parsedParam {
-			continue
-		}
-
-		paramType := p.parseTypeExpression() // This call will use the updated recursive function
-		if paramType == nil {
-			return nil, nil, fmt.Errorf("failed to parse subsequent function type parameter")
-		}
-		params = append(params, paramType)
-	}
-
-	// Expect closing parenthesis
-	if !p.expectPeek(lexer.RPAREN) {
-		return nil, nil, fmt.Errorf("missing closing parenthesis in function type parameter list")
-	}
-
-	return params, restParam, nil
+	return res.params, res.rest, nil
 }
 
 // parseRestParameterType parses a rest parameter type like ...args: string[]
@@ -1463,8 +2285,15 @@ func (p *Parser) parseRestParameterType() Expression {
 	p.nextToken()
 
 	// Check if there's a parameter name (optional in type expressions)
-	if p.curTokenIs(lexer.IDENT) {
+	if (p.curTokenIs(lexer.LBRACKET) || p.curTokenIs(lexer.LBRACE)) && p.scanBindingPatternThenColon() {
+		// Binding pattern naming the rest parameter: ...[value]: T
+		p.skipBalancedPattern()
+		p.nextToken()
+	} else if p.isTypeParamNameToken(p.curToken) && p.peekTokenIs(lexer.COLON) {
 		// Skip the parameter name - we don't need it in type expressions
+		p.nextToken()
+	} else if p.curTokenIs(lexer.IDENT) && (p.peekTokenIs(lexer.RPAREN) || p.peekTokenIs(lexer.COMMA)) {
+		// `...args` without annotation
 		p.nextToken()
 	}
 
@@ -1538,7 +2367,10 @@ func (p *Parser) parseConditionalTypeExpression(left Expression) Expression {
 	// Parse the type after 'extends'
 	precedence := TYPE_CONDITIONAL
 	p.nextToken() // Consume the token starting the extends type
+	savedDisallow := p.disallowCondType
+	p.disallowCondType = true
 	conditionalExp.ExtendsType = p.parseTypeExpressionRecursive(precedence)
+	p.disallowCondType = savedDisallow
 	if conditionalExp.ExtendsType == nil {
 		return nil // Error parsing extends type
 	}
@@ -1551,7 +2383,7 @@ func (p *Parser) parseConditionalTypeExpression(left Expression) Expression {
 
 	// Parse the true type
 	p.nextToken() // Consume the token starting the true type
-	conditionalExp.TrueType = p.parseTypeExpressionRecursive(precedence)
+	conditionalExp.TrueType = p.parseTypeExpression()
 	if conditionalExp.TrueType == nil {
 		return nil // Error parsing true type
 	}
@@ -1564,7 +2396,7 @@ func (p *Parser) parseConditionalTypeExpression(left Expression) Expression {
 
 	// Parse the false type
 	p.nextToken() // Consume the token starting the false type
-	conditionalExp.FalseType = p.parseTypeExpressionRecursive(precedence)
+	conditionalExp.FalseType = p.parseTypeExpression()
 	if conditionalExp.FalseType == nil {
 		return nil // Error parsing false type
 	}
@@ -1636,16 +2468,23 @@ func (p *Parser) parseTupleTypeExpression() Expression {
 		debugPrint("parseTupleTypeExpression: Empty tuple")
 		return tupleTypeExp
 	}
+	if p.peekTokenIs(lexer.EOF) && p.canRecover() {
+		// End of input terminates the element list (tsc's isListTerminator).
+		p.expectPeekRecover(lexer.RBRACKET)
+		return tupleTypeExp
+	}
 
 	// Parse element list - advance to the first element
 	p.nextToken() // Move past '['
 
+	variadic := false
 	for !p.curTokenIs(lexer.RBRACKET) {
 		debugPrint("parseTupleTypeExpression: Parsing element, cur='%s'", p.curToken.Literal)
 
 		// Check for rest element syntax (...T[])
 		if p.curTokenIs(lexer.SPREAD) {
 			// Parse rest element: '...T[]'
+			tupleTypeExp.RestToken = p.curToken
 			p.nextToken() // Move past '...' to the type
 			if p.isTupleElementLabelStart() && p.peekTokenIs(lexer.COLON) {
 				p.nextToken() // Move to ':'
@@ -1662,16 +2501,20 @@ func (p *Parser) parseTupleTypeExpression() Expression {
 				debugPrint("parseTupleTypeExpression: Parsed rest element: %s", restType.String())
 			}
 
-			// After rest element, we must have either ',' followed by ']' or just ']'
+			// After a rest element: ']' (trailing rest) or ',' and more elements
+			// (a variadic tuple such as [...A, ...B] or [...T, number]).
 			if p.peekTokenIs(lexer.COMMA) {
 				p.nextToken() // Consume ','
 				if !p.peekTokenIs(lexer.RBRACKET) {
-					p.addError(p.peekToken, "rest element must be the last element in tuple type")
-					return nil
+					// Variadic tuples are not modelled by the tuple type; they
+					// are approximated by any[] below.
+					variadic = true
+					p.nextToken() // Move to the next element
+					continue
 				}
 				p.nextToken() // Move to ']'
 			} else if !p.peekTokenIs(lexer.RBRACKET) {
-				p.addError(p.peekToken, "expected ',' or ']' after rest element in tuple type")
+				p.addErrorWithCode(p.peekToken, errors.TS1005, "',' expected.")
 				return nil
 			} else {
 				p.nextToken() // Move to ']'
@@ -1733,8 +2576,20 @@ func (p *Parser) parseTupleTypeExpression() Expression {
 		return nil
 	}
 
-	debugPrint("parseTupleTypeExpression: Completed, elements: %d, rest: %v",
-		len(tupleTypeExp.ElementTypes), tupleTypeExp.RestElement != nil)
+	if debugParser {
+		debugPrint("parseTupleTypeExpression: Completed, elements: %d, rest: %v",
+			len(tupleTypeExp.ElementTypes), tupleTypeExp.RestElement != nil)
+	}
+
+	if variadic {
+		return &ArrayTypeExpression{
+			Token: tupleTypeExp.Token,
+			ElementType: &Identifier{
+				Token: &lexer.Token{Type: lexer.IDENT, Literal: "any"},
+				Value: "any",
+			},
+		}
+	}
 
 	return tupleTypeExp
 }
@@ -1752,307 +2607,68 @@ func (p *Parser) isTupleElementLabelStart() bool {
 func (p *Parser) parseLetStatement() Statement {
 	letToken := p.curToken // Save the 'let' token
 
-	// Peek at the next token to determine if it's a destructuring pattern
 	p.nextToken() // Move to what comes after 'let'
+	p.privateBindingName()
 
-	switch p.curToken.Type {
-	case lexer.LBRACKET:
-		// Array destructuring: let [a, b] = ...
-		return p.parseArrayDestructuringDeclaration(letToken, false, true)
-	case lexer.LBRACE:
-		// Object destructuring: let {a, b} = ...
-		return p.parseObjectDestructuringDeclaration(letToken, false, true)
-	case lexer.IDENT, lexer.YIELD, lexer.GET, lexer.SET, lexer.THROW, lexer.RETURN, lexer.LET, lexer.AWAIT,
-		lexer.STATIC, lexer.IMPLEMENTS, lexer.INTERFACE, lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.OF, lexer.FROM,
-		lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.UNDEFINED, lexer.NULL, lexer.READONLY, lexer.OVERRIDE, lexer.ABSTRACT:
-		// Regular identifier: let x = ... or let x = ..., y = ... (including contextual keywords and FutureReservedWords)
-		stmt := &LetStatement{Token: letToken}
-		firstDeclarator := &VarDeclarator{}
-		firstDeclarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-		// Optional Type Annotation
-		if p.peekTokenIs(lexer.COLON) {
-			p.nextToken() // Consume ':'
-			p.nextToken() // Consume token starting the type expression
-			firstDeclarator.TypeAnnotation = p.parseTypeExpression()
-			if firstDeclarator.TypeAnnotation == nil {
-				return nil
-			}
-		}
-
-		// Allow omitting = value, defaulting to undefined
-		if p.peekTokenIs(lexer.ASSIGN) {
-			p.nextToken() // Consume '='
-			p.nextToken() // Consume token starting the expression
-			// Use COMMA precedence to allow assignment expressions but stop at commas
-			// This enables: var result = [x, y] = [1, 2] while stopping at: var a = 1, b = 2
-			firstDeclarator.Value = p.parseExpression(COMMA)
-		}
-
-		stmt.Declarations = []*VarDeclarator{firstDeclarator}
-
-		// Parse additional declarations separated by commas
-		for p.peekTokenIs(lexer.COMMA) {
-			commaToken := p.peekToken
-			p.nextToken() // Consume ','
-
-			// TS1009: detect trailing comma before statement keywords or end-of-statement
-			if p.peekTokenIs(lexer.RETURN) || p.peekTokenIs(lexer.BREAK) ||
-				p.peekTokenIs(lexer.CONTINUE) || p.peekTokenIs(lexer.THROW) ||
-				p.peekTokenIs(lexer.SEMICOLON) || p.peekTokenIs(lexer.EOF) ||
-				p.peekTokenIs(lexer.RBRACE) {
-				p.addError(commaToken, "Trailing comma not allowed.")
-				break
-			}
-
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-				if declarator.TypeAnnotation == nil {
-					return nil
-				}
-			}
-
-			// Allow omitting = value, defaulting to undefined
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken() // Consume '='
-				p.nextToken() // Consume token starting the expression
-				// Use COMMA precedence to allow assignment expressions but stop at commas
-				declarator.Value = p.parseExpression(COMMA)
-			}
-
-			stmt.Declarations = append(stmt.Declarations, declarator)
-		}
-
-		// Set legacy fields for backward compatibility (first declaration)
-		if len(stmt.Declarations) > 0 {
-			stmt.Name = stmt.Declarations[0].Name
-			stmt.TypeAnnotation = stmt.Declarations[0].TypeAnnotation
-			stmt.Value = stmt.Declarations[0].Value
-			stmt.ComputedType = stmt.Declarations[0].ComputedType
-		}
-
-		// Optional semicolon
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
-		}
-
+	// Any declarator position may hold an identifier or a binding pattern, so
+	// the whole clause is parsed by one shared declarator-list parser - see
+	// parseVariableDeclarationList (paserati#159, #160).
+	switch {
+	case p.curTokenIs(lexer.LBRACKET), p.curTokenIs(lexer.LBRACE), p.curTokenIsIdentLike():
+		stmt := p.parseVariableDeclarationList(letToken, varDeclLet)
+		p.checkLexicalDeclarationNames(stmt)
+		p.checkDeclarationEnd(stmt)
 		return stmt
 	default:
-		p.addError(p.curToken, fmt.Sprintf("expected identifier or destructuring pattern after 'let', got %s", p.curToken.Type))
-		return nil
+		return p.badDeclarationListStart(letToken, "let")
 	}
+}
+
+// privateBindingName is tsc's parseIdentifierOrPattern for a private name
+// in a variable declaration: TS18029, then it is parsed as the binding name.
+func (p *Parser) privateBindingName() {
+	if !p.tscDiagnostics || !p.canRecover() || !p.curTokenIs(lexer.PRIVATE_IDENT) {
+		return
+	}
+	p.addErrorWithCode(p.curToken, "TS18029", "Private identifiers are not allowed in variable declarations.")
+	tok := *p.curToken
+	tok.Type = lexer.IDENT
+	p.curToken = &tok
 }
 
 func (p *Parser) parseConstStatement() Statement {
 	constToken := p.curToken // Save the 'const' token
 
-	// Peek at the next token to determine if it's a destructuring pattern
 	p.nextToken() // Move to what comes after 'const'
+	p.privateBindingName()
 
-	switch p.curToken.Type {
-	case lexer.ENUM:
+	switch {
+	case p.curTokenIs(lexer.ENUM):
 		// Const enum: const enum Name { ... }
 		return p.parseConstEnumDeclarationStatement(constToken)
-	case lexer.LBRACKET:
-		// Array destructuring: const [a, b] = ...
-		return p.parseArrayDestructuringDeclaration(constToken, true, true)
-	case lexer.LBRACE:
-		// Object destructuring: const {a, b} = ...
-		return p.parseObjectDestructuringDeclaration(constToken, true, true)
-	case lexer.IDENT, lexer.YIELD, lexer.GET, lexer.SET, lexer.THROW, lexer.RETURN, lexer.LET, lexer.AWAIT,
-		lexer.STATIC, lexer.IMPLEMENTS, lexer.INTERFACE, lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.OF, lexer.FROM,
-		lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.UNDEFINED, lexer.NULL, lexer.READONLY, lexer.OVERRIDE, lexer.ABSTRACT:
-		// Regular identifier: const x = ... or const x = ..., y = ... (including contextual keywords and FutureReservedWords)
-		stmt := &ConstStatement{Token: constToken}
-		firstDeclarator := &VarDeclarator{}
-		firstDeclarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-		// Optional Type Annotation
-		if p.peekTokenIs(lexer.COLON) {
-			p.nextToken() // Consume ':'
-			p.nextToken() // Consume the token starting the type expression
-			firstDeclarator.TypeAnnotation = p.parseTypeExpression()
-			if firstDeclarator.TypeAnnotation == nil {
-				return nil
-			}
-		}
-
-		// const requires initializer
-		if !p.expectPeek(lexer.ASSIGN) {
-			return nil
-		}
-
-		p.nextToken()                                    // Consume token starting the expression
-		firstDeclarator.Value = p.parseExpression(COMMA) // Use COMMA precedence to allow chained assignments but stop at comma
-
-		stmt.Declarations = []*VarDeclarator{firstDeclarator}
-
-		// Parse additional declarations separated by commas
-		for p.peekTokenIs(lexer.COMMA) {
-			p.nextToken() // Consume ','
-
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-				if declarator.TypeAnnotation == nil {
-					return nil
-				}
-			}
-
-			// const requires initializer for each declarator
-			if !p.expectPeek(lexer.ASSIGN) {
-				return nil
-			}
-
-			p.nextToken()                               // Consume token starting the expression
-			declarator.Value = p.parseExpression(COMMA) // Use COMMA precedence to allow chained assignments but stop at comma
-
-			stmt.Declarations = append(stmt.Declarations, declarator)
-		}
-
-		// Set legacy fields for backward compatibility (first declaration)
-		if len(stmt.Declarations) > 0 {
-			stmt.Name = stmt.Declarations[0].Name
-			stmt.TypeAnnotation = stmt.Declarations[0].TypeAnnotation
-			stmt.Value = stmt.Declarations[0].Value
-			stmt.ComputedType = stmt.Declarations[0].ComputedType
-		}
-
-		// Optional semicolon
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
-		}
-
+	case p.curTokenIs(lexer.LBRACKET), p.curTokenIs(lexer.LBRACE), p.curTokenIsIdentLike():
+		stmt := p.parseVariableDeclarationList(constToken, varDeclConst)
+		p.checkLexicalDeclarationNames(stmt)
+		p.checkDeclarationEnd(stmt)
 		return stmt
 	default:
-		p.addError(p.curToken, fmt.Sprintf("expected identifier or destructuring pattern after 'const', got %s", p.curToken.Type))
-		return nil
+		return p.badDeclarationListStart(constToken, "const")
 	}
 }
 
 func (p *Parser) parseVarStatement() Statement {
 	varToken := p.curToken // Save the 'var' token
 
-	// Peek at the next token to determine if it's a destructuring pattern
 	p.nextToken() // Move to what comes after 'var'
+	p.privateBindingName()
 
-	switch p.curToken.Type {
-	case lexer.LBRACKET:
-		// Array destructuring: var [a, b] = ...
-		return p.parseArrayDestructuringDeclaration(varToken, false, true)
-	case lexer.LBRACE:
-		// Object destructuring: var {a, b} = ...
-		debugPrint("// [PARSER DEBUG] parseVarStatement: detected LBRACE, calling parseObjectDestructuringDeclaration\n")
-		return p.parseObjectDestructuringDeclaration(varToken, false, true)
-	case lexer.IDENT, lexer.YIELD, lexer.GET, lexer.SET, lexer.THROW, lexer.RETURN, lexer.LET, lexer.AWAIT,
-		lexer.STATIC, lexer.IMPLEMENTS, lexer.INTERFACE, lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.OF,
-		lexer.UNDEFINED, lexer.NULL, lexer.FROM, lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.ABSTRACT:
-		// Regular identifier case (including contextual keywords, FutureReservedWords in non-strict mode,
-		// and global property names like undefined/null which are not reserved words)
-		// Note: 'abstract' was removed from the future reserved words list in ES5
-		stmt := &VarStatement{Token: varToken}
-		firstDeclarator := &VarDeclarator{}
-		firstDeclarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-		// Optional Type Annotation
-		if p.peekTokenIs(lexer.COLON) {
-			p.nextToken() // Consume ':'
-			p.nextToken() // Consume token starting the type expression
-			firstDeclarator.TypeAnnotation = p.parseTypeExpression()
-			if firstDeclarator.TypeAnnotation == nil {
-				return nil
-			}
-		}
-
-		// Allow omitting = value, defaulting to undefined
-		if p.peekTokenIs(lexer.ASSIGN) {
-			p.nextToken() // Consume '='
-			p.nextToken() // Consume token starting the expression
-			// Use COMMA precedence to allow assignment expressions but stop at commas
-			// This enables: var result = [x, y] = [1, 2] while stopping at: var a = 1, b = 2
-			firstDeclarator.Value = p.parseExpression(COMMA)
-		}
-
-		stmt.Declarations = []*VarDeclarator{firstDeclarator}
-
-		// Parse additional declarations separated by commas
-		for p.peekTokenIs(lexer.COMMA) {
-			commaToken := p.peekToken
-			p.nextToken() // Consume ','
-
-			// TS1009: detect trailing comma before statement keywords or end-of-statement
-			if p.peekTokenIs(lexer.RETURN) || p.peekTokenIs(lexer.BREAK) ||
-				p.peekTokenIs(lexer.CONTINUE) || p.peekTokenIs(lexer.THROW) ||
-				p.peekTokenIs(lexer.SEMICOLON) || p.peekTokenIs(lexer.EOF) ||
-				p.peekTokenIs(lexer.RBRACE) {
-				p.addError(commaToken, "Trailing comma not allowed.")
-				break
-			}
-
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-				if declarator.TypeAnnotation == nil {
-					return nil
-				}
-			}
-
-			// Allow omitting = value, defaulting to undefined
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken() // Consume '='
-				p.nextToken() // Consume token starting the expression
-				// Use COMMA precedence to allow assignment expressions but stop at commas
-				declarator.Value = p.parseExpression(COMMA)
-			}
-
-			stmt.Declarations = append(stmt.Declarations, declarator)
-		}
-
-		// Set legacy fields for backward compatibility (first declaration)
-		if len(stmt.Declarations) > 0 {
-			stmt.Name = stmt.Declarations[0].Name
-			stmt.TypeAnnotation = stmt.Declarations[0].TypeAnnotation
-			stmt.Value = stmt.Declarations[0].Value
-			stmt.ComputedType = stmt.Declarations[0].ComputedType
-		}
-
-		// Optional semicolon - Consume it here
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
-		}
-
+	switch {
+	case p.curTokenIs(lexer.LBRACKET), p.curTokenIs(lexer.LBRACE), p.curTokenIsIdentLike():
+		stmt := p.parseVariableDeclarationList(varToken, varDeclVar)
+		p.checkDeclarationEnd(stmt)
 		return stmt
 	default:
-		p.addError(p.curToken, fmt.Sprintf("expected identifier or destructuring pattern after 'var', got %s", p.curToken.Type))
-		return nil
+		return p.badDeclarationListStart(varToken, "var")
 	}
 }
 
@@ -2060,6 +2676,13 @@ func (p *Parser) parseReturnStatement() *ReturnStatement {
 	stmt := p.arena.NewReturnStatement()
 	stmt.Token = p.curToken
 	returnLine := p.curToken.Line
+	if p.functionDepth == 0 && !p.allowTopLevelReturn {
+		if p.inStaticBlock {
+			p.addErrorWithCode(p.curToken, "TS18041", "A 'return' statement cannot be used inside a class static block.")
+		} else {
+			p.addErrorWithCode(p.curToken, "TS1108", "A 'return' statement can only be used within a function body.")
+		}
+	}
 
 	// Check for ASI cases BEFORE consuming 'return':
 	// - If peek is on a different line, ASI applies
@@ -2087,9 +2710,8 @@ func (p *Parser) parseReturnStatement() *ReturnStatement {
 	} else {
 		// Parse the expression
 		stmt.ReturnValue = p.parseExpression(LOWEST)
-		// Optional semicolon - Consume it here
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
+		if stmt.ReturnValue != nil {
+			p.consumeStatementEnd()
 		}
 	}
 
@@ -2105,13 +2727,41 @@ func (p *Parser) parseIfStatement() *IfStatement {
 	}
 
 	p.nextToken() // Consume '(', move to condition
-	stmt.Condition = p.parseExpression(COMMA)
+	// LOWEST, not COMMA: an if condition sits inside its own parentheses, which
+	// is exactly the context where a raw comma operator is unambiguous and
+	// legal - `if (a, b)`. COMMA means "stop before consuming a comma", which is
+	// right for a genuinely comma-delimited context (declarator initializers,
+	// parameter defaults) and wrong here: parseExpression stopped after `a`,
+	// leaving the `,` for expectPeek(RPAREN) to reject with "')' expected"
+	// (#157). while/do-while/switch all already parse their parenthesized
+	// condition at LOWEST; if was the sole outlier.
+	stmt.Condition = p.parseExpression(LOWEST)
 	if stmt.Condition == nil {
 		return nil
 	}
 
 	if !p.expectPeek(lexer.RPAREN) {
+		if p.canRecover() {
+			// tsc keeps the statement (its condition still gets checked)
+			// with a missing consequence; keep it with an empty one.
+			stmt.Consequence = p.emptyRecoveryBlock()
+			return stmt
+		}
 		return nil
+	}
+	// An un-braced consequence starting with `/` is a regex literal, not
+	// division - RPAREN isn't in canBeRegexStart's set (correctly, since most
+	// of the time it closes a value-producing expression), so the peek ahead
+	// of it needs the same rescan every other statement-boundary token gets
+	// (#235).
+	p.rescanPeekAsRegex()
+
+	if p.peekTokenIs(lexer.RBRACE) && p.canRecover() {
+		// `if (c) }`: tsc parses a missing expression statement there
+		// (TS1109 at the `}`) and leaves the `}` to close the enclosing block.
+		p.addErrorWithCode(p.peekToken, "TS1109", "Expression expected.")
+		stmt.Consequence = p.emptyRecoveryBlock()
+		return stmt
 	}
 
 	// --- MODIFIED: Handle both block statements and single statements ---
@@ -2124,7 +2774,7 @@ func (p *Parser) parseIfStatement() *IfStatement {
 	} else {
 		// Single statement case: if (condition) statement
 		p.nextToken() // Move to the start of the statement
-		consequenceStmt := p.parseStatement()
+		consequenceStmt := p.parseSubStatement(subStatementIf)
 		if consequenceStmt == nil {
 			return nil
 		}
@@ -2168,7 +2818,7 @@ func (p *Parser) parseIfStatement() *IfStatement {
 		} else {
 			// --- NEW: Single statement case: else statement ---
 			p.nextToken() // Move to the start of the else statement
-			elseStmt := p.parseStatement()
+			elseStmt := p.parseSubStatement(subStatementIf)
 			if elseStmt == nil {
 				return nil
 			}
@@ -2185,17 +2835,123 @@ func (p *Parser) parseIfStatement() *IfStatement {
 	return stmt
 }
 
+// emptyRecoveryBlock stands in for a statement body the parser could not
+// parse (it has reported why), so the enclosing statement survives into the
+// tree for the checker.
+func (p *Parser) emptyRecoveryBlock() *BlockStatement {
+	return &BlockStatement{Token: p.curToken, HoistedDeclarations: make(map[string]Expression)}
+}
+
 func (p *Parser) parseExpressionStatement() *ExpressionStatement {
 	stmt := &ExpressionStatement{Token: p.curToken}
 
 	stmt.Expression = p.parseExpression(LOWEST)
 
-	// Optional semicolon - consume if next
-	if p.peekTokenIs(lexer.SEMICOLON) {
+	if stmt.Expression != nil && !isDeclarationLikeExpression(stmt.Expression) {
+		p.consumeStatementEnd()
+	} else if p.peekTokenIs(lexer.SEMICOLON) {
 		p.nextToken()
 	}
 
 	return stmt
+}
+
+// consumeStatementEnd consumes the optional ';' that ends a statement whose
+// last token is curToken. Automatic semicolon insertion (ECMA-262 12.10.1)
+// only applies before '}', at the end of input, or when a line terminator
+// precedes the next token, so `a b` or `{ 1 2 }` on one line is an error.
+func (p *Parser) consumeStatementEnd() {
+	if p.peekTokenIs(lexer.SEMICOLON) {
+		p.nextToken()
+		return
+	}
+	if p.peekTokenIs(lexer.RBRACE) || p.peekTokenIs(lexer.EOF) || p.peekToken.Line != p.curToken.Line || p.curTokenIs(lexer.SEMICOLON) {
+		return
+	}
+	p.addErrorWithCode(p.peekToken, errors.TS1005, "';' expected.")
+}
+
+// isDeclarationLikeExpression reports whether an expression statement is
+// really a declaration (function declarations are parsed as expression
+// statements for hoisting), which needs no terminating semicolon.
+func isDeclarationLikeExpression(expr Expression) bool {
+	switch e := expr.(type) {
+	case *FunctionLiteral:
+		return e.Name != nil && !e.Parenthesized
+	}
+	return false
+}
+
+// unterminatedRegex is tsc's reScanSlashToken for a `/` in expression
+// position that starts no complete regular expression: the literal runs to
+// the first unbalanced `)`, `]` or `}` (or the end of the line), minus
+// trailing whitespace and semicolons, and is reported as unterminated.
+func (p *Parser) unterminatedRegex() Expression {
+	if !p.tscDiagnostics || !p.canRecover() || p.source == nil || p.jsx ||
+		(!p.curTokenIs(lexer.SLASH) && !p.curTokenIs(lexer.SLASH_ASSIGN)) || p.peekToken.Line != p.curToken.Line {
+		return nil
+	}
+	src := p.source.Content
+	start := p.curToken.StartPos
+	if start < 0 || start >= len(src) || src[start] != '/' {
+		return nil
+	}
+	end := start + 1
+	inEscape, inClass := false, false
+	for end < len(src) && src[end] != '\n' && src[end] != '\r' {
+		ch := src[end]
+		switch {
+		case inEscape:
+			inEscape = false
+		case ch == '\\':
+			inEscape = true
+		case ch == '[':
+			inClass = true
+		case ch == ']' && inClass:
+			inClass = false
+		case ch == '/' && !inClass:
+			return nil // terminated: not this case
+		}
+		end++
+	}
+	pos := start + 1
+	classDepth, groupDepth := 0, 0
+	inEscape, inQuantifier := false, false
+scan:
+	for pos < end {
+		ch := src[pos]
+		switch {
+		case inEscape:
+			inEscape = false
+		case ch == '\\':
+			inEscape = true
+		case ch == '[':
+			classDepth++
+		case ch == ']' && classDepth > 0:
+			classDepth--
+		case classDepth > 0:
+		case ch == '{':
+			inQuantifier = true
+		case ch == '}' && inQuantifier:
+			inQuantifier = false
+		case inQuantifier:
+		case ch == '(':
+			groupDepth++
+		case ch == ')' && groupDepth > 0:
+			groupDepth--
+		case ch == ')' || ch == ']' || ch == '}':
+			break scan
+		}
+		pos++
+	}
+	for pos-1 > start && (src[pos-1] == ' ' || src[pos-1] == '\t' || src[pos-1] == ';') {
+		pos--
+	}
+	tok := p.curToken
+	p.addErrorWithCode(tok, "TS1161", "Unterminated regular expression literal.")
+	p.l.SetPosition(pos)
+	p.peekToken = p.tokenPool.Take(p.l.NextToken())
+	return &RegexLiteral{Token: tok, Pattern: src[start+1 : pos]}
 }
 
 // --- Expression Parsing (Pratt Parser) ---
@@ -2203,18 +2959,53 @@ func (p *Parser) parseExpressionStatement() *ExpressionStatement {
 func (p *Parser) parseExpression(precedence int) Expression {
 	debugPrint("parseExpression(prec=%d): cur='%s' (%s)", precedence, p.curToken.Literal, p.curToken.Type)
 	prefix := p.prefixParseFns[p.curToken.Type]
+	if p.tscDiagnostics && statementOnlyKeyword(p.curToken.Type) {
+		prefix = nil
+	}
 	if prefix == nil {
+		if re := p.unterminatedRegex(); re != nil {
+			return p.parseInfixContinuation(re, precedence)
+		}
 		p.noPrefixParseFnError(p.curToken.Type)
+		// Like tsc: report, treat the operand as missing and keep parsing at the
+		// offending token.
+		if p.canRecover() && p.stepBackForMissing() {
+			return p.parseInfixContinuation(p.missingExpression(), precedence)
+		}
 		return nil
 	}
+	yieldTok := p.curToken
 	leftExp := prefix()
 	// --- NIL CHECK AFTER PREFIX ---
 	if leftExp == nil {
 		debugPrint("parseExpression(prec=%d): prefix function for '%s' returned nil", precedence, p.curToken.Literal)
 		return nil // Prefix parsing failed, propagate nil
 	}
+	if yieldTok.Type == lexer.YIELD {
+		if _, ok := leftExp.(*YieldExpression); ok {
+			// YieldExpression is an AssignmentExpression: it cannot be the
+			// operand of a tighter operator (`void yield`, `a + yield b`), nor
+			// the left operand of one (`yield\n* 1` is `(yield) * 1`).
+			next := p.peekPrecedence()
+			newlineUpdate := (p.peekTokenIs(lexer.INC) || p.peekTokenIs(lexer.DEC)) && p.peekToken.Line > p.curToken.Line
+			if precedence > ASSIGNMENT || (next > COMMA && next > precedence && !newlineUpdate && !p.peekTokenIs(lexer.SEMICOLON)) {
+				p.addError(yieldTok, "Yield expression not allowed in this context")
+			}
+		}
+	}
 	debugPrint("parseExpression(prec=%d): after prefix, leftExp=%T, cur='%s', peek='%s'", precedence, leftExp, p.curToken.Literal, p.peekToken.Literal)
 
+	return p.parseInfixContinuation(leftExp, precedence)
+}
+
+// parseInfixContinuation runs the Pratt infix-climb loop over an already-parsed
+// left operand: it keeps consuming infix operators whose precedence is above
+// `precedence` and returns the combined expression. parseExpression is
+// prefix-parse + this loop; callers that had to stop an expression early (the
+// for-head, which parses at LESSGREATER so a following `in`/`of` is not eaten
+// as an operator) use it to resume once the stop is no longer needed.
+func (p *Parser) parseInfixContinuation(leftExp Expression, precedence int) Expression {
+loop:
 	for !p.peekTokenIs(lexer.SEMICOLON) && !p.curTokenIs(lexer.SEMICOLON) && precedence < p.peekPrecedence() {
 		// ASI restricted production: [no LineTerminator here] before postfix ++/--
 		// Per ECMAScript §12.9.3, if there is a LineTerminator between the left-hand
@@ -2223,6 +3014,59 @@ func (p *Parser) parseExpression(precedence int) Expression {
 		if (p.peekToken.Type == lexer.INC || p.peekToken.Type == lexer.DEC) && p.peekToken.Line > p.curToken.Line {
 			break
 		}
+		// tsc applies at most one postfix ++/-- (parsePostfixExpressionOrHigher):
+		// in `a++ ++` the second one starts the next statement.
+		// Nor is a postfix expression the object of a member access or call:
+		// in `a--.x` the `.` starts the next statement.
+		if p.tscDiagnostics {
+			switch p.peekToken.Type {
+			case lexer.INC, lexer.DEC, lexer.DOT, lexer.LBRACKET, lexer.LPAREN, lexer.OPTIONAL_CHAINING:
+				if u, ok := leftExp.(*UpdateExpression); ok && !u.Prefix {
+					break loop
+				}
+			}
+		}
+		// tsc returns an arrow function as a whole AssignmentExpression: in
+		// `() => {} || a` the `||` starts the next statement; only a comma
+		// can continue the expression, also around an assignment whose
+		// right side it ends. (A parenthesized arrow ends at its ')' and is
+		// an ordinary operand.)
+		if p.tscDiagnostics && p.arrowEnd == p.curToken.EndPos+1 && !p.peekTokenIs(lexer.COMMA) {
+			break
+		}
+		// tsc assigns only to a LeftHandSideExpression: after `a + b` or
+		// `await x` an `=` ends the expression (';' expected there).
+		if p.tscDiagnostics && assignmentTokens[p.peekToken.Type] && !tscIsLeftHandSide(leftExp) {
+			break
+		}
+		// TypeScript's non-null assertion `x!` likewise needs no line break
+		// before the `!`; otherwise the `!` starts the next statement.
+		if p.peekToken.Type == lexer.BANG && p.peekToken.Line > p.curToken.Line {
+			break
+		}
+		// `as` / `satisfies` are operators only on the same line as their
+		// operand: after a line break they begin a new statement (ASI).
+		if (p.peekToken.Type == lexer.AS || p.peekToken.Type == lexer.SATISFIES) && p.peekToken.Line > p.curToken.Line {
+			break
+		}
+
+		// An (unparenthesized) ArrowFunction is not a MemberExpression or
+		// LeftHandSideExpression, so `.`, `?.`, `[`, `(`, and tagged templates
+		// cannot continue it directly - real engines reject `(x) => {}[0]`
+		// even with no line terminator in between (paserati#292, found via a
+		// computed class field whose arrow-function initializer, with no
+		// trailing semicolon, was followed by another computed member:
+		// `[k1] = (x) => {}\n[k2]() {}` - without this check the Pratt climb
+		// happily kept consuming `[k2]` and `()` as if they were postfix
+		// operators on the arrow function, swallowing the next class member).
+		// `((x) => {})[0]` is fine - parseGroupedExpression marks that case
+		// Parenthesized.
+		if arrow, ok := leftExp.(*ArrowFunctionLiteral); ok && !arrow.Parenthesized {
+			switch p.peekToken.Type {
+			case lexer.DOT, lexer.OPTIONAL_CHAINING, lexer.LBRACKET, lexer.LPAREN, lexer.TEMPLATE_START:
+				return leftExp
+			}
+		}
 
 		infix := p.infixParseFns[p.peekToken.Type]
 		if infix == nil {
@@ -2230,7 +3074,9 @@ func (p *Parser) parseExpression(precedence int) Expression {
 			return leftExp
 		}
 
-		debugPrint("parseExpression(prec=%d): found infix for peek='%s' (%s), precedence=%d", precedence, p.peekToken.Literal, p.peekToken.Type, p.peekPrecedence())
+		if debugParser {
+			debugPrint("parseExpression(prec=%d): found infix for peek='%s' (%s), precedence=%d", precedence, p.peekToken.Literal, p.peekToken.Type, p.peekPrecedence())
+		}
 		p.nextToken()
 		debugPrint("parseExpression(prec=%d): after infix nextToken(), cur='%s' (%s)", precedence, p.curToken.Literal, p.curToken.Type)
 
@@ -2268,7 +3114,7 @@ func (p *Parser) parseIdentifier() Expression {
 			TypeAnnotation: nil, // No type annotation in this shorthand syntax
 		}
 		// parseArrowFunctionBodyAndFinish expects curToken to be '=>'
-		return p.parseArrowFunctionBodyAndFinish(nil, []*Parameter{param}, nil, nil, false)
+		return p.parseArrowFunctionBodyAndFinish(ident.Token.StartPos, nil, []*Parameter{param}, nil, nil, false)
 	}
 
 	debugPrint("parseIdentifier (VALUE context): Just identifier '%s', returning.", ident.Value)
@@ -2313,11 +3159,7 @@ func (p *Parser) parseNumberLiteral() Expression {
 			}
 		}
 		if isLegacyOctal {
-			// Legacy octal literals are not allowed in strict mode
-			if p.strictMode {
-				p.addError(p.curToken, "Octal literals are not allowed in strict mode")
-				return nil
-			}
+			// Strict mode rejection happens in checkLegacyOctal.
 			base = 8
 			prefixLen = 0 // No prefix to strip - the 0 is part of the number but strconv handles it
 		}
@@ -2357,8 +3199,18 @@ func (p *Parser) parseNumberLiteral() Expression {
 			// Check if it's an overflow - for very large integers, fall back to float64 parsing
 			// JavaScript numbers are IEEE 754 doubles, so this is the correct behavior
 			if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
-				// Try parsing as float64 instead
-				floatVal, floatErr := strconv.ParseFloat(cleanedLiteral, 64)
+				var floatVal float64
+				var floatErr error
+				if base == 10 {
+					floatVal, floatErr = strconv.ParseFloat(cleanedLiteral, 64)
+				} else if n, ok := new(big.Int).SetString(cleanedLiteral, base); ok {
+					// 0b/0o/0x: the exact integer, rounded to the nearest
+					// double (Infinity past the range). ParseFloat would read
+					// binary and octal digits as decimal.
+					floatVal, _ = new(big.Float).SetInt(n).Float64()
+				} else {
+					floatErr = fmt.Errorf("invalid base-%d digits", base)
+				}
 				if floatErr != nil {
 					msg := fmt.Sprintf("could not parse %q as number: %v", rawLiteral, floatErr)
 					p.addError(p.curToken, msg)
@@ -2424,6 +3276,13 @@ func (p *Parser) parseBigIntLiteral() Expression {
 func (p *Parser) parseNegativeLiteralType() Expression {
 	minusToken := p.curToken
 	p.nextToken()
+	if p.curToken.Type == lexer.BIGINT {
+		// `-1n`: a negative bigint literal type.
+		if big, ok := p.parseBigIntLiteral().(*BigIntLiteral); ok && big != nil {
+			return &PrefixExpression{Token: minusToken, Operator: "-", Right: big}
+		}
+		return nil
+	}
 	if p.curToken.Type != lexer.NUMBER {
 		p.addError(p.curToken, fmt.Sprintf("expected number after '-' in type, got %s", p.curToken.Type))
 		return nil
@@ -2449,7 +3308,29 @@ func (p *Parser) parseStringLiteral() Expression {
 	lit := p.arena.NewStringLiteral()
 	lit.Token = p.curToken
 	lit.Value = p.curToken.Literal
+	lit.HasEscape = p.curToken.HasEscape
 	return lit
+}
+
+// parseUntaggedTemplateLiteral parses a template literal in expression
+// position. Only tagged templates may contain NotEscapeSequences (their
+// cooked value is undefined); anywhere else they are early SyntaxErrors.
+func (p *Parser) parseUntaggedTemplateLiteral() Expression {
+	startTok := p.curToken
+	expr := p.parseTemplateLiteral()
+	if tl, ok := expr.(*TemplateLiteral); ok {
+		for _, part := range tl.Parts {
+			if sp, ok := part.(*TemplateStringPart); ok && sp.CookedIsUndefined {
+				if len(tl.EscapeDiags) > 0 {
+					p.reportTokenDiags(tl.EscapeDiags)
+				} else {
+					p.addError(startTok, "Invalid escape sequence in template literal.")
+				}
+				return expr
+			}
+		}
+	}
+	return expr
 }
 
 // parseTemplateLiteral parses template literals with interpolations
@@ -2480,6 +3361,7 @@ func (p *Parser) parseTemplateLiteral() Expression {
 				CookedIsUndefined: p.curToken.CookedIsUndefined,
 			}
 			lit.Parts = append(lit.Parts, stringPart)
+			lit.EscapeDiags = append(lit.EscapeDiags, p.curToken.TemplateDiags...)
 			expectingString = false
 			p.nextToken()
 		} else if p.curTokenIs(lexer.TEMPLATE_INTERPOLATION) {
@@ -2501,11 +3383,23 @@ func (p *Parser) parseTemplateLiteral() Expression {
 
 			// Expect closing brace }
 			if !p.expectPeek(lexer.RBRACE) {
+				if p.tscDiagnostics && p.canRecover() {
+					// tsc's parseTemplateSpan: the missing '}' is reported
+					// and the template ends here with what was parsed.
+					return lit
+				}
 				p.addError(p.curToken, "expected '}' to close template interpolation")
 				return nil
 			}
 			p.nextToken()          // Move past }
 			expectingString = true // After expression, we expect a string
+		} else if p.curTokenIs(lexer.ILLEGAL) && len(p.curToken.Diags) > 0 {
+			// Unterminated template: the scanner already reported it (TS1160).
+			// Like tsc, treat the template as ending here.
+			if expectingString {
+				lit.Parts = append(lit.Parts, &TemplateStringPart{Value: "", Raw: "", CookedIsUndefined: false})
+			}
+			return lit
 		} else {
 			// Unexpected token
 			p.addError(p.curToken, fmt.Sprintf("unexpected token in template literal: %s", p.curToken.Type))
@@ -2571,8 +3465,19 @@ func (p *Parser) parseRegexLiteral() Expression {
 	pattern := literal[1:lastSlash] // Extract pattern between slashes
 	flags := literal[lastSlash+1:]  // Extract flags after last slash
 
-	// Basic regex pattern validation: check for unmatched parentheses
-	p.validateRegexPattern(pattern)
+	// The pattern and flags are early errors: an invalid literal is a
+	// SyntaxError when the script is parsed, not when it is evaluated.
+	if p.tscDiagnostics && p.target != 0 {
+		p.checkRegexFlagTargets(literal, lastSlash)
+	}
+	if p.tscDiagnostics {
+		// tsc's scanner reports only the specific diagnostics below; it has
+		// no equivalent of the engine's pattern validation.
+		p.checkRegexScannerDiags(literal, lastSlash, flags)
+	} else if err := jsregex.Validate(pattern, flags); err != nil {
+		p.addError(p.curToken, "SyntaxError: "+err.Error())
+		return nil
+	}
 
 	return &RegexLiteral{
 		Token:   p.curToken,
@@ -2581,37 +3486,30 @@ func (p *Parser) parseRegexLiteral() Expression {
 	}
 }
 
-// validateRegexPattern checks for basic regex syntax errors like unmatched parentheses.
-func (p *Parser) validateRegexPattern(pattern string) {
-	depth := 0
-	inCharClass := false
-	for i := 0; i < len(pattern); i++ {
-		ch := pattern[i]
-		if ch == '\\' {
-			i++ // skip next char (escaped)
-			continue
+// regexFlagTargets is the first --target (as a year) supporting each flag,
+// with tsc's name for it.
+var regexFlagTargets = map[rune]struct {
+	year int
+	name string
+}{
+	'd': {2022, "es2022"},
+	's': {2018, "es2018"},
+	'u': {2015, "es6"},
+	'v': {2024, "es2024"},
+	'y': {2015, "es6"},
+}
+
+// checkRegexFlagTargets reports TS1501 for each flag of a regex literal that
+// the --target does not support, at the flag.
+func (p *Parser) checkRegexFlagTargets(literal string, lastSlash int) {
+	tok := p.curToken
+	col := tok.Column + len(utf16.Encode([]rune(literal[:lastSlash+1])))
+	for i, ch := range literal[lastSlash+1:] {
+		ft, ok := regexFlagTargets[ch]
+		if ok && p.target < ft.year {
+			at := &lexer.Token{Line: tok.Line, Column: col + i, StartPos: tok.StartPos + lastSlash + 1 + i, EndPos: tok.StartPos + lastSlash + 2 + i}
+			p.addErrorWithCode(at, "TS1501", "This regular expression flag is only available when targeting '"+ft.name+"' or later.")
 		}
-		if inCharClass {
-			if ch == ']' {
-				inCharClass = false
-			}
-			continue
-		}
-		switch ch {
-		case '[':
-			inCharClass = true
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth < 0 {
-				p.addError(p.curToken, "')' expected.")
-				return
-			}
-		}
-	}
-	if depth > 0 {
-		p.addError(p.curToken, "')' expected.")
 	}
 }
 
@@ -2624,6 +3522,15 @@ func (p *Parser) parseSuperExpression() Expression {
 		p.addError(p.curToken, "SyntaxError: 'super' keyword unexpected here")
 		return nil
 	}
+	if p.superPropertyDepth == 0 && (p.peekTokenIs(lexer.DOT) || p.peekTokenIs(lexer.LBRACKET)) {
+		if p.tscDiagnostics {
+			// tsc's checkSuperExpression: no class or object-literal member
+			// encloses this super property access.
+			p.addSemanticErrorWithCode(p.curToken, "TS2660", "'super' can only be referenced in members of derived classes or object literal expressions.")
+		} else {
+			p.addError(p.curToken, "SyntaxError: 'super' keyword unexpected here")
+		}
+	}
 	return &SuperExpression{Token: p.curToken}
 }
 
@@ -2635,6 +3542,18 @@ func (p *Parser) parseNewExpression() Expression {
 		p.nextToken() // Move to '.'
 		if p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "target" {
 			p.nextToken() // Move to 'target'
+			// Neither `new` nor `target` may be spelled with escapes: a
+			// token whose source span is longer than its text had some.
+			if newToken.EndPos-newToken.StartPos != len("new") || p.curToken.EndPos-p.curToken.StartPos != len("target") {
+				p.addError(newToken, "SyntaxError: Keyword must not contain escaped characters")
+			}
+			if p.tscDiagnostics {
+				if p.tscNewTargetBad {
+					p.addSemanticErrorWithCode(newToken, "TS17013", "Meta-property 'new.target' is only allowed in the body of a function declaration, function expression, or constructor.")
+				}
+			} else if p.newTargetDepth == 0 {
+				p.addError(newToken, "SyntaxError: new.target expression is not allowed here")
+			}
 			return &NewTargetExpression{Token: newToken}
 		} else {
 			// Error: new. followed by something other than 'target'
@@ -2645,16 +3564,40 @@ func (p *Parser) parseNewExpression() Expression {
 
 	// Regular new expression
 	ne := &NewExpression{Token: newToken}
+	if p.tscDiagnostics && p.peekTokenIs(lexer.LT) {
+		// tsc's parseMemberExpressionOrHigher has no type assertion: the
+		// callee is missing, and `<T>Foo()` parses on as it would anyway.
+		p.addErrorWithCode(p.peekToken, errors.TS1109, "Expression expected.")
+	}
 
 	// Move to the next token (constructor identifier/expression)
 	p.nextToken()
+	startsWithImport := p.curTokenIs(lexer.IMPORT)
 
 	// Parse the constructor expression (identifier, member expression, etc.)
 	ne.Constructor = p.parseExpression(CALL)
 
+	// An ImportCall is not a MemberExpression, so `new import(...)` (and
+	// `new import.defer(...)`/`new import.source(...)`) is a SyntaxError;
+	// `new import.meta` and `new (import(...))` are fine.
+	if startsWithImport && isImportCall(leftmostOperand(ne.Constructor)) {
+		p.addError(newToken, "SyntaxError: import() cannot be used with 'new'")
+	}
+
 	// Check for tagged template: new tag`template` -> new (tag`template`)
 	// Tagged templates should be part of the constructor, not the arguments
-	for p.peekTokenIs(lexer.TEMPLATE_START) {
+	for p.peekTokenIs(lexer.TEMPLATE_START) || (ne.Constructor != nil && isTaggedTemplate(ne.Constructor) && (p.peekTokenIs(lexer.DOT) || p.peekTokenIs(lexer.LBRACKET))) {
+		if !p.peekTokenIs(lexer.TEMPLATE_START) {
+			// Member accesses after the template still belong to the callee:
+			// new tag`x`.member() is new (tag`x`.member)().
+			infix := p.infixParseFns[p.peekToken.Type]
+			p.nextToken()
+			ne.Constructor = infix(ne.Constructor)
+			if ne.Constructor == nil {
+				return nil
+			}
+			continue
+		}
 		p.nextToken() // Move to template start (curToken is now TEMPLATE_START)
 		template := p.parseTemplateLiteral()
 		if template == nil {
@@ -2684,6 +3627,23 @@ func (p *Parser) parseNewExpression() Expression {
 	return ne
 }
 
+// isTaggedTemplate reports whether a new expression's callee so far ends in
+// a tagged template, possibly followed by member accesses.
+func isTaggedTemplate(e Expression) bool {
+	for {
+		switch x := e.(type) {
+		case *TaggedTemplateExpression:
+			return true
+		case *MemberExpression:
+			e = x.Object
+		case *IndexExpression:
+			e = x.Left
+		default:
+			return false
+		}
+	}
+}
+
 func (p *Parser) parseImportMetaExpression() Expression {
 	importToken := p.curToken // Save the 'import' token
 
@@ -2692,10 +3652,19 @@ func (p *Parser) parseImportMetaExpression() Expression {
 		p.nextToken() // Move to '.'
 		if p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "meta" {
 			p.nextToken() // Move to 'meta'
+			if p.curToken.HasEscape {
+				p.addError(p.curToken, "Keyword must not contain escaped characters")
+			}
+			if p.disallowModuleSyntax {
+				p.addError(importToken, "SyntaxError: 'import.meta' is only valid in module code")
+			}
+			p.usesImportMeta = true
 			return &ImportMetaExpression{Token: importToken}
 		} else if p.peekTokenIs(lexer.IDENT) && (p.peekToken.Literal == "defer" || p.peekToken.Literal == "source") {
 			importPhase := p.peekToken.Literal
 			p.nextToken() // Move to 'defer' or 'source'
+			// import.defer(...) / import.source(...) are ImportCalls, valid
+			// in Script and eval code like import(...).
 
 			// Expect LPAREN after defer/source
 			if !p.expectPeek(lexer.LPAREN) {
@@ -2715,16 +3684,27 @@ func (p *Parser) parseImportMetaExpression() Expression {
 				p.addError(importToken, "import."+importPhase+"() expects exactly one argument")
 				return nil
 			}
+			if _, isSpread := args[0].(*SpreadElement); isSpread {
+				p.addError(importToken, "SyntaxError: spread is not allowed in import."+importPhase+"()")
+				return nil
+			}
 
 			// Both defer and source use the same AST node for now (deferred import)
 			// They have similar semantics - loading modules in a deferred manner
 			return &DeferredImportExpression{
 				Token:  importToken,
 				Source: args[0],
+				Phase:  importPhase,
 			}
 		} else {
-			// Error: import. followed by something other than 'meta', 'defer', or 'source'
-			p.addError(p.peekToken, "expected 'meta', 'defer', or 'source' after 'import.'")
+			// tsc parses `import.<name>` for any identifier name and the checker
+			// reports TS17012 on the name.
+			if p.isIdentifierNameToken(p.peekToken) {
+				p.nextToken()
+				p.addSemanticErrorWithCode(p.curToken, "TS17012", "'"+p.curToken.Literal+"' is not a valid meta-property for keyword 'import'. Did you mean 'meta'?")
+				return &ImportMetaExpression{Token: importToken}
+			}
+			p.addErrorWithCode(p.peekToken, errors.TS1003, "Identifier expected.")
 			return nil
 		}
 	}
@@ -2737,6 +3717,12 @@ func (p *Parser) parseImportMetaExpression() Expression {
 		// import ( AssignmentExpression ,opt )
 		// import ( AssignmentExpression , AssignmentExpression ,opt )
 
+		// tsc parses the call's arguments like any other call and leaves the
+		// count, spread and attribute errors to the checker.
+		if p.tscDiagnostics {
+			return p.parseImportCallLoose(importToken)
+		}
+
 		// Check if we have an empty argument list: import()
 		if p.peekTokenIs(lexer.RPAREN) {
 			p.nextToken() // consume )
@@ -2747,6 +3733,9 @@ func (p *Parser) parseImportMetaExpression() Expression {
 		// Parse first argument (specifier) as AssignmentExpression
 		// Use ARG_SEPARATOR precedence to allow assignment but stop at commas
 		p.nextToken() // advance to first argument
+		if p.curTokenIs(lexer.SPREAD) {
+			p.addError(p.curToken, "SyntaxError: spread is not allowed in import()")
+		}
 		specifier := p.parseExpression(ARG_SEPARATOR)
 		if specifier == nil {
 			p.addError(p.curToken, "import() requires a module specifier argument")
@@ -2762,6 +3751,9 @@ func (p *Parser) parseImportMetaExpression() Expression {
 			// Check if there's a second argument (not just trailing comma)
 			if !p.peekTokenIs(lexer.RPAREN) {
 				p.nextToken()
+				if p.curTokenIs(lexer.SPREAD) {
+					p.addError(p.curToken, "SyntaxError: spread is not allowed in import()")
+				}
 				options = p.parseExpression(ARG_SEPARATOR)
 				if options == nil {
 					p.addError(p.curToken, "invalid import options expression")
@@ -2792,13 +3784,22 @@ func (p *Parser) parseImportMetaExpression() Expression {
 }
 
 func (p *Parser) parseFunctionLiteral(isAsync bool) Expression {
+	// A plain function's parameters, like its body, cannot use super
+	// properties, whatever encloses it.
+	savedSuperProp := p.superPropertyDepth
+	p.superPropertyDepth = 0
+	defer func() { p.superPropertyDepth = savedSuperProp }()
 	lit := &FunctionLiteral{Token: p.curToken}
 	lit.IsAsync = isAsync // Set BEFORE parsing body so context tracking works
+	isDeclaration := p.parsingFunctionDeclaration
+	p.parsingFunctionDeclaration = false
 
 	// Check for generator syntax (function*)
+	var asteriskTok *lexer.Token
 	if p.peekTokenIs(lexer.ASTERISK) {
 		p.nextToken() // Consume the '*'
 		lit.IsGenerator = true
+		asteriskTok = p.curToken
 	}
 
 	// Optional Function Name (can be IDENT or contextual keywords like yield, get, type, etc.)
@@ -2809,7 +3810,10 @@ func (p *Parser) parseFunctionLiteral(isAsync bool) Expression {
 		p.peekTokenIs(lexer.TYPE) || p.peekTokenIs(lexer.FROM) ||
 		p.peekTokenIs(lexer.OF) || p.peekTokenIs(lexer.AS) ||
 		p.peekTokenIs(lexer.ASYNC) || p.peekTokenIs(lexer.STATIC) ||
-		p.peekTokenIs(lexer.WITH) {
+		p.peekTokenIs(lexer.WITH) || p.peekTokenIs(lexer.SATISFIES) ||
+		p.peekTokenIs(lexer.IS) || p.peekTokenIs(lexer.INFER) ||
+		p.peekTokenIs(lexer.READONLY) || p.peekTokenIs(lexer.OVERRIDE) ||
+		p.peekTokenIs(lexer.ABSTRACT) || p.peekTokenIs(lexer.KEYOF) {
 		p.nextToken() // Consume name identifier/keyword
 		// Create identifier from token (works for both IDENT and keywords)
 		lit.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
@@ -2861,11 +3865,31 @@ func (p *Parser) parseFunctionLiteral(isAsync bool) Expression {
 		lit.ReturnTypeAnnotation = nil // No annotation provided
 	}
 
-	// Check if this is a function signature (ends with semicolon) or implementation (has body)
-	if p.peekTokenIs(lexer.SEMICOLON) {
+	// Check if this is a function signature (ends with semicolon, or by ASI
+	// at a line break, `}` or the end) or implementation (has body)
+	if p.peekTokenIs(lexer.SEMICOLON) || (!p.peekTokenIs(lexer.LBRACE) &&
+		(p.peekToken.Line > p.curToken.Line || p.peekTokenIs(lexer.RBRACE) || p.peekTokenIs(lexer.EOF))) {
 		// This is a function signature, not an implementation - return FunctionSignature instead
-		p.nextToken() // Consume semicolon
+		if p.peekTokenIs(lexer.SEMICOLON) {
+			p.nextToken() // Consume semicolon
+		}
 
+		if asteriskTok != nil && p.tscDiagnostics {
+			// checkGrammarForGenerator
+			if p.inAmbientContext > 0 || p.ambientFile {
+				p.addGrammarErrorWithCode(asteriskTok, "TS1221", "Generators are not allowed in an ambient context.")
+			} else {
+				p.addGrammarErrorWithCode(asteriskTok, "TS1222", "An overload signature cannot be declared as a generator.")
+			}
+		}
+		if p.tscDiagnostics && p.canRecover() {
+			// checkParameter: an initializer needs a body.
+			for _, param := range lit.Parameters {
+				if param != nil && param.DefaultValue != nil {
+					p.addSemanticErrorWithCode(param.Token, "TS2371", "A parameter initializer is only allowed in a function or constructor implementation.")
+				}
+			}
+		}
 		sig := &FunctionSignature{
 			Token:                lit.Token,
 			Name:                 lit.Name,
@@ -2878,6 +3902,10 @@ func (p *Parser) parseFunctionLiteral(isAsync bool) Expression {
 		return sig
 	}
 
+	if isDeclaration && p.tscDiagnostics && !p.peekTokenIs(lexer.LBRACE) {
+		// parseFunctionBlockOrSemicolon(…, Diagnostics._0_or_1_expected)
+		p.addErrorWithCode(p.peekToken, "TS1144", "'{' or ';' expected.")
+	}
 	if !p.expectPeek(lexer.LBRACE) {
 		p.inGenerator = savedGeneratorContext // Restore on error
 		return nil
@@ -2906,7 +3934,7 @@ func (p *Parser) parseFunctionLiteral(isAsync bool) Expression {
 	// Save strict mode state before parsing body
 	savedStrictMode := p.strictMode
 
-	lit.Body = p.parseFunctionBodyWithDirectives() // Includes consuming RBRACE and directive prologue handling
+	lit.Body = p.parseFunctionBody(lit.Parameters, lit.RestParameter, bodyFunction) // Includes directive prologue handling
 
 	// Restore strict mode after parsing function body
 	p.strictMode = savedStrictMode
@@ -2942,16 +3970,14 @@ func (p *Parser) parseFunctionSignatureAllowOmittedReturn() *FunctionSignature {
 func (p *Parser) parseFunctionSignatureInternal(allowOmittedReturn bool) *FunctionSignature {
 	sig := &FunctionSignature{Token: p.curToken} // 'function' token
 
-	// Function name is required for overloads
-	if !p.expectPeek(lexer.IDENT) {
-		return nil
-	}
-
-	nameIdentExpr := p.parseIdentifier()
-	nameIdent, ok := nameIdentExpr.(*Identifier)
-	if !ok {
-		msg := fmt.Sprintf("expected identifier for function name, got %s", p.curToken.Type)
-		p.addError(p.curToken, msg)
+	// Function name is required for overloads (an identifier, or a contextual
+	// keyword such as `as`/`type`/`of` used as one)
+	var nameIdent *Identifier
+	if p.peekIsIdentifierLike() || p.peekTokenIs(lexer.UNDEFINED) || p.peekTokenIs(lexer.YIELD) || p.peekTokenIs(lexer.AWAIT) || p.peekTokenIs(lexer.LET) {
+		p.nextToken()
+		nameIdent = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+	} else {
+		p.peekError(lexer.IDENT)
 		return nil
 	}
 	sig.Name = nameIdent
@@ -2983,6 +4009,7 @@ func (p *Parser) parseFunctionSignatureInternal(allowOmittedReturn bool) *Functi
 		if p.peekTokenIs(lexer.SEMICOLON) {
 			p.nextToken()
 		}
+		sig.HasBody = p.peekTokenIs(lexer.LBRACE)
 		return sig
 	}
 
@@ -3003,7 +4030,24 @@ func (p *Parser) parseFunctionSignatureInternal(allowOmittedReturn bool) *Functi
 
 // --- MODIFIED: parseFunctionParameters to handle Parameter struct & types ---
 // Returns ([]*Parameter, *RestParameter)
+//
+// cur is the opening '(' on entry and the closing ')' on exit. Like tsc, the list
+// is parsed permissively: parameter modifiers, a `this` parameter anywhere and a
+// rest parameter that is not last are accepted here, and reported as the
+// checker/grammar diagnostics tsc gives for them.
 func (p *Parser) parseFunctionParameters(allowParameterProperties bool) ([]*Parameter, *RestParameter, error) {
+	if p.jsFile && !p.jsdocSub {
+		params, rest, err := p.parseFunctionParametersNoDoc(allowParameterProperties)
+		p.applyJSDocToParams(params, rest)
+		return params, rest, err
+	}
+	return p.parseFunctionParametersNoDoc(allowParameterProperties)
+}
+
+func (p *Parser) parseFunctionParametersNoDoc(allowParameterProperties bool) ([]*Parameter, *RestParameter, error) {
+	if p.canRecover() {
+		return p.parseParameterListRecover(allowParameterProperties)
+	}
 	parameters := []*Parameter{}
 	var restParam *RestParameter
 
@@ -3013,103 +4057,234 @@ func (p *Parser) parseFunctionParameters(allowParameterProperties bool) ([]*Para
 		return parameters, nil, nil
 	}
 
-	p.nextToken() // Consume '(' or ',' to get to the first parameter name
+	for first := true; ; first = false {
+		p.nextToken() // Consume '(' or ',' to get to the next parameter
 
-	// Check if first parameter is a rest parameter
-	if p.curTokenIs(lexer.SPREAD) {
-		// Parse rest parameter
-		restParam = p.parseRestParameter()
-		if restParam == nil {
-			return nil, nil, fmt.Errorf("failed to parse rest parameter")
+		// Parameter decorators: @dec x (tsc parses them anywhere and its checker
+		// decides where they are valid).
+		var paramDecorators []*Decorator
+		if p.curTokenIs(lexer.AT) {
+			paramDecorators = p.parseDecoratorList()
 		}
-		if !p.expectPeek(lexer.RPAREN) {
-			return nil, nil, fmt.Errorf("expected closing parenthesis after rest parameter")
+
+		// Rest parameter
+		if p.curTokenIs(lexer.SPREAD) {
+			rest := p.parseRestParameter()
+			if rest == nil {
+				return nil, nil, fmt.Errorf("failed to parse rest parameter")
+			}
+			restParam = rest
+			if p.peekTokenIs(lexer.COMMA) && p.canRecover() {
+				// A rest parameter must be last (checker grammar error TS1014); keep
+				// parsing the parameters after it.
+				p.addGrammarErrorWithCode(rest.Token, "TS1014", "A rest parameter must be last in a parameter list.")
+				p.nextToken() // ','
+				if p.peekTokenIs(lexer.RPAREN) {
+					p.nextToken()
+					return parameters, restParam, nil
+				}
+				goto nextParam
+			}
+			if !p.expectPeek(lexer.RPAREN) {
+				return nil, nil, fmt.Errorf("expected closing parenthesis after rest parameter")
+			}
+			return parameters, restParam, nil
 		}
-		return parameters, restParam, nil
+
+		{
+			param, err := p.parseOneParameter(allowParameterProperties, first, paramDecorators)
+			if err != nil {
+				return nil, nil, err
+			}
+			parameters = append(parameters, param)
+		}
+
+		if !p.peekTokenIs(lexer.COMMA) {
+			break
+		}
+		p.nextToken() // Consume ','
+		// Trailing comma (comma followed by closing paren)
+		if p.peekTokenIs(lexer.RPAREN) {
+			p.nextToken() // Consume ')'
+			return parameters, restParam, nil
+		}
+		continue
+
+	nextParam:
+		// after a non-final rest parameter: the next parameter starts after the ','
+		{
+			p.nextToken()
+			var decs []*Decorator
+			if p.curTokenIs(lexer.AT) {
+				decs = p.parseDecoratorList()
+			}
+			if p.curTokenIs(lexer.SPREAD) {
+				rest := p.parseRestParameter()
+				if rest == nil {
+					return nil, nil, fmt.Errorf("failed to parse rest parameter")
+				}
+				restParam = rest
+			} else {
+				param, err := p.parseOneParameter(allowParameterProperties, false, decs)
+				if err != nil {
+					return nil, nil, err
+				}
+				parameters = append(parameters, param)
+			}
+			if p.peekTokenIs(lexer.COMMA) {
+				p.nextToken()
+				if p.peekTokenIs(lexer.RPAREN) {
+					p.nextToken()
+					return parameters, restParam, nil
+				}
+				goto nextParam
+			}
+			break
+		}
 	}
 
-	// Parse first regular parameter (could have access modifiers in constructor context)
-	param := &Parameter{Token: p.curToken}
+	if !p.expectPeek(lexer.RPAREN) {
+		return nil, nil, fmt.Errorf("expected closing parenthesis after parameters")
+	}
 
-	// Check for access modifiers if we're in constructor parameter context
-	if allowParameterProperties {
-		for p.curTokenIs(lexer.PUBLIC) || p.curTokenIs(lexer.PRIVATE) || p.curTokenIs(lexer.PROTECTED) || p.curTokenIs(lexer.READONLY) {
+	return parameters, restParam, nil
+}
+
+// parseOneParameter parses a single non-rest parameter starting at curToken:
+// optional parameter-property modifiers, a name / `this` / binding pattern, `?`,
+// a type annotation and a default value.
+func (p *Parser) parseOneParameter(allowParameterProperties bool, first bool, decorators []*Decorator) (*Parameter, error) {
+	param := &Parameter{Token: p.curToken, Decorators: decorators}
+
+	// Parameter property modifiers (public/private/protected/readonly/override).
+	// They are only meaningful in a constructor; elsewhere tsc's checker reports
+	// TS2369, which we raise as a semantic diagnostic.
+	var modTok *lexer.Token
+	sawOverride := false
+	for p.curTokenIs(lexer.PUBLIC) || p.curTokenIs(lexer.PRIVATE) || p.curTokenIs(lexer.PROTECTED) || p.curTokenIs(lexer.READONLY) || p.curTokenIs(lexer.OVERRIDE) {
+		// A modifier keyword that is itself the parameter name (`(public)`, `(readonly: T)`)
+		if p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RPAREN) || p.peekTokenIs(lexer.COLON) || p.peekTokenIs(lexer.QUESTION) || p.peekTokenIs(lexer.ASSIGN) {
+			break
+		}
+		// tsc's nextTokenIsOnSameLineAndCanFollowModifier: otherwise the
+		// keyword is the parameter's name.
+		if p.canRecover() && (p.peekToken.Line > p.curToken.Line || !(p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LBRACE) ||
+			p.peekTokenIs(lexer.ASTERISK) || p.peekTokenIs(lexer.SPREAD) || isLiteralPropertyNameToken(p.peekToken))) {
+			break
+		}
+		if modTok == nil {
+			modTok = p.curToken
+		}
+		switch p.curToken.Type {
+		case lexer.PUBLIC, lexer.PRIVATE, lexer.PROTECTED:
+			// checkGrammarModifiers: accessibility comes first.
+			if p.tscDiagnostics {
+				if sawOverride {
+					p.addGrammarErrorWithCode(p.curToken, "TS1029", fmt.Sprintf("'%s' modifier must precede 'override' modifier.", p.curToken.Literal))
+				} else if param.IsReadonly {
+					p.addGrammarErrorWithCode(p.curToken, "TS1029", fmt.Sprintf("'%s' modifier must precede 'readonly' modifier.", p.curToken.Literal))
+				}
+			}
 			switch p.curToken.Type {
 			case lexer.PUBLIC:
 				param.IsPublic = true
 			case lexer.PRIVATE:
 				param.IsPrivate = true
-			case lexer.PROTECTED:
+			default:
 				param.IsProtected = true
-			case lexer.READONLY:
-				param.IsReadonly = true
 			}
-			p.nextToken() // Consume access modifier and move to next token
+		case lexer.READONLY:
+			if p.tscDiagnostics && param.IsReadonly {
+				p.addGrammarErrorWithCode(p.curToken, "TS1030", "'readonly' modifier already seen.")
+			}
+			param.IsReadonly = true
+		case lexer.OVERRIDE:
+			if p.tscDiagnostics && param.IsReadonly {
+				p.addGrammarErrorWithCode(p.curToken, "TS1029", "'override' modifier must precede 'readonly' modifier.")
+			}
+			sawOverride = true
+			param.IsOverride = true
 		}
-		// Update the parameter token to point to the actual parameter name
-		param.Token = p.curToken
+		p.nextToken() // Consume the modifier and move to the next token
+	}
+	if modTok != nil {
+		param.Token = p.curToken // the parameter name
+		if !allowParameterProperties && p.canRecover() {
+			p.addSemanticErrorWithCode(modTok, "TS2369", "A parameter property is only allowed in a constructor implementation.")
+		}
 	}
 
-	// Parse the parameter (could be 'this' parameter or destructuring pattern)
 	// Allow YIELD as parameter name in non-generator functions (non-strict mode)
 	isYieldParam := p.curTokenIs(lexer.YIELD) && p.inGenerator == 0
 	// Allow AWAIT as parameter name in non-async functions
 	isAwaitParam := p.curTokenIs(lexer.AWAIT) && p.inAsyncFunction == 0
 	// Allow contextual keywords as parameter names (type, set, get, from, of, as, async, static, readonly, etc.)
-	isContextualKeyword := p.isContextualKeywordAsIdent()
-	if !p.curTokenIs(lexer.IDENT) && !p.curTokenIs(lexer.THIS) && !p.curTokenIs(lexer.LBRACKET) && !p.curTokenIs(lexer.LBRACE) && !isYieldParam && !isAwaitParam && !isContextualKeyword {
+	isContextualKeyword := p.isContextualKeywordAsIdent() || p.canRecover() && p.curTokenIsIdentLike()
+	missingName := false
+	if !p.curTokenIs(lexer.IDENT) && !p.curTokenIs(lexer.THIS) && !p.curTokenIs(lexer.LBRACKET) && !p.curTokenIs(lexer.LBRACE) && !isYieldParam && !isAwaitParam && !isContextualKeyword && p.canRecover() {
+		// tsc's parseIdentifierOrPattern: a missing name, the token is left.
+		if !p.reportMissingBindingIdentifier() {
+			return nil, fmt.Errorf("missing parameter name")
+		}
+		missingName = true
+	} else if !p.curTokenIs(lexer.IDENT) && !p.curTokenIs(lexer.THIS) && !p.curTokenIs(lexer.LBRACKET) && !p.curTokenIs(lexer.LBRACE) && !isYieldParam && !isAwaitParam && !isContextualKeyword {
 		msg := fmt.Sprintf("expected identifier, 'this', or destructuring pattern for parameter, got %s", p.curToken.Type)
 		p.addError(p.curToken, msg)
 		debugPrint("parseParameterList: Error - %s", msg)
-		return nil, nil, fmt.Errorf("%s", msg)
+		return nil, fmt.Errorf("%s", msg)
 	}
 
-	// Check if this is an explicit 'this' parameter
-	if p.curTokenIs(lexer.THIS) {
+	switch {
+	case missingName:
+		param.Name = p.missingExpression()
+	case p.curTokenIs(lexer.THIS):
+		// Explicit 'this' parameter. tsc accepts it anywhere syntactically (its
+		// checker requires it to come first: TS2680).
 		param.IsThis = true
 		param.Name = nil // 'this' parameters don't have a name field
-
+		if p.tscDiagnostics && (len(decorators) > 0 || param.Token != p.curToken) {
+			// checkGrammarModifiers
+			firstTok := param.Token
+			if len(decorators) > 0 && decorators[0] != nil {
+				firstTok = decorators[0].Token
+			}
+			p.addGrammarErrorWithCode(firstTok, "TS1433", "Neither decorators nor modifiers may be applied to 'this' parameters.")
+		}
+		if !first && p.canRecover() {
+			p.addSemanticErrorWithCode(p.curToken, "TS2680", "A 'this' parameter must be the first parameter.")
+		}
 		// 'this' parameters are never optional
 		if p.peekTokenIs(lexer.QUESTION) {
 			p.addError(p.peekToken, "'this' parameter cannot be optional")
-			return nil, nil, fmt.Errorf("'this' parameter cannot be optional")
+			return nil, fmt.Errorf("'this' parameter cannot be optional")
 		}
-
-		// 'this' parameters must have a type annotation
-		if !p.peekTokenIs(lexer.COLON) {
-			p.addError(p.peekToken, "'this' parameter must have a type annotation")
-			return nil, nil, fmt.Errorf("'this' parameter must have a type annotation")
-		}
-	} else if p.curTokenIs(lexer.LBRACKET) {
-		// Array destructuring parameter
+	case p.curTokenIs(lexer.LBRACKET):
 		param.IsDestructuring = true
-		param.Pattern = p.parseArrayParameterPattern()
-		if param.Pattern == nil {
-			return nil, nil, fmt.Errorf("failed to parse array parameter pattern")
+		pattern := p.parseArrayParameterPattern()
+		if pattern == nil {
+			return nil, fmt.Errorf("failed to parse array parameter pattern")
 		}
-	} else if p.curTokenIs(lexer.LBRACE) {
-		// Object destructuring parameter
+		param.Pattern = pattern
+	case p.curTokenIs(lexer.LBRACE):
 		param.IsDestructuring = true
-		param.Pattern = p.parseObjectParameterPattern()
-		if param.Pattern == nil {
-			return nil, nil, fmt.Errorf("failed to parse object parameter pattern")
+		pattern := p.parseObjectParameterPattern()
+		if pattern == nil {
+			return nil, fmt.Errorf("failed to parse object parameter pattern")
 		}
-	} else {
-		// Regular identifier parameter
+		param.Pattern = pattern
+	default:
 		param.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+	}
+	if modTok != nil && param.IsDestructuring {
+		p.addGrammarErrorWithCode(modTok, "TS1187", "A parameter property may not be declared using a binding pattern.")
 	}
 
 	// Check for optional parameter (?)
-	if p.peekTokenIs(lexer.QUESTION) {
-		if param.IsThis {
-			// Already handled above
-		} else if param.IsDestructuring {
-			p.addError(p.peekToken, "destructuring parameters cannot be optional")
-			return nil, nil, fmt.Errorf("destructuring parameters cannot be optional")
-		} else {
-			p.nextToken() // Consume '?'
-			param.Optional = true
-		}
+	if p.peekTokenIs(lexer.QUESTION) && !param.IsThis {
+		// An optional binding pattern (`({ a }?: T)`) is valid in a
+		// signature; the checker reports TS2463 in an implementation.
+		p.nextToken() // Consume '?'
+		param.Optional = true
 	}
 
 	// Check for Type Annotation
@@ -3118,13 +4293,7 @@ func (p *Parser) parseFunctionParameters(allowParameterProperties bool) ([]*Para
 		p.nextToken() // Consume token starting the type expression
 		param.TypeAnnotation = p.parseTypeExpression()
 		if param.TypeAnnotation == nil {
-			return nil, nil, fmt.Errorf("failed to parse type annotation for parameter")
-		} // Propagate error
-	} else {
-		if param.IsThis {
-			// Already handled above
-		} else {
-			param.TypeAnnotation = nil
+			return nil, fmt.Errorf("failed to parse type annotation for parameter")
 		}
 	}
 
@@ -3132,169 +4301,21 @@ func (p *Parser) parseFunctionParameters(allowParameterProperties bool) ([]*Para
 	if p.peekTokenIs(lexer.ASSIGN) {
 		if param.IsThis {
 			p.addError(p.peekToken, "'this' parameter cannot have a default value")
-			return nil, nil, fmt.Errorf("'this' parameter cannot have a default value")
-		} else if param.IsDestructuring {
-			// Allow destructuring parameters to have top-level default values
-			// This is valid JavaScript/TypeScript syntax: function f({x} = {}) {}
-			p.nextToken() // Consume '='
-			p.nextToken() // Move to expression
-			param.DefaultValue = p.parseExpression(COMMA)
-			if param.DefaultValue == nil {
-				return nil, nil, fmt.Errorf("expected expression after '=' in parameter default value")
-			}
-		} else {
-			p.nextToken() // Consume '='
-			p.nextToken() // Move to expression
-			param.DefaultValue = p.parseExpression(COMMA)
-			if param.DefaultValue == nil {
+			return nil, fmt.Errorf("'this' parameter cannot have a default value")
+		}
+		// Destructuring parameters may have top-level defaults: function f({x} = {}) {}
+		p.nextToken() // Consume '='
+		p.nextToken() // Move to expression
+		param.DefaultValue = p.parseExpression(COMMA)
+		if param.DefaultValue == nil {
+			if !param.IsDestructuring {
 				p.addError(p.curToken, "expected expression after '=' in parameter default value")
-				return nil, nil, fmt.Errorf("expected expression after '=' in parameter default value")
 			}
+			return nil, fmt.Errorf("expected expression after '=' in parameter default value")
 		}
 	}
 
-	parameters = append(parameters, param)
-
-	// Parse subsequent parameters (comma-separated)
-	for p.peekTokenIs(lexer.COMMA) {
-		p.nextToken() // Consume ','
-
-		// Check for trailing comma (comma followed by closing paren)
-		if p.peekTokenIs(lexer.RPAREN) {
-			debugPrint("parseFunctionParameters: Found trailing comma, consuming closing paren")
-			p.nextToken() // Consume ')'
-			return parameters, restParam, nil
-		}
-
-		p.nextToken() // Consume identifier for next param name
-
-		// Check if this is a rest parameter
-		if p.curTokenIs(lexer.SPREAD) {
-			// Parse rest parameter (must be last)
-			restParam = p.parseRestParameter()
-			if restParam == nil {
-				return nil, nil, fmt.Errorf("failed to parse rest parameter")
-			}
-			// Expect closing parenthesis after rest parameter
-			if !p.expectPeek(lexer.RPAREN) {
-				return nil, nil, fmt.Errorf("expected closing parenthesis after rest parameter")
-			}
-			return parameters, restParam, nil
-		}
-
-		// 'this' can only be the first parameter
-		if p.curTokenIs(lexer.THIS) {
-			p.addError(p.curToken, "'this' parameter can only be the first parameter")
-			return nil, nil, fmt.Errorf("'this' parameter can only be the first parameter")
-		}
-
-		// Parse subsequent parameter (could have access modifiers in constructor context)
-		param := &Parameter{Token: p.curToken}
-
-		// Check for access modifiers if we're in constructor parameter context
-		if allowParameterProperties {
-			for p.curTokenIs(lexer.PUBLIC) || p.curTokenIs(lexer.PRIVATE) || p.curTokenIs(lexer.PROTECTED) || p.curTokenIs(lexer.READONLY) {
-				switch p.curToken.Type {
-				case lexer.PUBLIC:
-					param.IsPublic = true
-				case lexer.PRIVATE:
-					param.IsPrivate = true
-				case lexer.PROTECTED:
-					param.IsProtected = true
-				case lexer.READONLY:
-					param.IsReadonly = true
-				}
-				p.nextToken() // Consume access modifier and move to next token
-			}
-			// Update the parameter token to point to the actual parameter name
-			param.Token = p.curToken
-		}
-
-		// Allow YIELD as parameter name in non-generator functions (non-strict mode)
-		isYieldParam := p.curTokenIs(lexer.YIELD) && p.inGenerator == 0
-		// Allow AWAIT as parameter name in non-async functions
-		isAwaitParam := p.curTokenIs(lexer.AWAIT) && p.inAsyncFunction == 0
-		// Allow contextual keywords as parameter names
-		isContextualKeyword := p.isContextualKeywordAsIdent()
-		if !p.curTokenIs(lexer.IDENT) && !p.curTokenIs(lexer.LBRACKET) && !p.curTokenIs(lexer.LBRACE) && !isYieldParam && !isAwaitParam && !isContextualKeyword {
-			msg := fmt.Sprintf("expected identifier or destructuring pattern for parameter after comma, got %s", p.curToken.Type)
-			p.addError(p.curToken, msg)
-			debugPrint("parseParameterList: Error - %s", msg)
-			return nil, nil, fmt.Errorf("%s", msg)
-		}
-
-		if p.curTokenIs(lexer.LBRACKET) {
-			// Array destructuring parameter
-			param.IsDestructuring = true
-			param.Pattern = p.parseArrayParameterPattern()
-			if param.Pattern == nil {
-				return nil, nil, fmt.Errorf("failed to parse array parameter pattern")
-			}
-		} else if p.curTokenIs(lexer.LBRACE) {
-			// Object destructuring parameter
-			param.IsDestructuring = true
-			param.Pattern = p.parseObjectParameterPattern()
-			if param.Pattern == nil {
-				return nil, nil, fmt.Errorf("failed to parse object parameter pattern")
-			}
-		} else {
-			// Regular identifier parameter
-			param.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-		}
-
-		// Check for optional parameter (?)
-		if p.peekTokenIs(lexer.QUESTION) {
-			if param.IsDestructuring {
-				p.addError(p.peekToken, "destructuring parameters cannot be optional")
-				return nil, nil, fmt.Errorf("destructuring parameters cannot be optional")
-			} else {
-				p.nextToken() // Consume '?'
-				param.Optional = true
-			}
-		}
-
-		// Check for Type Annotation
-		if p.peekTokenIs(lexer.COLON) {
-			p.nextToken() // Consume ':'
-			p.nextToken() // Consume token starting the type expression
-			param.TypeAnnotation = p.parseTypeExpression()
-			if param.TypeAnnotation == nil {
-				return nil, nil, fmt.Errorf("failed to parse type annotation for parameter")
-			} // Propagate error
-		} else {
-			param.TypeAnnotation = nil
-		}
-
-		// Check for Default Value
-		if p.peekTokenIs(lexer.ASSIGN) {
-			if param.IsDestructuring {
-				// Allow destructuring parameters to have top-level default values
-				// This is valid JavaScript/TypeScript syntax: function f({x} = {}) {}
-				p.nextToken() // Consume '='
-				p.nextToken() // Move to expression
-				param.DefaultValue = p.parseExpression(COMMA)
-				if param.DefaultValue == nil {
-					return nil, nil, fmt.Errorf("expected expression after '=' in parameter default value")
-				}
-			} else {
-				p.nextToken() // Consume '='
-				p.nextToken() // Move to expression
-				param.DefaultValue = p.parseExpression(COMMA)
-				if param.DefaultValue == nil {
-					p.addError(p.curToken, "expected expression after '=' in parameter default value")
-					return nil, nil, fmt.Errorf("expected expression after '=' in parameter default value")
-				}
-			}
-		}
-
-		parameters = append(parameters, param)
-	}
-
-	if !p.expectPeek(lexer.RPAREN) {
-		return nil, nil, fmt.Errorf("expected closing parenthesis after parameters")
-	}
-
-	return parameters, restParam, nil
+	return param, nil
 }
 
 // parseRestParameter parses a rest parameter (...args or ...args: type)
@@ -3433,8 +4454,10 @@ func (p *Parser) parseObjectParameterPattern() *ObjectParameterPattern {
 	p.nextToken() // Move to first property
 
 	// Parse first property/rest
+	var restTok *lexer.Token
 	if p.curTokenIs(lexer.SPREAD) {
 		// Rest property
+		restTok = p.curToken
 		restProperty = p.parseParameterDestructuringElement()
 		if restProperty == nil {
 			return nil
@@ -3453,7 +4476,12 @@ func (p *Parser) parseObjectParameterPattern() *ObjectParameterPattern {
 	}
 
 	// Parse subsequent properties
-	for p.peekTokenIs(lexer.COMMA) && restProperty == nil {
+	for p.peekTokenIs(lexer.COMMA) && (restProperty == nil || p.canRecover()) {
+		if restProperty != nil {
+			// tsc parses on past a rest element that is not last; its
+			// checker reports it.
+			p.addSemanticErrorWithCode(restTok, "TS2462", "A rest element must be last in a destructuring pattern.")
+		}
 		p.nextToken() // Consume ','
 
 		// Check for trailing comma
@@ -3465,15 +4493,21 @@ func (p *Parser) parseObjectParameterPattern() *ObjectParameterPattern {
 
 		if p.curTokenIs(lexer.SPREAD) {
 			// Rest property (must be last)
-			restProperty = p.parseParameterDestructuringElement()
-			if restProperty == nil {
+			spreadTok := p.curToken
+			elem := p.parseParameterDestructuringElement()
+			if elem == nil {
 				return nil
 			}
-			if !restProperty.IsRest {
+			if !elem.IsRest {
 				p.addError(p.curToken, "expected rest element after '...'")
 				return nil
 			}
-			break // Rest must be last
+			if restProperty == nil {
+				restProperty, restTok = elem, spreadTok
+			}
+			if !p.canRecover() {
+				break // Rest must be last
+			}
 		} else {
 			// Regular property
 			prop := p.parseParameterDestructuringProperty()
@@ -3511,7 +4545,8 @@ func (p *Parser) parseParameterDestructuringElement() *DestructuringElement {
 	}
 
 	// Parse target (support nested patterns in parameter context)
-	if p.curTokenIs(lexer.IDENT) {
+	if p.curTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.curToken.Type) {
+		// Includes contextual keywords like FROM, OF, TYPE, etc.
 		element.Target = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 	} else if p.curTokenIs(lexer.LBRACKET) {
 		// Nested array destructuring: function f([a, [b, c]]) or function f([...[x, y]])
@@ -3604,6 +4639,9 @@ func (p *Parser) parseParameterDestructuringProperty() *DestructuringProperty {
 		numVal := 0.0
 		_, _ = fmt.Sscanf(p.curToken.Literal, "%f", &numVal)
 		prop.Key = &NumberLiteral{Token: p.curToken, Value: numVal}
+	} else if p.curTokenIs(lexer.STRING) {
+		// String-literal key ({"a": x}); it must be renamed with a ':' target
+		prop.Key = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
 	} else {
 		p.addError(p.curToken, "object parameter property key must be an identifier, number, or computed property")
 		return nil
@@ -3613,7 +4651,8 @@ func (p *Parser) parseParameterDestructuringProperty() *DestructuringProperty {
 	// Note: Computed properties already set their target in the block above
 	_, isIdent := prop.Key.(*Identifier)
 	_, isNumber := prop.Key.(*NumberLiteral)
-	if (isIdent || isNumber) && p.peekTokenIs(lexer.COLON) {
+	_, isString := prop.Key.(*StringLiteral)
+	if (isIdent || isNumber || isString) && p.peekTokenIs(lexer.COLON) {
 		p.nextToken() // Consume ':'
 		p.nextToken() // Move to target
 
@@ -3696,9 +4735,11 @@ func (p *Parser) transformFunctionWithDestructuring(fn *FunctionLiteral) *Functi
 				TypeAnnotation:  param.TypeAnnotation,
 				ComputedType:    param.ComputedType,
 				Optional:        false,              // Destructuring params can't be optional
+				OptionalPattern: param.Optional,     // ...in an implementation (TS2463)
 				DefaultValue:    param.DefaultValue, // Preserve default value for destructuring parameters
 				IsThis:          false,
 				IsDestructuring: false,
+				SourcePattern:   param.Pattern,
 			}
 			newParams = append(newParams, newParam)
 
@@ -3769,6 +4810,12 @@ func (p *Parser) transformFunctionWithDestructuring(fn *FunctionLiteral) *Functi
 			HoistedDeclarations: fn.Body.HoistedDeclarations,
 		},
 	}
+	// Keep the original's source span: the rebuilt body has no EndPos.
+	if st, en, ok := FunctionSourceSpan(fn); ok {
+		newFn.SourceStart, newFn.SourceEnd = st+1, en+1
+	}
+	newFn.LoweredParams = fn.Parameters
+	newFn.LoweredStmts = paramIndex
 
 	return newFn
 }
@@ -3807,9 +4854,11 @@ func (p *Parser) transformArrowFunctionWithDestructuring(fn *ArrowFunctionLitera
 				TypeAnnotation:  param.TypeAnnotation,
 				ComputedType:    param.ComputedType,
 				Optional:        false,
+				OptionalPattern: param.Optional,
 				DefaultValue:    param.DefaultValue, // Preserve default value for destructuring parameters
 				IsThis:          false,
 				IsDestructuring: false,
+				SourcePattern:   param.Pattern,
 			}
 			newParams = append(newParams, newParam)
 
@@ -3874,9 +4923,10 @@ func (p *Parser) transformArrowFunctionWithDestructuring(fn *ArrowFunctionLitera
 	} else {
 		// Expression body - convert to block statement with destructuring assignments + return
 		if len(newStatements) > 0 {
+			retVal, _ := fn.Body.(Expression)
 			returnStmt := &ReturnStatement{
 				Token:       fn.Token, // Use arrow function token
-				ReturnValue: fn.Body.(Expression),
+				ReturnValue: retVal,
 			}
 			newStatements = append(newStatements, returnStmt)
 			newBody = &BlockStatement{
@@ -3893,11 +4943,19 @@ func (p *Parser) transformArrowFunctionWithDestructuring(fn *ArrowFunctionLitera
 	newFn := &ArrowFunctionLiteral{
 		BaseExpression:       fn.BaseExpression,
 		Token:                fn.Token,
+		IsAsync:              fn.IsAsync,
+		TypeParameters:       fn.TypeParameters,
 		Parameters:           newParams,
 		RestParameter:        fn.RestParameter,
 		ReturnTypeAnnotation: fn.ReturnTypeAnnotation,
 		Body:                 newBody,
 	}
+	// Keep the original's source span: the rebuilt body has no EndPos.
+	if st, en, ok := FunctionSourceSpan(fn); ok {
+		newFn.SourceStart, newFn.SourceEnd = st+1, en+1
+	}
+	newFn.LoweredParams = fn.Parameters
+	newFn.LoweredStmts = paramIndex
 
 	return newFn
 }
@@ -3936,9 +4994,11 @@ func (p *Parser) transformShorthandMethodWithDestructuring(method *ShorthandMeth
 				TypeAnnotation:  param.TypeAnnotation,
 				ComputedType:    param.ComputedType,
 				Optional:        false,
+				OptionalPattern: param.Optional,
 				DefaultValue:    param.DefaultValue, // Preserve default value for destructuring parameters
 				IsThis:          false,
 				IsDestructuring: false,
+				SourcePattern:   param.Pattern,
 			}
 			newParams = append(newParams, newParam)
 
@@ -4007,6 +5067,10 @@ func (p *Parser) transformShorthandMethodWithDestructuring(method *ShorthandMeth
 			HoistedDeclarations: method.Body.HoistedDeclarations,
 		},
 	}
+	// Keep the original's source span: the rebuilt body has no EndPos.
+	if st, en, ok := FunctionSourceSpan(method); ok {
+		newMethod.SourceStart, newMethod.SourceEnd = st+1, en+1
+	}
 
 	return newMethod
 }
@@ -4031,6 +5095,16 @@ func (p *Parser) parseSpreadElement() Expression {
 }
 
 func (p *Parser) parseBlockStatement() *BlockStatement {
+	block := p.parseStatementListBlock()
+	if block != nil {
+		p.checkBlockScope(block.Statements)
+	}
+	return block
+}
+
+// parseStatementListBlock parses `{ StatementList }` without applying any
+// scope early errors; callers pick the Block or FunctionBody rules.
+func (p *Parser) parseStatementListBlock() *BlockStatement {
 	block := p.arena.NewBlockStatement()
 	block.Token = p.curToken // The '{' token
 	block.Statements = []Statement{}
@@ -4038,21 +5112,26 @@ func (p *Parser) parseBlockStatement() *BlockStatement {
 
 	p.nextToken() // Consume '{'
 
+	p.blockKinds = append(p.blockKinds, p.nextBlockIsModule)
+	p.nextBlockIsModule = false
+	defer func() { p.blockKinds = p.blockKinds[:len(p.blockKinds)-1] }()
+
 	for !p.curTokenIs(lexer.RBRACE) && !p.curTokenIs(lexer.EOF) {
 		stmt := p.parseStatement()
+		if p.abortToClassMember {
+			p.addErrorWithCode(p.peekToken, errors.TS1005, "'}' expected.")
+			return block
+		}
 		if stmt != nil {
-			block.Statements = append(block.Statements, stmt)
+			block.Statements = appendFlatteningGroups(block.Statements, stmt)
 
 			// --- Hoisting Check ---
-			// Check if the statement IS an ExpressionStatement containing a FunctionLiteral
+			// Record function declarations; duplicates are checked with the
+			// rest of the scope's declarations (checkBlockScope). The last
+			// declaration wins, as it does when Annex B permits repeats.
 			if exprStmt, isExprStmt := stmt.(*ExpressionStatement); isExprStmt && exprStmt.Expression != nil {
-				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
-					if _, exists := block.HoistedDeclarations[funcLit.Name.Value]; exists {
-						// Function with this name already hoisted in this block
-						p.addError(funcLit.Name.Token, fmt.Sprintf("duplicate hoisted function declaration in block: %s", funcLit.Name.Value)) // Use Token
-					} else {
-						block.HoistedDeclarations[funcLit.Name.Value] = funcLit // Store Expression
-					}
+				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil && !funcLit.Parenthesized {
+					block.HoistedDeclarations[funcLit.Name.Value] = funcLit
 				}
 			}
 			// --- End Hoisting Check ---
@@ -4063,6 +5142,12 @@ func (p *Parser) parseBlockStatement() *BlockStatement {
 	if !p.curTokenIs(lexer.RBRACE) {
 		// If we exited the loop because of EOF, RBRACE is missing
 		p.peekError(lexer.RBRACE) // Report missing RBRACE error
+		if p.tscDiagnostics && p.canRecover() {
+			// tsc's parseExpected: the block ends at the end of the file
+			// with what it holds, which still gets checked.
+			block.EndPos = p.curToken.EndPos
+			return block
+		}
 		return nil
 	}
 
@@ -4080,7 +5165,98 @@ func (p *Parser) parseBlockStatement() *BlockStatement {
 	}
 	// --- END DEBUG ---
 
+	block.EndPos = p.curToken.EndPos // curToken is the closing '}'
 	return block
+}
+
+// functionBodyKind says what kind of function a body belongs to.
+type functionBodyKind int
+
+const (
+	bodyFunction    functionBodyKind = iota // function declaration/expression
+	bodyArrow                               // arrow function
+	bodyMethod                              // object/class method, accessor, constructor
+	bodyStaticBlock                         // class static initialization block
+)
+
+// parseFunctionBody parses a function body `{ ... }` (curToken '{') in a
+// fresh function context - labels do not reach into it and `return` is legal
+// (except in a static block) - and then applies the FunctionBody declaration
+// early errors. new.target and super properties are legal in the body, except
+// that an arrow inherits both from its surroundings and a plain function
+// never allows super properties. Strict mode set by the body's directive
+// prologue ends with the body.
+func (p *Parser) parseFunctionBody(params []*Parameter, rest *RestParameter, kind functionBodyKind) *BlockStatement {
+	defer p.withIn()()
+	if !p.curTokenIs(lexer.LBRACE) && p.canRecover() {
+		// expectPeekBraceRecover found no '{': the body is missing (tsc's
+		// parseBlock with a missing list); nothing is consumed.
+		p.tscCtorBody = false
+		return &BlockStatement{Token: p.peekToken, Statements: []Statement{}, HoistedDeclarations: map[string]Expression{}}
+	}
+	savedStrict := p.strictMode
+	savedLabels := p.labels
+	savedFunctionDepth := p.functionDepth
+	savedNewTarget := p.newTargetDepth
+	savedTscNewTarget := p.tscNewTargetBad
+	switch kind {
+	case bodyFunction:
+		p.tscNewTargetBad = false
+	case bodyMethod:
+		p.tscNewTargetBad = !p.tscCtorBody
+	case bodyStaticBlock:
+		p.tscNewTargetBad = true
+	}
+	p.tscCtorBody = false
+	savedSuperProp := p.superPropertyDepth
+	savedInStaticBlock := p.inStaticBlock
+	p.inStaticBlock = kind == bodyStaticBlock
+	savedIter, savedSwitch := p.iterDepth, p.switchDepth
+	p.iterDepth, p.switchDepth = 0, 0
+	p.inFunctionLike++
+	p.labels = nil
+	switch kind {
+	case bodyFunction:
+		p.functionDepth++
+		p.newTargetDepth++
+		p.superPropertyDepth = 0
+	case bodyArrow:
+		p.functionDepth++
+	case bodyMethod:
+		p.functionDepth++
+		p.newTargetDepth++
+		p.superPropertyDepth++
+	case bodyStaticBlock:
+		p.functionDepth = 0
+		p.newTargetDepth++
+		p.superPropertyDepth++
+	}
+	body := p.parseFunctionBodyWithDirectives()
+	if body != nil {
+		p.checkFunctionScope(params, rest, body)
+	}
+	p.superPropertyDepth = savedSuperProp
+	p.newTargetDepth = savedNewTarget
+	p.tscNewTargetBad = savedTscNewTarget
+	p.functionDepth = savedFunctionDepth
+	p.inStaticBlock = savedInStaticBlock
+	p.iterDepth, p.switchDepth = savedIter, savedSwitch
+	p.inFunctionLike--
+	p.labels = savedLabels
+	p.strictMode = savedStrict
+	return body
+}
+
+// parseMethodParameters parses an object-literal method's parameter list,
+// where (as in its body) super properties are legal.
+func (p *Parser) parseMethodParameters() ([]*Parameter, *RestParameter, error) {
+	if !p.curTokenIs(lexer.LPAREN) {
+		// expectPeekParenRecover found no '(': the list is missing.
+		return []*Parameter{}, nil, nil
+	}
+	p.superPropertyDepth++
+	defer func() { p.superPropertyDepth-- }()
+	return p.parseFunctionParameters(false)
 }
 
 // parseFunctionBodyWithDirectives parses a function body block statement with
@@ -4094,20 +5270,39 @@ func (p *Parser) parseFunctionBodyWithDirectives() *BlockStatement {
 
 	p.nextToken() // Consume '{'
 
+	p.blockKinds = append(p.blockKinds, false)
+	defer func() { p.blockKinds = p.blockKinds[:len(p.blockKinds)-1] }()
+
 	// Track directive prologue - only string literals at the start count
 	inDirectivePrologue := true
+	// An earlier directive with a legacy octal escape becomes an error once a
+	// later "use strict" directive makes the whole prologue strict.
+	var octalDirective *lexer.Token
 
 	for !p.curTokenIs(lexer.RBRACE) && !p.curTokenIs(lexer.EOF) {
 		stmt := p.parseStatement()
+		if p.abortToClassMember {
+			p.addErrorWithCode(p.peekToken, errors.TS1005, "'}' expected.")
+			block.EndPos = p.curToken.EndPos
+			return block
+		}
 		if stmt != nil {
-			block.Statements = append(block.Statements, stmt)
+			block.Statements = appendFlatteningGroups(block.Statements, stmt)
 
 			// Check for directive prologue ("use strict")
 			if inDirectivePrologue {
 				if exprStmt, ok := stmt.(*ExpressionStatement); ok {
 					if strLit, ok := exprStmt.Expression.(*StringLiteral); ok {
-						if strLit.Value == "use strict" {
+						// See the matching comment in parseProgram: Directive Prologue
+						// matching is on raw source text, so an escaped/line-continued
+						// literal must not be recognized as "use strict".
+						if strLit.Value == "use strict" && !strLit.HasEscape {
+							if octalDirective != nil && !p.strictMode {
+								p.addError(octalDirective, "Octal escape sequences are not allowed in strict mode.")
+							}
 							p.strictMode = true
+						} else if strLit.Token.LegacyOctal && octalDirective == nil {
+							octalDirective = strLit.Token
 						}
 						// Continue checking - multiple directives are allowed
 					} else {
@@ -4119,13 +5314,11 @@ func (p *Parser) parseFunctionBodyWithDirectives() *BlockStatement {
 			}
 
 			// --- Hoisting Check ---
+			// Duplicate function declarations are legal in a function body
+			// (they are var-scoped); the last one wins.
 			if exprStmt, isExprStmt := stmt.(*ExpressionStatement); isExprStmt && exprStmt.Expression != nil {
-				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
-					if _, exists := block.HoistedDeclarations[funcLit.Name.Value]; exists {
-						p.addError(funcLit.Name.Token, fmt.Sprintf("duplicate hoisted function declaration in block: %s", funcLit.Name.Value))
-					} else {
-						block.HoistedDeclarations[funcLit.Name.Value] = funcLit
-					}
+				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil && !funcLit.Parenthesized {
+					block.HoistedDeclarations[funcLit.Name.Value] = funcLit
 				}
 			}
 		}
@@ -4134,9 +5327,15 @@ func (p *Parser) parseFunctionBodyWithDirectives() *BlockStatement {
 
 	if !p.curTokenIs(lexer.RBRACE) {
 		p.peekError(lexer.RBRACE)
+		if p.tscDiagnostics && p.canRecover() {
+			// As in parseStatementListBlock: the body ends at EOF.
+			block.EndPos = p.curToken.EndPos
+			return block
+		}
 		return nil
 	}
 
+	block.EndPos = p.curToken.EndPos // curToken is the closing '}'
 	return block
 }
 
@@ -4166,10 +5365,18 @@ func (p *Parser) curTokenIs(t lexer.TokenType) bool {
 // isContextualKeywordAsIdent checks if the current token is a contextual keyword
 // that can be used as an identifier (e.g., set, get, from, of, as, async, static, type)
 func (p *Parser) isContextualKeywordAsIdent() bool {
-	switch p.curToken.Type {
+	return isContextualKeywordType(p.curToken.Type)
+}
+
+// isContextualKeywordType reports whether t is a contextual keyword: reserved
+// in some grammar positions but a plain identifier everywhere else, including
+// as an import/export binding name.
+func isContextualKeywordType(t lexer.TokenType) bool {
+	switch t {
 	case lexer.SET, lexer.GET, lexer.FROM, lexer.OF, lexer.AS,
 		lexer.ASYNC, lexer.STATIC, lexer.TYPE, lexer.READONLY,
-		lexer.OVERRIDE, lexer.ABSTRACT, lexer.UNDEFINED:
+		lexer.OVERRIDE, lexer.ABSTRACT, lexer.UNDEFINED, lexer.IS,
+		lexer.SATISFIES, lexer.KEYOF, lexer.INFER:
 		return true
 	}
 	return false
@@ -4185,8 +5392,60 @@ func (p *Parser) peekIsIdentifierLike() bool {
 	switch p.peekToken.Type {
 	case lexer.IDENT, lexer.SET, lexer.GET, lexer.FROM, lexer.OF, lexer.AS,
 		lexer.ASYNC, lexer.STATIC, lexer.TYPE, lexer.READONLY,
-		lexer.OVERRIDE, lexer.ABSTRACT:
+		lexer.OVERRIDE, lexer.ABSTRACT, lexer.IS, lexer.SATISFIES, lexer.KEYOF, lexer.INFER:
 		return true
+	}
+	return false
+}
+
+// parseDeclaratorAnnotation parses a declarator's optional definite-assignment
+// assertion (`let x!: T`) followed by its optional `: T` type annotation.
+// Current token is the declarator name on entry.
+//
+// The `!` only counts as an assertion when a type annotation follows it;
+// otherwise it is left for the expression parser so ASI can treat it as the
+// start of the next statement (`let x` newline `!foo()`).
+// Returns false if a type annotation was present but failed to parse.
+func (p *Parser) parseDeclaratorAnnotation(d *VarDeclarator) bool {
+	if p.peekTokenIs(lexer.BANG) && p.peekTokenIs2(lexer.COLON) {
+		d.DefiniteAssignment = true
+		p.nextToken() // Consume '!'
+	}
+	if p.peekTokenIs(lexer.COLON) {
+		p.nextToken() // Consume ':'
+		p.nextToken() // Consume token starting the type expression
+		d.TypeAnnotation = p.parseTypeExpression()
+		if d.TypeAnnotation == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// tscCertainArrowStart is the part of tsc's isParenthesizedArrowFunctionExpression
+// that is certain from the tokens after '(' (the current token): `(...`,
+// `(a:`, `(a?:`/`(a?,`/`(a?=`/`(a?)` and `(public a`.
+func (p *Parser) tscCertainArrowStart() bool {
+	if p.peekTokenIs(lexer.SPREAD) {
+		return true
+	}
+	second := p.lookAhead(1)
+	if isTscModifier(p.peekToken) && p.peekToken.Type != lexer.ASYNC && p.peekToken.Type != lexer.CONST && p.peekToken.Type != lexer.IN &&
+		p.peekToken.Type != lexer.DEFAULT && p.peekToken.Type != lexer.EXPORT && isIdentifierOrKeywordToken(&second) {
+		return true
+	}
+	if p.peekToken.Type != lexer.IDENT && p.peekToken.Type != lexer.THIS {
+		return false
+	}
+	switch second.Type {
+	case lexer.COLON:
+		return true
+	case lexer.QUESTION:
+		third := p.lookAhead(2)
+		switch third.Type {
+		case lexer.COLON, lexer.COMMA, lexer.ASSIGN, lexer.RPAREN:
+			return true
+		}
 	}
 	return false
 }
@@ -4203,6 +5462,29 @@ func (p *Parser) peekTokenIs2(t lexer.TokenType) bool {
 // lookAhead returns the token at position 'pos' ahead of peekToken
 // pos=0 returns peekToken, pos=1 returns the token after peekToken, etc.
 // Uses lexer state save/restore to avoid corrupting parser state
+// scanAhead calls fn with the tokens from lookAhead(from) on, in one pass
+// over the lexer (lookAhead(i) in a loop re-lexes from the start each time),
+// until fn returns false or EOF has been passed. from must be at least 1.
+func (p *Parser) scanAhead(from int, fn func(tok lexer.Token) bool) {
+	savedState := p.l.SaveState()
+	savedCur := p.curToken
+	savedPeek := p.peekToken
+	defer func() {
+		p.l.RestoreState(savedState)
+		p.curToken = savedCur
+		p.peekToken = savedPeek
+	}()
+	for i := 1; ; i++ {
+		tok := p.l.NextToken()
+		if i < from {
+			continue
+		}
+		if !fn(tok) || tok.Type == lexer.EOF {
+			return
+		}
+	}
+}
+
 func (p *Parser) lookAhead(pos int) lexer.Token {
 	if pos == 0 {
 		return *p.peekToken
@@ -4274,7 +5556,8 @@ func (p *Parser) canStartExpression(t *lexer.Token) bool {
 		lexer.SUPER, lexer.GET, lexer.SET, lexer.LET, lexer.THROW, lexer.RETURN:
 		return true
 	default:
-		return false
+		// Contextual keywords (type, as, of, abstract, ...) are identifier references.
+		return isContextualKeywordType(t.Type)
 	}
 }
 
@@ -4283,20 +5566,27 @@ func (p *Parser) curTokenIsIdentLike() bool {
 	switch p.curToken.Type {
 	case lexer.IDENT, lexer.YIELD, lexer.GET, lexer.SET, lexer.THROW, lexer.RETURN, lexer.LET, lexer.AWAIT,
 		lexer.STATIC, lexer.IMPLEMENTS, lexer.INTERFACE, lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.OF, lexer.FROM,
-		lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.UNDEFINED, lexer.NULL, lexer.READONLY, lexer.OVERRIDE, lexer.ABSTRACT:
+		lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.UNDEFINED, lexer.NULL, lexer.READONLY, lexer.OVERRIDE, lexer.ABSTRACT, lexer.IS,
+		lexer.SATISFIES:
 		return true
 	}
 	return false
 }
 
-// expectPeekIdentifierOrKeyword accepts IDENT or contextual keywords that can be used as identifiers.
-// Returns true if peek is IDENT, YIELD, GET, THROW, or RETURN and advances.
+// expectPeekIdentifierOrKeyword accepts IDENT or a contextual keyword usable as
+// an identifier (the same set curTokenIsIdentLike recognizes for binding
+// position - not isKeywordThatCanBeIdentifier's broader property-name set,
+// which includes reserved words like `true`/`this`/`super` that are never
+// valid binding names). Returns true if peek qualifies and advances.
 func (p *Parser) expectPeekIdentifierOrKeyword() bool {
-	if p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.YIELD) ||
-		p.peekTokenIs(lexer.GET) || p.peekTokenIs(lexer.THROW) || p.peekTokenIs(lexer.RETURN) {
+	switch p.peekToken.Type {
+	case lexer.IDENT, lexer.YIELD, lexer.GET, lexer.SET, lexer.THROW, lexer.RETURN, lexer.LET, lexer.AWAIT,
+		lexer.STATIC, lexer.IMPLEMENTS, lexer.INTERFACE, lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.OF, lexer.FROM,
+		lexer.TYPE, lexer.AS, lexer.ASYNC, lexer.UNDEFINED, lexer.READONLY, lexer.OVERRIDE, lexer.ABSTRACT, lexer.IS,
+		lexer.SATISFIES:
 		p.nextToken()
 		return true
-	} else {
+	default:
 		msg := fmt.Sprintf("expected identifier or destructuring pattern after '%s', got %s", p.curToken.Literal, p.peekToken.Type)
 		p.addError(p.peekToken, msg)
 		return false
@@ -4310,9 +5600,13 @@ func (p *Parser) peekError(t lexer.TokenType) {
 	if len(p.errors) >= 1000 {
 		return
 	}
-	msg := fmt.Sprintf("expected next token to be %s, got %s instead",
-		t, p.peekToken.Type)
-	p.addError(p.peekToken, msg)
+	// Punctuation token types are their own source text, which is what TS1005
+	// names; a missing identifier is TS1003 instead.
+	if t == lexer.IDENT {
+		p.addErrorWithCode(p.peekToken, errors.TS1003, "Identifier expected.")
+		return
+	}
+	p.addErrorWithCode(p.peekToken, errors.TS1005, fmt.Sprintf("'%s' expected.", t))
 }
 
 func (p *Parser) noPrefixParseFnError(t lexer.TokenType) {
@@ -4320,16 +5614,93 @@ func (p *Parser) noPrefixParseFnError(t lexer.TokenType) {
 	if len(p.errors) >= 1000 {
 		return
 	}
-	msg := fmt.Sprintf("no prefix parse function for %s found", t)
-	p.addError(p.curToken, msg)
+	if t == lexer.ILLEGAL {
+		if len(p.curToken.Diags) == 0 {
+			p.reportIllegalToken(p.curToken)
+		}
+		return
+	}
+	p.addErrorWithCode(p.curToken, errors.TS1109, "Expression expected.")
+}
+
+// reportIllegalToken reports the scanner diagnostic for an ILLEGAL token. In
+// tsc mode an unterminated block comment is "'*/' expected." at its end.
+func (p *Parser) reportIllegalToken(tok *lexer.Token) {
+	if p.tscDiagnostics && tok.Literal == "Unterminated multiline comment" && p.source != nil && tok.EndPos <= len(p.source.Content) {
+		text := p.source.Content[tok.StartPos:tok.EndPos]
+		line, col := tok.Line, tok.Column
+		if i := strings.LastIndexByte(text, '\n'); i >= 0 {
+			line += strings.Count(text, "\n")
+			col = len(utf16.Encode([]rune(text[i+1:]))) + 1
+		} else {
+			col += len(utf16.Encode([]rune(text)))
+		}
+		at := &lexer.Token{Type: lexer.EOF, Line: line, Column: col, StartPos: tok.EndPos, EndPos: tok.EndPos}
+		p.addErrorWithCode(at, "TS1010", "'*/' expected.")
+		return
+	}
+	p.addErrorWithCode(tok, errors.TS1127, illegalTokenMessage(tok))
+}
+
+// illegalTokenMessage describes an ILLEGAL token. For malformed literals the
+// lexer puts a description in Literal; a lone bad character has itself there.
+func illegalTokenMessage(tok *lexer.Token) string {
+	if len(tok.Literal) > 1 && strings.Contains(tok.Literal, " ") {
+		return tok.Literal + "."
+	}
+	return "Invalid character."
 }
 
 // --- Precedence Helper ---
 func (p *Parser) peekPrecedence() int {
+	if p.noIn && p.peekToken.Type == lexer.IN {
+		return LOWEST
+	}
+	// `f<T>(x)` binds like a call, also as an operand: `1 + f<number>(2)`
+	// (tsc's parseCallExpressionRest), not `(1 + f) < ...`.
+	if p.peekToken.Type == lexer.LT && p.typeArgumentsCallFollows() {
+		return CALL
+	}
 	if p, ok := precedences[p.peekToken.Type]; ok {
 		return p
 	}
 	return LOWEST
+}
+
+// withIn parses with tsc's disallowIn context cleared: nested brackets,
+// parentheses and bodies may use `in` again inside a for-statement head.
+func (p *Parser) withIn() func() {
+	saved := p.noIn
+	p.noIn = false
+	return func() { p.noIn = saved }
+}
+
+// typeArgumentsCallFollows reports whether the '<' after the current token
+// opens type arguments followed by a call's '(' or a tagged template.
+func (p *Parser) typeArgumentsCallFollows() bool {
+	// The callee ends in a name (a contextual keyword too: `box.get<T>()`),
+	// a call or an element access.
+	switch p.curToken.Type {
+	case lexer.RPAREN, lexer.RBRACKET:
+	default:
+		if !isIdentifierLike(p.curToken.Literal) {
+			return false
+		}
+	}
+	savedCur, savedPeek := p.curToken, p.peekToken
+	savedErrorCount := len(p.errors)
+	lexerState := p.l.SaveState()
+	p.nextToken() // '<'
+	var typeArgs []Expression
+	var err error
+	p.speculatively(func() { typeArgs, err = p.parseTypeArguments() })
+	follows := err == nil && len(typeArgs) > 0 && (p.peekTokenIs(lexer.LPAREN) || p.peekTokenIs(lexer.TEMPLATE_START))
+	p.l.RestoreState(lexerState)
+	p.curToken, p.peekToken = savedCur, savedPeek
+	if len(p.errors) > savedErrorCount {
+		p.errors = p.errors[:savedErrorCount]
+	}
+	return follows
 }
 
 func (p *Parser) curPrecedence() int {
@@ -4337,6 +5708,22 @@ func (p *Parser) curPrecedence() int {
 		return p
 	}
 	return LOWEST
+}
+
+// isCompoundAssignmentToken reports whether t is one of the compound
+// assignment operators (+=, -=, *=, /=, %=, **=, &=, |=, ^=, <<=, >>=, >>>=,
+// &&=, ||=, ??=) - i.e. an assignment-precedence token other than bare '='.
+func (p *Parser) isCompoundAssignmentToken(t lexer.TokenType) bool {
+	switch t {
+	case lexer.PLUS_ASSIGN, lexer.MINUS_ASSIGN, lexer.ASTERISK_ASSIGN, lexer.SLASH_ASSIGN,
+		lexer.REMAINDER_ASSIGN, lexer.EXPONENT_ASSIGN,
+		lexer.BITWISE_AND_ASSIGN, lexer.BITWISE_OR_ASSIGN, lexer.BITWISE_XOR_ASSIGN,
+		lexer.LEFT_SHIFT_ASSIGN, lexer.RIGHT_SHIFT_ASSIGN, lexer.UNSIGNED_RIGHT_SHIFT_ASSIGN,
+		lexer.LOGICAL_AND_ASSIGN, lexer.LOGICAL_OR_ASSIGN, lexer.COALESCE_ASSIGN:
+		return true
+	default:
+		return false
+	}
 }
 
 // -- Prefix Parse Functions --
@@ -4350,6 +5737,11 @@ func (p *Parser) parsePrefixExpression() Expression {
 	p.nextToken() // Consume the operator
 
 	expression.Right = p.parseExpression(PREFIX) // Parse the right-hand side with PREFIX precedence
+
+	// ECMA-262 13.5.1.1: delete of a private reference is an early error.
+	if expression.Operator == "delete" && isPrivateReference(expression.Right) {
+		p.addSemanticErrorWithCode(expression.Token, "TS18011", "The operand of a 'delete' operator cannot be a private identifier.")
+	}
 
 	return expression
 }
@@ -4369,6 +5761,24 @@ func (p *Parser) parseTypeofExpression() Expression {
 		return nil
 	}
 
+	// `typeof f<T>`: an instantiation expression operand (type arguments are erased).
+	if p.peekTokenIs(lexer.LT) {
+		switch expression.Operand.(type) {
+		case *Identifier, *MemberExpression:
+			savedCur, savedPeek, savedErrs := p.curToken, p.peekToken, len(p.errors)
+			state := p.l.SaveState()
+			var targs []Expression
+			p.speculatively(func() { targs = p.tryParseTypeArguments() })
+			if len(targs) == 0 || !p.canFollowTypeArgumentsInExpression() {
+				p.l.RestoreState(state)
+				p.curToken, p.peekToken = savedCur, savedPeek
+				if len(p.errors) > savedErrs {
+					p.errors = p.errors[:savedErrs]
+				}
+			}
+		}
+	}
+
 	return expression
 }
 
@@ -4386,38 +5796,45 @@ func (p *Parser) parseYieldExpression() Expression {
 			Token: yieldToken, // The 'yield' token
 		}
 
-		// Check if next token is yield* delegation
-		if p.peekTokenIs(lexer.ASTERISK) {
+		// Check if next token is yield* delegation.
+		// Per ECMAScript grammar: yield [no LineTerminator here] * AssignmentExpression
+		// The "no LineTerminator" restriction is between 'yield' and '*', NOT between
+		// '*' and the delegated expression - that expression is mandatory and may
+		// legally start on the following line (see issue #464).
+		if p.peekTokenIs(lexer.ASTERISK) && p.peekToken.Line == yieldToken.Line {
 			p.nextToken() // Move to '*'
 			expression.Delegate = true
 		}
 
-		// yield can have an optional value
-		// Per ECMAScript: yield [no LineTerminator here] AssignmentExpression
-		// If there's a newline after yield, ASI inserts a semicolon (yield has no value)
-		yieldLine := yieldToken.Line
 		if expression.Delegate {
-			// For yield*, check line after the asterisk
-			yieldLine = p.curToken.Line
-		}
-
-		// Check if there's an expression following yield (or yield*)
-		// Don't try to parse if:
-		// 1. There's a newline after yield (ASI applies)
-		// 2. Next token is closing punctuation, comma, or statement terminator
-		if p.peekToken.Line == yieldLine &&
-			!p.peekTokenIs(lexer.SEMICOLON) && !p.peekTokenIs(lexer.RBRACE) &&
-			!p.peekTokenIs(lexer.RBRACKET) && !p.peekTokenIs(lexer.RPAREN) &&
-			!p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.EOF) &&
-			!p.peekTokenIs(lexer.COLON) { // for switch cases and object properties
-			// Advance to the value expression
+			// yield* always requires a delegated AssignmentExpression, regardless of
+			// whether it appears on the same line as the '*' or the next one.
 			p.nextToken()
-			// Parse the value to yield with ASSIGNMENT precedence (stops at commas)
-			// This prevents yield from consuming comma operators in contexts like object literals
 			expression.Value = p.parseExpression(ASSIGNMENT)
-			if expression.Value == nil {
-				// If parsing failed, treat as yield with no value
-				expression.Value = nil
+		} else {
+			// yield can have an optional value.
+			// Per ECMAScript: yield [no LineTerminator here] AssignmentExpression
+			// If there's a newline after yield, ASI inserts a semicolon (yield has no value)
+			yieldLine := yieldToken.Line
+
+			// Check if there's an expression following yield
+			// Don't try to parse if:
+			// 1. There's a newline after yield (ASI applies)
+			// 2. Next token is closing punctuation, comma, or statement terminator
+			if p.peekToken.Line == yieldLine &&
+				!p.peekTokenIs(lexer.SEMICOLON) && !p.peekTokenIs(lexer.RBRACE) &&
+				!p.peekTokenIs(lexer.RBRACKET) && !p.peekTokenIs(lexer.RPAREN) &&
+				!p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.EOF) &&
+				!p.peekTokenIs(lexer.COLON) { // for switch cases and object properties
+				// Advance to the value expression
+				p.nextToken()
+				// Parse the value to yield with ASSIGNMENT precedence (stops at commas)
+				// This prevents yield from consuming comma operators in contexts like object literals
+				expression.Value = p.parseExpression(ASSIGNMENT)
+				if expression.Value == nil {
+					// If parsing failed, treat as yield with no value
+					expression.Value = nil
+				}
 			}
 		}
 
@@ -4437,7 +5854,7 @@ func (p *Parser) parseYieldExpression() Expression {
 			Name:           ident,
 			TypeAnnotation: nil,
 		}
-		return p.parseArrowFunctionBodyAndFinish(nil, []*Parameter{param}, nil, nil, false)
+		return p.parseArrowFunctionBodyAndFinish(yieldToken.StartPos, nil, []*Parameter{param}, nil, nil, false)
 	}
 
 	// Common identifier contexts: yield), yield,, yield;, yield}, yield], yield.prop, yield + x, yield()
@@ -4486,6 +5903,30 @@ func (p *Parser) parseYieldExpression() Expression {
 func (p *Parser) parseAsyncExpression() Expression {
 	asyncToken := p.curToken // Save the 'async' token
 
+	// `async => body`: an arrow function whose parameter is named async
+	if p.peekTokenIs(lexer.ARROW) {
+		ident := &Identifier{Token: asyncToken, Value: "async"}
+		p.nextToken() // Move to '=>'
+		param := &Parameter{Token: asyncToken, Name: ident}
+		return p.parseArrowFunctionBodyAndFinish(asyncToken.StartPos, nil, []*Parameter{param}, nil, nil, false)
+	}
+
+	// `async <T>(x: T) => body`: try the generic async arrow before treating
+	// `async <` as a comparison.
+	if p.peekTokenIs(lexer.LT) && p.peekToken.Line == asyncToken.Line {
+		savedState := p.l.SaveState()
+		savedCur, savedPeek, savedErrs := p.curToken, p.peekToken, len(p.errors)
+		p.nextToken() // '<'
+		if arrow, failed := p.tryParseGenericArrow(true, asyncToken.StartPos); arrow != nil || !failed {
+			return arrow
+		}
+		p.l.RestoreState(savedState)
+		p.curToken, p.peekToken = savedCur, savedPeek
+		if len(p.errors) > savedErrs {
+			p.errors = p.errors[:savedErrs]
+		}
+	}
+
 	// Before consuming 'async', check if it's being used as a regular identifier
 	// (e.g., in ternary: async ? x : y, or in array: [a, async, b])
 	if p.peekTokenIs(lexer.QUESTION) || p.peekTokenIs(lexer.COMMA) ||
@@ -4514,11 +5955,28 @@ func (p *Parser) parseAsyncExpression() Expression {
 		return &Identifier{Token: asyncToken, Value: "async"}
 	}
 
+	// Remember the position at 'async' so that `async(...)` which turns out
+	// not to be an arrow head can be re-read as a call to a function named
+	// async.
+	asyncState := p.l.SaveState()
+	asyncCur, asyncPeek := p.curToken, p.peekToken
+
 	p.nextToken() // Move past 'async'
+
+	// async <T>(x: T) => body
+	if p.curTokenIs(lexer.LT) {
+		if arrow, failed := p.tryParseGenericArrow(true, asyncToken.StartPos); arrow != nil || !failed {
+			return arrow
+		}
+	}
 
 	// Check if this is an async function expression
 	if p.curTokenIs(lexer.FUNCTION) {
-		return p.parseFunctionLiteral(true)
+		fnExpr := p.parseFunctionLiteral(true)
+		if fl, ok := fnExpr.(*FunctionLiteral); ok {
+			fl.SourceStart = asyncToken.StartPos + 1 // source text starts at 'async'
+		}
+		return fnExpr
 	}
 
 	// Check if this is an async arrow function with single parameter: async x => x
@@ -4531,24 +5989,22 @@ func (p *Parser) parseAsyncExpression() Expression {
 			Name:           ident,
 			TypeAnnotation: nil,
 		}
-		return p.parseArrowFunctionBodyAndFinish(nil, []*Parameter{param}, nil, nil, true)
+		return p.parseArrowFunctionBodyAndFinish(asyncToken.StartPos, nil, []*Parameter{param}, nil, nil, true)
 	}
 
 	// Check if this is an async arrow function with parenthesized parameters: async () => ...
 	if p.curTokenIs(lexer.LPAREN) {
-		// Save parser state for potential backtracking
-		startState := p.l.SaveState()
-		startCur := p.curToken
-		startPeek := p.peekToken
 		startErrors := len(p.errors)
 
 		// parseParameterList expects curToken to be LPAREN
-		params, restParam, _ := p.parseParameterList()
+		var params []*Parameter
+		var restParam *RestParameter
+		p.speculatively(func() { params, restParam, _ = p.parseParameterList() })
 
 		if params != nil && p.curTokenIs(lexer.RPAREN) && p.peekTokenIs(lexer.ARROW) {
 			p.nextToken() // Consume ')', cur is now '=>'
 			p.errors = p.errors[:startErrors]
-			return p.parseArrowFunctionBodyAndFinish(nil, params, restParam, nil, true)
+			return p.parseArrowFunctionBodyAndFinish(asyncToken.StartPos, nil, params, restParam, nil, true)
 		} else if params != nil && p.curTokenIs(lexer.RPAREN) && p.peekTokenIs(lexer.COLON) {
 			// async (params): ReturnType => body
 			p.nextToken() // Consume ')', cur is now ':'
@@ -4558,19 +6014,56 @@ func (p *Parser) parseAsyncExpression() Expression {
 			if !p.expectPeek(lexer.ARROW) {
 				return nil
 			}
-			return p.parseArrowFunctionBodyAndFinish(nil, params, restParam, returnTypeAnnotation, true)
-		} else {
-			// Backtrack - not a valid async arrow function
-			p.l.RestoreState(startState)
-			p.curToken = startCur
-			p.peekToken = startPeek
-			p.errors = p.errors[:startErrors]
+			return p.parseArrowFunctionBodyAndFinish(asyncToken.StartPos, nil, params, restParam, returnTypeAnnotation, true)
 		}
+		// Not an arrow head: `async(...)` is a call to a function named
+		// async. Back up to 'async' and let the infix loop parse the call.
+		p.l.RestoreState(asyncState)
+		p.curToken, p.peekToken = asyncCur, asyncPeek
+		p.errors = p.errors[:startErrors]
+		return &Identifier{Token: asyncToken, Value: "async"}
 	}
 
-	// If we get here, it's an invalid async expression
-	p.addError(asyncToken, fmt.Sprintf("unexpected token after 'async': %s", p.curToken.Type))
+	// If we get here, it's an invalid async expression. When `async` precedes a
+	// declaration that has no asynchronous form — a class, enum, interface or
+	// module — TypeScript reads it as a misplaced modifier rather than a broken
+	// expression, and says so at the `async` itself.
+	if p.startsDeclarationWithNoAsyncForm() {
+		p.addErrorWithCode(asyncToken, errors.TS1042, "'async' modifier cannot be used here.")
+	} else {
+		p.addError(asyncToken, fmt.Sprintf("unexpected token after 'async': %s", p.curToken.Type))
+	}
 	return &Identifier{Token: asyncToken, Value: "async"}
+}
+
+// startsDeclarationWithNoAsyncForm reports whether the current token begins a
+// declaration that can never be asynchronous. `async` in front of one of these
+// is a misplaced modifier (TS1042) rather than a malformed expression.
+// `namespace` and `module` are contextual keywords, so they arrive as
+// identifiers.
+func (p *Parser) startsDeclarationWithNoAsyncForm() bool {
+	switch p.curToken.Type {
+	case lexer.CLASS, lexer.ENUM, lexer.INTERFACE:
+		return true
+	case lexer.IDENT:
+		return p.curToken.Literal == "namespace" || p.curToken.Literal == "module"
+	}
+	return false
+}
+
+// awaitOperandFollowsOnSameLine is tsc's test for `await` outside an async
+// context being an await expression: an identifier, keyword value or literal
+// follows on the same line (`await foo`, `await 1`), as opposed to an operator
+// or a call (`await(x)`, `await + 1`).
+func (p *Parser) awaitOperandFollowsOnSameLine() bool {
+	if p.peekToken.Line != p.curToken.Line {
+		return false
+	}
+	switch p.peekToken.Type {
+	case lexer.IDENT, lexer.NUMBER, lexer.STRING, lexer.NEW, lexer.THIS, lexer.TRUE, lexer.FALSE, lexer.NULL:
+		return true
+	}
+	return false
 }
 
 // parseAwaitExpression handles await expressions
@@ -4586,10 +6079,16 @@ func (p *Parser) parseAwaitExpression() Expression {
 	// This allows `function await() {}` and `await(null)` as a function call.
 	// But at top level or inside async functions, 'await' is the await expression keyword.
 	if p.inNonAsyncFunction > 0 && p.inAsyncFunction == 0 {
-		return &Identifier{
-			Token: awaitToken,
-			Value: awaitToken.Literal, // "await"
+		if !p.awaitOperandFollowsOnSameLine() {
+			return &Identifier{
+				Token: awaitToken,
+				Value: awaitToken.Literal, // "await"
+			}
 		}
+		// `await x` outside an async function: tsc reads it as an await
+		// expression and reports where it is not allowed.
+		p.addSemanticErrorWithCode(awaitToken, "TS1308",
+			"'await' expressions are only allowed within async functions and at the top levels of modules.")
 	}
 
 	// Special case: await => expr is a shorthand arrow function with await as parameter
@@ -4602,7 +6101,7 @@ func (p *Parser) parseAwaitExpression() Expression {
 			Name:           ident,
 			TypeAnnotation: nil,
 		}
-		return p.parseArrowFunctionBodyAndFinish(nil, []*Parameter{param}, nil, nil, false)
+		return p.parseArrowFunctionBodyAndFinish(awaitToken.StartPos, nil, []*Parameter{param}, nil, nil, false)
 	}
 
 	// Check if the next token can start an expression
@@ -4678,6 +6177,22 @@ func (p *Parser) parseSatisfiesExpression(left Expression) Expression {
 
 // parseGroupedExpression handles expressions like (expr) OR arrow functions like () => expr or (a, b) => expr
 func (p *Parser) parseGroupedExpression() Expression {
+	if !p.jsFile || p.jsdocSub {
+		return p.parseGroupedExpressionCore()
+	}
+	start := p.curToken.StartPos
+	expr := p.parseGroupedExpressionCore()
+	if expr == nil {
+		return expr
+	}
+	return p.applyJSDocCast(start, expr)
+}
+
+func (p *Parser) parseGroupedExpressionCore() Expression {
+	defer p.withIn()()
+	noArrowReturnType := p.noArrowReturnType
+	p.noArrowReturnType = false
+	defer func() { p.noArrowReturnType = noArrowReturnType }()
 	// Save complete lexer state for proper backtracking
 	startState := p.l.SaveState()
 	startCur := p.curToken
@@ -4688,15 +6203,51 @@ func (p *Parser) parseGroupedExpression() Expression {
 	// --- Attempt to parse as Arrow Function Parameters ---
 	if p.curTokenIs(lexer.LPAREN) {
 		debugPrint("parseGroupedExpression: Attempting arrow param parse...")
-		params, restParam, _ := p.parseParameterList() // Consumes up to and including ')'
+		var params []*Parameter
+		var restParam *RestParameter
+		tscArrow := p.tscDiagnostics && p.canRecover() && p.tscCertainArrowStart()
+		p.speculatively(func() { params, restParam, _ = p.parseParameterList() }) // Consumes up to and including ')'
+		if tscArrow && (params == nil || !p.curTokenIs(lexer.RPAREN) || (!p.peekTokenIs(lexer.ARROW) && !p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.LBRACE))) {
+			// tsc's isParenthesizedArrowFunctionExpression is certain here
+			// (`(a:`, `(...`): parse an arrow function with recovery.
+			p.l.RestoreState(startState)
+			p.curToken = startCur
+			p.peekToken = startPeek
+			p.errors = p.errors[:startErrors]
+			params, restParam, _ = p.parseParameterListRecover(false)
+			if !p.curTokenIs(lexer.RPAREN) {
+				p.expectPeekRecover(lexer.RPAREN)
+			}
+			var ret Expression
+			if p.peekTokenIs(lexer.COLON) {
+				p.nextToken()
+				p.nextToken()
+				ret = p.parseTypeExpression()
+			}
+			p.expectPeekRecover(lexer.ARROW)
+			p.noArrowReturnType = noArrowReturnType
+			return p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, ret, false)
+		}
+
+		// tsc's isParenthesizedArrowFunctionExpression is certain for `()`
+		// followed by '{' or ':', and for a parameter list using parameter-only
+		// syntax; it then parses an arrow function whose '=>' may be missing.
+		definite := params != nil && p.curTokenIs(lexer.RPAREN) && p.canRecover() && arrowParamsAreDefinite(params, restParam)
+		if definite && p.peekTokenIs(lexer.LBRACE) && len(params) == 0 && restParam == nil {
+			p.errors = p.errors[:startErrors]
+			p.expectPeekRecover(lexer.ARROW)
+			p.noArrowReturnType = noArrowReturnType
+			return p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, nil, false)
+		}
 
 		// Case 1: Arrow function with params, NO return type annotation: (a, b) => body
 		if params != nil && p.curTokenIs(lexer.RPAREN) && p.peekTokenIs(lexer.ARROW) {
 			debugPrint("parseGroupedExpression: Successfully parsed arrow params: %v, found '=>' next.", params)
 			p.nextToken() // Consume ')', Now curToken is '=>'
 			debugPrint("parseGroupedExpression: Consumed ')', cur is now '=>'")
-			p.errors = p.errors[:startErrors]                                            // Clear errors from backtrack attempt
-			return p.parseArrowFunctionBodyAndFinish(nil, params, restParam, nil, false) // No return type annotation
+			p.errors = p.errors[:startErrors]                                                               // Clear errors from backtrack attempt
+			p.noArrowReturnType = noArrowReturnType
+			return p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, nil, false) // No return type annotation
 
 			// Case 2: Arrow function with params AND return type annotation: (a: T, b: U): R => body
 			// We need to save state here too, because ): might NOT be a return type annotation
@@ -4708,7 +6259,8 @@ func (p *Parser) parseGroupedExpression() Expression {
 			p.nextToken() // Consume ':', cur is start of type (e.g., 'number')
 			debugPrint("parseGroupedExpression: Consumed ':', cur='%s' (%s)", p.curToken.Literal, p.curToken.Type)
 
-			returnTypeAnnotation := p.parseTypeExpression() // Consumes type, cur is last token of type (e.g., 'number')
+			var returnTypeAnnotation Expression
+			p.speculatively(func() { returnTypeAnnotation = p.parseTypeExpression() }) // Consumes type, cur is last token of type (e.g., 'number')
 
 			// Check if the token *after* the type annotation is '=>'
 			if returnTypeAnnotation != nil && p.peekTokenIs(lexer.ARROW) {
@@ -4723,7 +6275,22 @@ func (p *Parser) parseGroupedExpression() Expression {
 
 				// Pass the correctly parsed returnTypeAnnotation.
 				// parseArrowFunctionBodyAndFinish expects curToken to be '=>'.
-				return p.parseArrowFunctionBodyAndFinish(nil, params, restParam, returnTypeAnnotation, false)
+				if !noArrowReturnType {
+					return p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, returnTypeAnnotation, false)
+				}
+				p.noArrowReturnType = true
+				arrow := p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, returnTypeAnnotation, false)
+				p.noArrowReturnType = false
+				if p.peekTokenIs(lexer.COLON) {
+					return arrow
+				}
+				returnTypeAnnotation = nil
+			}
+
+			if definite && returnTypeAnnotation != nil && !noArrowReturnType {
+				p.errors = p.errors[:startErrors]
+				p.expectPeekRecover(lexer.ARROW)
+				return p.parseArrowFunctionBodyAndFinish(startCur.StartPos, nil, params, restParam, returnTypeAnnotation, false)
 			}
 
 			// NOT an arrow function! The ): was part of something else (e.g., ternary alternate)
@@ -4758,14 +6325,21 @@ func (p *Parser) parseGroupedExpression() Expression {
 		assertPeek := p.peekToken
 		assertErrors := len(p.errors)
 
+		p.speculating++
 		p.nextToken() // Move to '<'
 		p.nextToken() // Move to the asserted type
-		targetType := p.parseTypeExpression()
+		var targetType Expression
+		if p.curTokenIs(lexer.CONST) && p.peekTokenIs(lexer.GT) {
+			targetType = &Identifier{Token: p.curToken, Value: "const"}
+		} else {
+			targetType = p.parseTypeExpression()
+		}
 		if targetType != nil && p.peekTokenIs(lexer.GT) {
 			p.nextToken() // Consume '>'
 			p.nextToken() // Move to asserted expression
 			assertedExpr := p.parseExpression(LOWEST)
 			if assertedExpr != nil && p.expectPeek(lexer.RPAREN) {
+				p.speculating--
 				return &TypeAssertionExpression{
 					Token:      &lexer.Token{Type: lexer.AS, Literal: "as", Line: assertCur.Line, Column: assertCur.Column},
 					Expression: assertedExpr,
@@ -4774,6 +6348,7 @@ func (p *Parser) parseGroupedExpression() Expression {
 			}
 		}
 
+		p.speculating--
 		p.l.RestoreState(assertState)
 		p.curToken = assertCur
 		p.peekToken = assertPeek
@@ -4786,14 +6361,23 @@ func (p *Parser) parseGroupedExpression() Expression {
 		p.noPrefixParseFnError(p.curToken.Type)
 		return nil
 	}
+	openParen := p.curToken
 	p.nextToken() // Consume '('
 	debugPrint("parseGroupedExpression: Consumed '(', cur='%s'", p.curToken.Literal)
 	exp := p.parseExpression(LOWEST)
 	if exp == nil {
 		return nil // Propagate error from inner expression
 	}
-	if !p.expectPeek(lexer.RPAREN) {
+	if p.tscDiagnostics && !p.peekTokenIs(lexer.RPAREN) {
+		// tsc's parseExpected: report the ')' and keep the expression.
+		if !p.expectPeekRecover(lexer.RPAREN) {
+			return nil
+		}
+	} else if !p.expectPeek(lexer.RPAREN) {
 		return nil // Missing closing parenthesis
+	}
+	if pe, ok := exp.(interface{ setParenStart(*lexer.Token) }); ok {
+		pe.setParenStart(openParen)
 	}
 	debugPrint("parseGroupedExpression: Finished grouped expr %T", exp)
 	// Mark prefix expressions as parenthesized so we can distinguish
@@ -4801,7 +6385,57 @@ func (p *Parser) parseGroupedExpression() Expression {
 	if prefix, ok := exp.(*PrefixExpression); ok {
 		prefix.Parenthesized = true
 	}
+	// Mark arrow functions as parenthesized so parseInfixContinuation can tell
+	// `((x) => {})[0]` (valid) apart from a bare `(x) => {}` immediately
+	// followed by `[`/`.`/`(` etc., which real engines reject because
+	// ArrowFunction is not a LeftHandSideExpression - see paserati#292.
+	if arrow, ok := exp.(*ArrowFunctionLiteral); ok {
+		arrow.Parenthesized = true
+	}
+	// A parenthesized named function is an expression, not a declaration.
+	if fn, ok := exp.(*FunctionLiteral); ok {
+		fn.Parenthesized = true
+	}
+	switch e := exp.(type) {
+	case *ArrayLiteral:
+		e.Parenthesized = true
+	case *ObjectLiteral:
+		e.Parenthesized = true
+	case *InfixExpression:
+		e.Parenthesized = true
+	case *OptionalChainingExpression:
+		e.Parenthesized = true
+	case *OptionalIndexExpression:
+		e.Parenthesized = true
+	case *OptionalCallExpression:
+		e.Parenthesized = true
+	case *TypeofExpression:
+		e.Parenthesized = true
+	}
 	return exp
+}
+
+// isOptionalChain reports whether expr is an (unparenthesized) OptionalChain,
+// i.e. has a ?. somewhere along its member/call spine.
+func isOptionalChain(expr Expression) bool {
+	for {
+		switch e := expr.(type) {
+		case *OptionalChainingExpression:
+			return !e.Parenthesized
+		case *OptionalIndexExpression:
+			return !e.Parenthesized
+		case *OptionalCallExpression:
+			return !e.Parenthesized
+		case *MemberExpression:
+			expr = e.Object
+		case *IndexExpression:
+			expr = e.Left
+		case *CallExpression:
+			expr = e.Function
+		default:
+			return false
+		}
+	}
 }
 
 // parseIfExpression parses an if expression: if (condition) { consequence } else { alternative }
@@ -4899,7 +6533,9 @@ func (p *Parser) parseIfExpression() Expression {
 				if alternativeBlock.Statements == nil {
 					debugPrint(", Statements=nil\n")
 				} else {
-					debugPrint(", Statements.Len=%d\n", len(alternativeBlock.Statements))
+					if debugParser {
+						debugPrint(", Statements.Len=%d\n", len(alternativeBlock.Statements))
+					}
 				}
 			} else {
 				debugPrint(", Block=nil\n")
@@ -4942,6 +6578,22 @@ func (p *Parser) parseIfExpression() Expression {
 // -- Infix Parse Functions --
 
 // parseInfixExpression handles expressions like left op right
+// isCoalesceMix reports whether operand, an unparenthesized logical
+// expression, cannot be combined with op: ?? with || / &&, or vice versa.
+func isCoalesceMix(op string, operand Expression) bool {
+	inner, ok := operand.(*InfixExpression)
+	if !ok || inner.Parenthesized {
+		return false
+	}
+	switch op {
+	case "??":
+		return inner.Operator == "||" || inner.Operator == "&&"
+	case "||", "&&":
+		return inner.Operator == "??"
+	}
+	return false
+}
+
 func (p *Parser) parseInfixExpression(left Expression) Expression {
 	if debugParser {
 		debugPrint("parseInfixExpression: Starting. left=%T('%s'), cur='%s' (%s)", left, left.String(), p.curToken.Literal, p.curToken.Type)
@@ -4958,8 +6610,11 @@ func (p *Parser) parseInfixExpression(left Expression) Expression {
 			op := prefix.Operator
 			if op == "-" || op == "+" || op == "~" || op == "!" ||
 				op == "typeof" || op == "void" || op == "delete" {
-				p.addError(expression.Token, fmt.Sprintf("unary operator '%s' used immediately before exponentiation expression. Parentheses must be used to disambiguate operator precedence", op))
+				// tsc reports at the start of the unary expression.
+				p.addErrorWithCode(prefix.Token, "TS17006", fmt.Sprintf("An unary expression with the '%s' operator is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.", op))
 			}
+		} else if te, ok := left.(*TypeofExpression); ok && !te.Parenthesized {
+			p.addErrorWithCode(te.Token, "TS17006", "An unary expression with the 'typeof' operator is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.")
 		}
 	}
 
@@ -4977,6 +6632,22 @@ func (p *Parser) parseInfixExpression(left Expression) Expression {
 	if expression.Right == nil {
 		debugPrint("parseInfixExpression: Right expression was nil, returning nil.")
 		return nil // Error occurred parsing right side
+	}
+	// ?? cannot be mixed with || or && without parentheses (ECMA-262 13.13:
+	// CoalesceExpressionHead only admits a BitwiseORExpression).
+	if isCoalesceMix(expression.Operator, expression.Left) || isCoalesceMix(expression.Operator, expression.Right) {
+		if p.tscDiagnostics {
+			// checkNullishCoalesceOperands: the operators in source order.
+			first, second := expression.Operator, expression.Operator
+			if isCoalesceMix(expression.Operator, expression.Left) {
+				first = expression.Left.(*InfixExpression).Operator
+			} else {
+				second = expression.Right.(*InfixExpression).Operator
+			}
+			p.addGrammarErrorWithCode(expression.Token, "TS5076", fmt.Sprintf("'%s' and '%s' operations cannot be mixed without parentheses.", first, second))
+		} else {
+			p.addError(expression.Token, "'??' cannot be mixed with '||' or '&&' without parentheses.")
+		}
 	}
 	if debugParser {
 		debugPrint("parseInfixExpression: Finished. Right=%T('%s')", expression.Right, expression.Right.String())
@@ -5034,6 +6705,11 @@ func (p *Parser) parseTaggedTemplateInfix(left Expression) Expression {
 	if !p.curTokenIs(lexer.TEMPLATE_START) {
 		return left
 	}
+	// An OptionalChain cannot be the tag of a tagged template (ECMA-262
+	// 13.3.1.1), with or without a line break before the template.
+	if isOptionalChain(left) {
+		p.addError(p.curToken, "Tagged template cannot be used in optional chain.")
+	}
 	// Parse template literal starting at current TEMPLATE_START
 	tmpl := p.parseTemplateLiteral()
 	if tmpl == nil {
@@ -5047,6 +6723,10 @@ func (p *Parser) parseTaggedTemplateInfix(left Expression) Expression {
 
 // parseExpressionList parses a comma-separated list of expressions until a specific end token.
 func (p *Parser) parseExpressionList(end lexer.TokenType) []Expression {
+	defer p.withIn()()
+	if p.canRecover() {
+		return p.parseArgumentsRecover(end)
+	}
 	list := []Expression{}
 
 	// Check for empty list: call() or []
@@ -5094,8 +6774,17 @@ func (p *Parser) parseExpressionList(end lexer.TokenType) []Expression {
 // parseArrowFunctionBodyAndFinish completes parsing an arrow function.
 // It assumes the parameters have been parsed and the current token is '=>'.
 // The isAsync parameter indicates whether this is an async arrow function.
-func (p *Parser) parseArrowFunctionBodyAndFinish(typeParams []*TypeParameter, params []*Parameter, restParam *RestParameter, returnTypeAnnotation Expression, isAsync bool) Expression {
+// start is the byte offset of the arrow's first token (its parameter list,
+// or `async`), for its source text.
+func (p *Parser) parseArrowFunctionBodyAndFinish(start int, typeParams []*TypeParameter, params []*Parameter, restParam *RestParameter, returnTypeAnnotation Expression, isAsync bool) Expression {
 	debugPrint("parseArrowFunctionBodyAndFinish: Starting, curToken='%s' (%s), params=%v, restParam=%v, isAsync=%v", p.curToken.Literal, p.curToken.Type, params, restParam, isAsync)
+	if restParam != nil && restParam.NotLast {
+		p.addGrammarErrorWithCode(restParam.Token, "TS1014", "A rest parameter must be last in a parameter list.")
+	}
+	// ArrowFunction: ArrowParameters [no LineTerminator here] =>
+	if p.prevToken != nil && p.curTokenIs(lexer.ARROW) && p.curToken.Line > p.prevToken.Line {
+		p.addError(p.curToken, "Line terminator not permitted before arrow")
+	}
 	arrowFunc := &ArrowFunctionLiteral{
 		Token:                p.curToken, // The '=>' token
 		IsAsync:              isAsync,
@@ -5119,7 +6808,7 @@ func (p *Parser) parseArrowFunctionBodyAndFinish(typeParams []*TypeParameter, pa
 
 	if p.curTokenIs(lexer.LBRACE) {
 		debugPrint("parseArrowFunctionBodyAndFinish: Parsing BlockStatement body...")
-		arrowFunc.Body = p.parseBlockStatement() // parseBlockStatement leaves cur at '}'
+		arrowFunc.Body = p.parseFunctionBody(params, restParam, bodyArrow) // leaves cur at '}'
 	} else {
 		debugPrint("parseArrowFunctionBodyAndFinish: Parsing Expression body...")
 		// No nextToken here - curToken is already the start of the expression
@@ -5135,6 +6824,12 @@ func (p *Parser) parseArrowFunctionBodyAndFinish(typeParams []*TypeParameter, pa
 	// Transform arrow function if it has destructuring parameters
 	arrowFunc = p.transformArrowFunctionWithDestructuring(arrowFunc)
 
+	// curToken is the body's last token ('}' or the expression's end).
+	arrowFunc.SourceStart, arrowFunc.SourceEnd = start+1, p.curToken.EndPos+1
+	p.arrowEnd = p.curToken.EndPos + 1
+	if _, isBlock := arrowFunc.Body.(*BlockStatement); isBlock {
+		p.skipEqualsAfterBlock()
+	}
 	return arrowFunc
 }
 
@@ -5150,6 +6845,9 @@ func (p *Parser) parseParameterList() ([]*Parameter, *RestParameter, error) {
 		return nil, nil, fmt.Errorf("expected '(")
 	}
 	debugPrint("parseParameterList: Starting, cur='%s', peek='%s'", p.curToken.Literal, p.peekToken.Literal)
+	if p.tscDiagnostics {
+		return p.parseArrowParameterListTsc()
+	}
 
 	// Handle empty list: () => ...
 	if p.peekTokenIs(lexer.RPAREN) {
@@ -5216,13 +6914,9 @@ func (p *Parser) parseParameterList() ([]*Parameter, *RestParameter, error) {
 
 	// Check for optional parameter (?)
 	if p.peekTokenIs(lexer.QUESTION) {
-		if param.IsDestructuring {
-			p.addError(p.peekToken, "destructuring parameters cannot be optional")
-			return nil, nil, fmt.Errorf("destructuring parameters cannot be optional")
-		} else {
-			p.nextToken() // Consume '?'
-			param.Optional = true
-		}
+		// Optional binding patterns: see parseParameter.
+		p.nextToken() // Consume '?'
+		param.Optional = true
 	}
 
 	// Check for Type Annotation
@@ -5328,10 +7022,7 @@ func (p *Parser) parseParameterList() ([]*Parameter, *RestParameter, error) {
 
 		// Check for optional parameter (?)
 		if p.peekTokenIs(lexer.QUESTION) {
-			if param.IsDestructuring {
-				p.addError(p.peekToken, "destructuring parameters cannot be optional")
-				return nil, nil, fmt.Errorf("destructuring parameters cannot be optional")
-			}
+			// Optional binding patterns: see parseParameter.
 			p.nextToken() // Consume '?'
 			param.Optional = true
 		}
@@ -5405,7 +7096,20 @@ func (p *Parser) parseTernaryExpression(condition Expression) Expression {
 
 	// Parse the consequence expression
 	debugPrint("parseTernaryExpression parsing consequence...")
+	consState, consCur, consPeek, consPrev, consErrors := p.l.SaveState(), p.curToken, p.peekToken, p.prevToken, len(p.errors)
 	expr.Consequence = p.parseExpression(LOWEST) // Ternary has lowest precedence for right-hand side parts
+	if p.tscDiagnostics && !p.peekTokenIs(lexer.COLON) {
+		// The branch may have swallowed the conditional's ':' as an arrow
+		// function's return type; parse it again as tsc does, with arrows
+		// in it taking a return type only when a ':' still follows.
+		p.l.RestoreState(consState)
+		p.curToken, p.peekToken, p.prevToken = consCur, consPeek, consPrev
+		p.errors = p.errors[:consErrors]
+		saved := p.noArrowReturnType
+		p.noArrowReturnType = true
+		expr.Consequence = p.parseExpression(LOWEST)
+		p.noArrowReturnType = saved
+	}
 	if expr.Consequence == nil {
 		return nil
 	} // <<< NIL CHECK
@@ -5449,14 +7153,34 @@ func (p *Parser) parseAssignmentExpression(left Expression) Expression {
 		debugPrint("parseAssignmentExpression left.String(): %s", left.String())
 	}
 
+	// A parenthesized literal is not an AssignmentPattern: ({}) = 1 and
+	// ([a]) = 1 are early SyntaxErrors.
+	// tsc parses it as a plain assignment and its checker reports the target
+	// (TS2364).
+	parenthesizedLiteral := false
+	if arr, ok := left.(*ArrayLiteral); ok && arr.Parenthesized {
+		if !p.tscDiagnostics {
+			p.addError(p.curToken, "Invalid left-hand side in assignment.")
+			return nil
+		}
+		parenthesizedLiteral = true
+	}
+	if obj, ok := left.(*ObjectLiteral); ok && obj.Parenthesized {
+		if !p.tscDiagnostics {
+			p.addError(p.curToken, "Invalid left-hand side in assignment.")
+			return nil
+		}
+		parenthesizedLiteral = true
+	}
+
 	// Check for array destructuring assignment: [a, b, c] = expr
-	if arrayLit, ok := left.(*ArrayLiteral); ok && p.curToken.Type == lexer.ASSIGN {
+	if arrayLit, ok := left.(*ArrayLiteral); ok && p.curToken.Type == lexer.ASSIGN && !parenthesizedLiteral {
 		debugPrint("parseAssignmentExpression detected array destructuring pattern")
 		return p.parseArrayDestructuringAssignment(arrayLit)
 	}
 
 	// Check for object destructuring assignment: {a, b, c} = expr
-	if objectLit, ok := left.(*ObjectLiteral); ok && p.curToken.Type == lexer.ASSIGN {
+	if objectLit, ok := left.(*ObjectLiteral); ok && p.curToken.Type == lexer.ASSIGN && !parenthesizedLiteral {
 		debugPrint("parseAssignmentExpression detected object destructuring pattern")
 		return p.parseObjectDestructuringAssignment(objectLit)
 	}
@@ -5468,7 +7192,11 @@ func (p *Parser) parseAssignmentExpression(left Expression) Expression {
 	expr.Left = left
 
 	// Check if the left side is assignable using the shared utility function
-	if !p.isValidLValue(left) {
+	if _, isSuper := left.(*SuperExpression); isSuper {
+		p.addErrorWithCode(expr.Token, "TS1034", "'super' must be followed by an argument list or member access.")
+		return nil
+	}
+	if !p.isValidLValue(left) && (!p.tscDiagnostics || !isSyntacticLHSExpression(left)) {
 		msg := fmt.Sprintf("invalid left-hand side in assignment: %s", left.String())
 		p.addError(expr.Token, msg)
 		return nil
@@ -5509,6 +7237,11 @@ func (p *Parser) parseArrayDestructuringAssignment(arrayLit *ArrayLiteral) Expre
 		if spreadExpr, ok := element.(*SpreadElement); ok {
 			// This is a rest element: [...rest]
 			target = spreadExpr.Argument
+			if assign, isAssign := target.(*AssignmentExpression); isAssign && p.tscDiagnostics && p.canRecover() {
+				// checkGrammarBindingElement: reported, then ignored.
+				p.addGrammarErrorWithCode(assign.Token, "TS1186", "A rest element cannot have an initializer.")
+				target = assign.Left
+			}
 			defaultValue = nil
 			isRest = true
 		} else if assignExpr, ok := element.(*AssignmentExpression); ok && assignExpr.Operator == "=" {
@@ -5547,12 +7280,25 @@ func (p *Parser) parseArrayDestructuringAssignment(arrayLit *ArrayLiteral) Expre
 
 		destructure.Elements = append(destructure.Elements, destElement)
 	}
+	if arrayLit.CommaAfterSpread {
+		p.addError(arrayLit.Token, "rest element must be last element in destructuring pattern")
+		return nil
+	}
 
 	// Consume the '=' token (already checked in caller)
 	p.nextToken()
 
-	// Parse the right-hand side expression
-	destructure.Value = p.parseExpression(LOWEST)
+	// Parse the right-hand side expression at ARG_SEPARATOR precedence, not
+	// LOWEST (paserati#283): matching the plain-assignment path just above
+	// in parseAssignmentExpression, this must stop before a trailing comma
+	// operator - `[a, b] = c, d` is `([a, b] = c), d` (an assignment whose
+	// RHS is `c`, followed by `d`), not `[a, b] = (c, d)` (destructuring the
+	// *comma expression's* result). LOWEST let it swallow the comma and
+	// everything after it into the RHS, most visibly wrong when the
+	// destructuring assignment is itself the alternate of a ternary inside
+	// a comma expression (`cond ? x = y : [a, b] = c, d` miscompiled to
+	// destructure `(c, d)` instead of stopping the RHS at `c`).
+	destructure.Value = p.parseExpression(ARG_SEPARATOR)
 	if destructure.Value == nil {
 		p.addError(p.curToken, "expected expression after '=' in array destructuring assignment")
 		return nil
@@ -5573,14 +7319,21 @@ func (p *Parser) parseObjectDestructuringAssignment(objectLit *ObjectLiteral) Ex
 		if spreadElement, ok := pair.Key.(*SpreadElement); ok {
 			// This is a rest property: ...rest
 			if destructure.RestProperty != nil {
+				if p.canRecover() {
+					continue // the first one was reported as not last
+				}
 				p.addError(objectLit.Token, "multiple rest elements in object destructuring pattern")
 				return nil
 			}
 
 			// Rest property must be the last property
 			if i != len(objectLit.Properties)-1 {
-				p.addError(objectLit.Token, "rest element must be last element in object destructuring pattern")
-				return nil
+				if !p.canRecover() {
+					p.addError(objectLit.Token, "rest element must be last element in object destructuring pattern")
+					return nil
+				}
+				// tsc's checker reports it and checks the rest of the pattern.
+				p.addSemanticErrorWithCode(spreadElement.Token, "TS2462", "A rest element must be last in a destructuring pattern.")
 			}
 
 			// Validate that the spread argument is an identifier or member expression
@@ -5605,8 +7358,12 @@ func (p *Parser) parseObjectDestructuringAssignment(objectLit *ObjectLiteral) Ex
 					IsRest:  true,
 				}
 			default:
-				p.addError(objectLit.Token, "rest element target must be an identifier or member expression")
-				return nil
+				if !p.canRecover() {
+					p.addError(objectLit.Token, "rest element target must be an identifier or member expression")
+					return nil
+				}
+				p.addSemanticErrorWithCode(spreadElement.Token, "TS2701", "The target of an object rest assignment must be a variable or a property access.")
+				destructure.RestProperty = &DestructuringElement{Target: target, IsRest: true}
 			}
 			continue
 		}
@@ -5683,6 +7440,12 @@ func (p *Parser) parseObjectDestructuringAssignment(objectLit *ObjectLiteral) Ex
 			}
 		}
 
+		// A nested pattern with a default (`{x: {a} = d}`) was already
+		// converted while its value was parsed.
+		if lit, def, ok := destructuringPatternLiteral(target); ok && defaultValue == nil {
+			target, defaultValue = lit, def
+		}
+
 		// Validate that the target is a valid destructuring target
 		if !p.isValidDestructuringTarget(target) {
 			msg := fmt.Sprintf("invalid destructuring target: %s (expected identifier, array pattern, or object pattern)", target.String())
@@ -5702,8 +7465,10 @@ func (p *Parser) parseObjectDestructuringAssignment(objectLit *ObjectLiteral) Ex
 	// Consume the '=' token (already checked in caller)
 	p.nextToken()
 
-	// Parse the right-hand side expression
-	destructure.Value = p.parseExpression(LOWEST)
+	// Parse the right-hand side expression at ARG_SEPARATOR precedence, not
+	// LOWEST (paserati#283) - see the identical comment in
+	// parseArrayDestructuringAssignment.
+	destructure.Value = p.parseExpression(ARG_SEPARATOR)
 	if destructure.Value == nil {
 		p.addError(p.curToken, "expected expression after '=' in object destructuring assignment")
 		return nil
@@ -5714,6 +7479,7 @@ func (p *Parser) parseObjectDestructuringAssignment(objectLit *ObjectLiteral) Ex
 
 // parseArrayDestructuringDeclaration handles let/const/var [a, b] = expr
 func (p *Parser) parseArrayDestructuringDeclaration(declToken *lexer.Token, isConst bool, requireInitializer bool) *ArrayDestructuringDeclaration {
+	patternTok := p.curToken
 	decl := &ArrayDestructuringDeclaration{
 		Token:   declToken,
 		IsConst: isConst,
@@ -5808,9 +7574,14 @@ func (p *Parser) parseArrayDestructuringDeclaration(declToken *lexer.Token, isCo
 
 			// Validate that rest element doesn't have a default value
 			// Invalid: [...x = []]
-			if _, isAssign := target.(*AssignmentExpression); isAssign {
-				p.addError(p.curToken, "rest element cannot have a default value")
-				return nil
+			if assign, isAssign := target.(*AssignmentExpression); isAssign {
+				if !p.tscDiagnostics || !p.canRecover() {
+					p.addError(p.curToken, "rest element cannot have a default value")
+					return nil
+				}
+				// checkGrammarBindingElement: reported, then ignored.
+				p.addGrammarErrorWithCode(assign.Token, "TS1186", "A rest element cannot have an initializer.")
+				target = assign.Left
 			}
 
 			defaultValue = nil
@@ -5819,28 +7590,10 @@ func (p *Parser) parseArrayDestructuringDeclaration(declToken *lexer.Token, isCo
 			target = assignExpr.Left
 			defaultValue = assignExpr.Value
 			isRest = false
-		} else if arrayDestr, ok := element.(*ArrayDestructuringAssignment); ok {
-			// Nested array destructuring with default: [[a, b] = [1, 2]]
-			// Create an ArrayLiteral to represent the pattern
-			arrayPattern := &ArrayLiteral{Token: arrayDestr.Token}
-			for _, el := range arrayDestr.Elements {
-				arrayPattern.Elements = append(arrayPattern.Elements, el.Target)
-			}
-			target = arrayPattern
-			defaultValue = arrayDestr.Value
-			isRest = false
-		} else if objDestr, ok := element.(*ObjectDestructuringAssignment); ok {
-			// Nested object destructuring with default: [{a, b} = {a: 1, b: 2}]
-			// Create an ObjectLiteral to represent the pattern
-			objPattern := &ObjectLiteral{Token: objDestr.Token}
-			for _, prop := range objDestr.Properties {
-				objPattern.Properties = append(objPattern.Properties, &ObjectProperty{
-					Key:   prop.Key,
-					Value: prop.Target,
-				})
-			}
-			target = objPattern
-			defaultValue = objDestr.Value
+		} else if lit, def, ok := destructuringPatternLiteral(element); ok {
+			// Nested pattern with default: [[a, b] = [1, 2]], [{a, b} = {a: 1, b: 2}]
+			target = lit
+			defaultValue = def
 			isRest = false
 		} else {
 			target = element
@@ -5884,21 +7637,33 @@ func (p *Parser) parseArrayDestructuringDeclaration(declToken *lexer.Token, isCo
 
 	// Require initializer only when explicitly requested (not for for-of/for-in loops)
 	if requireInitializer {
+		if !p.peekTokenIs(lexer.ASSIGN) && p.canRecover() {
+			// tsc parses `var [a, b];` and its checker reports TS1182 at the pattern
+			// (not in ambient code).
+			if p.inAmbientContext == 0 {
+				p.addErrorWithCode(patternTok, "TS1182", "A destructuring declaration must have an initializer.")
+			}
+			decl.Value = p.missingExpression()
+			return decl
+		}
 		if !p.expectPeek(lexer.ASSIGN) {
 			p.addError(p.peekToken, "destructuring declaration must have an initializer")
 			return nil
 		}
 
 		p.nextToken() // Move to RHS expression
-		decl.Value = p.parseExpression(LOWEST)
+		// COMMA precedence: an Initializer is an AssignmentExpression, so it must
+		// stop at the comma separating declarators. At LOWEST,
+		// `let {a} = obj, b = 2` parsed as one destructuring declaration whose
+		// source was the comma expression `(obj, b = 2)` - i.e. `b`'s own value -
+		// which is what made #160 silently destructure the wrong thing.
+		decl.Value = p.parseExpression(COMMA)
 		if decl.Value == nil {
 			return nil
 		}
-
-		// Optional semicolon
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
-		}
+		// The statement terminator belongs to whoever owns the declarator list
+		// (parseVariableDeclarationList); consuming it here would eat the ';'
+		// before that loop could see the clause had ended.
 	}
 
 	return decl
@@ -5934,13 +7699,22 @@ func (p *Parser) parseObjectDestructuringPattern() ([]*DestructuringProperty, *D
 				return nil, nil
 			}
 
-			restProperty = &DestructuringElement{
+			elem := &DestructuringElement{
 				Target: &Identifier{Token: p.curToken, Value: p.curToken.Literal},
 				IsRest: true,
+			}
+			if restProperty == nil {
+				restProperty = elem
 			}
 
 			// Rest property must be last
 			if !p.peekTokenIs(lexer.RBRACE) {
+				if p.canRecover() && p.peekTokenIs(lexer.COMMA) {
+					// tsc parses on; its checker reports the rest element.
+					p.addSemanticErrorWithCode(p.prevToken, "TS2462", "A rest element must be last in a destructuring pattern.")
+					p.nextToken()
+					continue
+				}
 				p.addError(p.curToken, "rest element must be last element in object destructuring pattern")
 				return nil, nil
 			}
@@ -6013,6 +7787,13 @@ func (p *Parser) parseObjectDestructuringPattern() ([]*DestructuringProperty, *D
 
 			if p.curTokenIs(lexer.IDENT) {
 				property.Target = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+			} else if p.canRecover() && !p.curTokenIs(lexer.LBRACKET) && !p.curTokenIs(lexer.LBRACE) && !p.curTokenIsIdentLike() {
+				// tsc's parseBindingIdentifier: a missing name; the token is
+				// left for the element list.
+				if !p.reportMissingBindingIdentifier() {
+					return nil, nil
+				}
+				property.Target = p.missingExpression()
 			} else if p.curTokenIs(lexer.LBRACKET) {
 				// Nested array destructuring: {prop: [a, b]}
 				property.Target = p.parseArrayLiteral()
@@ -6043,6 +7824,19 @@ func (p *Parser) parseObjectDestructuringPattern() ([]*DestructuringProperty, *D
 			// Computed properties MUST have an explicit target with ':'
 			p.addError(p.peekToken, "computed property names in destructuring require an explicit target (e.g., {[expr]: target})")
 			return nil, nil
+		} else if ident, ok := propertyKey.(*Identifier); ok && p.canRecover() && ident.Token.Type != lexer.IDENT && tscReservedWords[ident.Value] {
+			// tsc: a reserved word is no binding name, so the property needs
+			// ':' and a target, which are missing.
+			p.addErrorWithCode(p.peekToken, errors.TS1005, "':' expected.")
+			property.Target = p.missingExpression()
+			if p.peekTokenIs(lexer.ASSIGN) {
+				p.nextToken() // Consume '='
+				p.nextToken() // Move to default expression
+				property.Default = p.parseExpression(COMMA)
+				if property.Default == nil {
+					return nil, nil
+				}
+			}
 		} else if p.peekTokenIs(lexer.ASSIGN) {
 			// Shorthand with default: { prop = default }
 			// Only valid for identifier keys
@@ -6075,6 +7869,12 @@ func (p *Parser) parseObjectDestructuringPattern() ([]*DestructuringProperty, *D
 		if p.peekTokenIs(lexer.COMMA) {
 			p.nextToken() // Consume comma
 		} else if !p.peekTokenIs(lexer.RBRACE) {
+			if p.canRecover() && (p.isKeywordThatCanBeIdentifier(p.peekToken.Type) || p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.STRING) || p.peekTokenIs(lexer.NUMBER) || p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.SPREAD)) {
+				// tsc's parseDelimitedList: the comma is missing but the next
+				// element starts here.
+				p.addErrorWithCode(p.peekToken, errors.TS1005, "',' expected.")
+				continue
+			}
 			p.addError(p.peekToken, fmt.Sprintf("expected ',' or '}' after property in destructuring pattern, got %s", p.peekToken.Type))
 			return nil, nil
 		}
@@ -6089,6 +7889,7 @@ func (p *Parser) parseObjectDestructuringPattern() ([]*DestructuringProperty, *D
 
 // parseObjectDestructuringDeclaration handles let/const/var {a, b} = expr
 func (p *Parser) parseObjectDestructuringDeclaration(declToken *lexer.Token, isConst bool, requireInitializer bool) *ObjectDestructuringDeclaration {
+	patternTok := p.curToken
 	decl := &ObjectDestructuringDeclaration{
 		Token:   declToken,
 		IsConst: isConst,
@@ -6115,21 +7916,33 @@ func (p *Parser) parseObjectDestructuringDeclaration(declToken *lexer.Token, isC
 
 	// Require initializer only when explicitly requested (not for for-of/for-in loops)
 	if requireInitializer {
+		if !p.peekTokenIs(lexer.ASSIGN) && p.canRecover() {
+			// tsc parses `var [a, b];` and its checker reports TS1182 at the pattern
+			// (not in ambient code).
+			if p.inAmbientContext == 0 {
+				p.addErrorWithCode(patternTok, "TS1182", "A destructuring declaration must have an initializer.")
+			}
+			decl.Value = p.missingExpression()
+			return decl
+		}
 		if !p.expectPeek(lexer.ASSIGN) {
 			p.addError(p.peekToken, "destructuring declaration must have an initializer")
 			return nil
 		}
 
 		p.nextToken() // Move to RHS expression
-		decl.Value = p.parseExpression(LOWEST)
+		// COMMA precedence: an Initializer is an AssignmentExpression, so it must
+		// stop at the comma separating declarators. At LOWEST,
+		// `let {a} = obj, b = 2` parsed as one destructuring declaration whose
+		// source was the comma expression `(obj, b = 2)` - i.e. `b`'s own value -
+		// which is what made #160 silently destructure the wrong thing.
+		decl.Value = p.parseExpression(COMMA)
 		if decl.Value == nil {
 			return nil
 		}
-
-		// Optional semicolon
-		if p.peekTokenIs(lexer.SEMICOLON) {
-			p.nextToken()
-		}
+		// The statement terminator belongs to whoever owns the declarator list
+		// (parseVariableDeclarationList); consuming it here would eat the ';'
+		// before that loop could see the clause had ended.
 	}
 
 	return decl
@@ -6151,6 +7964,8 @@ func (p *Parser) parseWhileStatement() *WhileStatement {
 	if !p.expectPeek(lexer.RPAREN) {
 		return nil // Expected ')' after condition
 	}
+	// See parseIfStatement's identical rescan for why (#235).
+	p.rescanPeekAsRegex()
 
 	// --- MODIFIED: Handle both block statements and single statements ---
 	if p.peekTokenIs(lexer.LBRACE) {
@@ -6162,7 +7977,7 @@ func (p *Parser) parseWhileStatement() *WhileStatement {
 	} else {
 		// Single statement case: while (condition) statement
 		p.nextToken() // Move to the start of the statement
-		bodyStmt := p.parseStatement()
+		bodyStmt := p.parseSubStatement(subStatementOther)
 		if bodyStmt == nil {
 			return nil
 		}
@@ -6184,8 +7999,12 @@ func (p *Parser) parseWithStatement() *WithStatement {
 	// Parses 'with' '(' <expression> ')' <statement>
 	// Per ECMAScript spec, 'with' is not allowed in strict mode
 	if p.strictMode {
-		p.addError(p.curToken, "Strict mode code may not include a with statement")
-		return nil
+		if !p.tscDiagnostics {
+			p.addError(p.curToken, "Strict mode code may not include a with statement")
+			return nil
+		}
+		// tsc's binder reports this and the statement is still checked.
+		p.addSemanticErrorWithCode(p.curToken, "TS1101", "'with' statements are not allowed in strict mode.")
 	}
 
 	stmt := &WithStatement{Token: p.curToken} // Current token is 'with'
@@ -6200,7 +8019,10 @@ func (p *Parser) parseWithStatement() *WithStatement {
 	if !p.expectPeek(lexer.RPAREN) {
 		return nil // Expected ')' after expression
 	}
+	// See parseIfStatement's identical rescan for why (#235).
+	p.rescanPeekAsRegex()
 
+	bodyStart := p.peekToken.StartPos
 	// Handle both block statements and single statements
 	if p.peekTokenIs(lexer.LBRACE) {
 		// Block statement case: with (expression) { ... }
@@ -6211,10 +8033,13 @@ func (p *Parser) parseWithStatement() *WithStatement {
 	} else {
 		// Single statement case: with (expression) statement
 		p.nextToken() // Move to the start of the statement
-		stmt.Body = p.parseStatement()
+		stmt.Body = p.parseSubStatement(subStatementOther)
 		if stmt.Body == nil {
 			return nil
 		}
+	}
+	if p.tscDiagnostics {
+		p.uncheckedSpans = append(p.uncheckedSpans, [2]int{bodyStart, p.curToken.EndPos})
 	}
 
 	return stmt
@@ -6231,6 +8056,10 @@ func (p *Parser) parseForStatement() Statement {
 	if p.peekTokenIs(lexer.AWAIT) {
 		isAsync = true
 		p.nextToken() // Consume 'await' token
+		if p.tscDiagnostics && p.inStaticBlock {
+			// checkGrammarForInOrForOfStatement
+			p.addGrammarErrorWithCode(p.curToken, "TS18038", "'for await' loops cannot be used inside a class static block.")
+		}
 	}
 
 	if !p.expectPeek(lexer.LPAREN) {
@@ -6246,7 +8075,7 @@ func (p *Parser) parseForStatement() Statement {
 			p.addError(p.curToken, "for-await can only be used with for-of loops, not regular for loops")
 			return nil
 		}
-		return p.parseRegularForStatement(forToken)
+		return p.parseRegularForOrForIn(forToken)
 	}
 
 	// For declaration keywords or identifiers, we need to check if it's for-of/for-in
@@ -6272,6 +8101,18 @@ func (p *Parser) parseForStatement() Statement {
 		p.nextToken()
 		return p.parseForStatementOrForOf(forToken, isAsync)
 	}
+	// `for (using d of xs)` / `for (using d = e;;)`, and the `await using`
+	// forms. `using` is contextual, so require an actual binding name after it:
+	// `for (using of xs)` is a for-of over a variable named `using`, and
+	// `for (await foo; ...)` is an await expression, not a declaration.
+	if p.startsUsingDeclarationAt(0) {
+		p.nextToken() // Advance to 'using'
+		return p.parseForStatementOrForOf(forToken, isAsync)
+	}
+	if p.peekTokenIs(lexer.AWAIT) && (p.startsUsingDeclarationAt(1) || p.tscAwaitUsingOfAt(0)) {
+		p.nextToken() // Advance to 'await'
+		return p.parseForStatementOrForOf(forToken, isAsync)
+	}
 
 	// For destructuring patterns or parenthesized expressions, check if followed by OF/IN
 	if p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LBRACE) || p.peekTokenIs(lexer.LPAREN) {
@@ -6294,7 +8135,7 @@ func (p *Parser) parseForStatement() Statement {
 			p.addError(p.curToken, "for-await can only be used with for-of loops, not regular for loops")
 			return nil
 		}
-		return p.parseRegularForStatement(forToken)
+		return p.parseRegularForOrForIn(forToken)
 	}
 
 	// For identifiers (including contextual keywords like 'let', 'async' used as identifiers),
@@ -6310,6 +8151,11 @@ func (p *Parser) parseForStatement() Statement {
 			// This is a member expression - could be for-of/for-in assignment
 			return p.parseForStatementOrForOf(forToken, isAsync)
 		}
+		// A call in the head (`for (foo().x of y)`): tsc parses any LeftHandSideExpression
+		// there, so decide by what follows the whole expression.
+		if (p.peekTokenIs(lexer.LPAREN) || p.peekTokenIs(lexer.OPTIONAL_CHAINING)) && !p.curTokenIs(lexer.AWAIT) && !p.curTokenIs(lexer.ASYNC) && p.forHeadIsInOf() {
+			return p.parseForStatementOrForOf(forToken, isAsync)
+		}
 
 		// Check for for-of/for-in, but NOT if this is 'async of =>' (arrow function)
 		// 'async of =>' means: async arrow function with parameter 'of'
@@ -6321,7 +8167,7 @@ func (p *Parser) parseForStatement() Statement {
 					p.addError(p.curToken, "for-await can only be used with for-of loops, not regular for loops")
 					return nil
 				}
-				return p.parseRegularForStatement(forToken)
+				return p.parseRegularForOrForIn(forToken)
 			}
 			return p.parseForStatementOrForOf(forToken, isAsync)
 		}
@@ -6337,7 +8183,7 @@ func (p *Parser) parseForStatement() Statement {
 			p.addError(p.curToken, "for-await can only be used with for-of loops, not regular for loops")
 			return nil
 		}
-		return p.parseRegularForStatement(forToken)
+		return p.parseRegularForOrForIn(forToken)
 	}
 
 	// Any other token means it's a regular for loop with expression initializer
@@ -6346,7 +8192,7 @@ func (p *Parser) parseForStatement() Statement {
 		p.addError(p.curToken, "for-await can only be used with for-of loops, not regular for loops")
 		return nil
 	}
-	return p.parseRegularForStatement(forToken)
+	return p.parseRegularForOrForIn(forToken)
 }
 
 // --- New: Break/Continue Statement Parsing ---
@@ -6363,11 +8209,9 @@ func (p *Parser) parseBreakStatement() *BreakStatement {
 			Value: p.curToken.Literal,
 		}
 	}
+	p.checkJump(stmt.Token, stmt.Label, false)
 
-	// Consume optional semicolon
-	if p.peekTokenIs(lexer.SEMICOLON) {
-		p.nextToken()
-	}
+	p.consumeStatementEnd()
 
 	return stmt
 }
@@ -6377,7 +8221,7 @@ func (p *Parser) parseEmptyStatement() *EmptyStatement {
 	// TS1036: statements are not allowed in ambient contexts. A stray empty
 	// statement inside `declare namespace X { ... }` triggers this in tsc.
 	if p.inAmbientContext > 0 {
-		p.addError(p.curToken, "Statements are not allowed in ambient contexts.")
+		p.addGrammarErrorWithCode(p.curToken, "TS1036", "Statements are not allowed in ambient contexts.")
 	}
 	// Empty statement is just a semicolon, no additional parsing needed
 	return stmt
@@ -6395,11 +8239,9 @@ func (p *Parser) parseContinueStatement() *ContinueStatement {
 			Value: p.curToken.Literal,
 		}
 	}
+	p.checkJump(stmt.Token, stmt.Label, true)
 
-	// Consume optional semicolon
-	if p.peekTokenIs(lexer.SEMICOLON) {
-		p.nextToken()
-	}
+	p.consumeStatementEnd()
 
 	return stmt
 }
@@ -6422,7 +8264,9 @@ func (p *Parser) parseLabeledStatement() *LabeledStatement {
 
 	// Parse the labeled statement
 	p.nextToken()
-	stmt.Statement = p.parseStatement()
+	p.pushLabel(stmt.Token, stmt.Label.Value)
+	stmt.Statement = p.parseSubStatement(subStatementLabel)
+	p.labels = p.labels[:len(p.labels)-1]
 
 	return stmt
 }
@@ -6442,7 +8286,7 @@ func (p *Parser) parseDoWhileStatement() *DoWhileStatement {
 	} else {
 		// Single statement case: do statement while (condition)
 		p.nextToken() // Move to the start of the statement
-		bodyStmt := p.parseStatement()
+		bodyStmt := p.parseSubStatement(subStatementOther)
 		if bodyStmt == nil {
 			return nil
 		}
@@ -6491,9 +8335,64 @@ func (p *Parser) isValidLValue(expr Expression) bool {
 		return true
 	case *MemberExpression:
 		return true
+	case *UndefinedLiteral:
+		// 'undefined' is not a reserved word in ECMAScript - just an ordinary
+		// (if usually non-writable) identifier - so `undefined = x` is
+		// syntactically a plain identifier assignment, same as `NaN = x` or
+		// `Infinity = x` (#440 follow-up). Whether the store actually takes
+		// effect (a shadowing local binding) or is a no-op/TypeError (the
+		// real read-only global) is resolved later, not here.
+		return true
+	case *TypeAssertionExpression, *SatisfiesExpression, *NonNullExpression:
+		// TS-only wrappers are transparent to assignment: `(n as any) = 2`,
+		// `x! += 1` assign to what they wrap (#616).
+		return p.isValidLValue(UnwrapTypeAssertions(expr))
 	default:
 		return false
 	}
+}
+
+// isSyntacticLHSExpression reports whether expr has the shape of a
+// LeftHandSideExpression. tsc only parses `x = y` when x does; for anything
+// else (`1 >> = 2`, `a + b = c`) the `=` is a syntax error, not an assignment
+// with an invalid target.
+func isSyntacticLHSExpression(expr Expression) bool {
+	switch expr.(type) {
+	case *InfixExpression, *PrefixExpression, *UpdateExpression, *TernaryExpression,
+		*AssignmentExpression, *ArrowFunctionLiteral, *YieldExpression, *AwaitExpression,
+		*TypeofExpression:
+		return false
+	}
+	return expr != nil
+}
+
+// UnwrapTypeAssertions strips the TypeScript-only `as`, `satisfies` and `!`
+// wrappers around an expression, which have no runtime effect.
+func UnwrapTypeAssertions(expr Expression) Expression {
+	for {
+		switch e := expr.(type) {
+		case *TypeAssertionExpression:
+			expr = e.Expression
+		case *SatisfiesExpression:
+			expr = e.Expression
+		case *NonNullExpression:
+			expr = e.Expression
+		default:
+			return expr
+		}
+	}
+}
+
+// peekStartsUnaryOnly reports whether the peek token can only start a unary
+// expression, never a left-hand-side expression.
+func (p *Parser) peekStartsUnaryOnly() bool {
+	switch p.peekToken.Type {
+	case lexer.INC, lexer.DEC, lexer.PLUS, lexer.MINUS, lexer.BANG, lexer.BITWISE_NOT, lexer.TYPEOF, lexer.VOID, lexer.DELETE:
+		return true
+	case lexer.AWAIT:
+		return p.inAsyncFunction > 0 && p.inNonAsyncFunction == 0
+	}
+	return false
 }
 
 func (p *Parser) parsePrefixUpdateExpression() Expression {
@@ -6502,11 +8401,23 @@ func (p *Parser) parsePrefixUpdateExpression() Expression {
 		Operator: p.curToken.Literal,
 		Prefix:   true,
 	}
-	p.nextToken()                             // Consume ++ or --
-	expr.Argument = p.parseExpression(PREFIX) // Parse argument with PREFIX precedence
+	if p.tscDiagnostics && p.canRecover() && p.peekStartsUnaryOnly() {
+		// The operand is parsed as a left-hand-side expression, which a
+		// unary operator (or `await` in an async body) cannot start.
+		p.addErrorWithCode(p.peekToken, "TS1109", "Expression expected.")
+		expr.Argument = p.missingExpression()
+		return expr
+	}
+	p.nextToken() // Consume ++ or --
+	// The operand is a LeftHandSideExpression: it does not take a postfix
+	// ++/-- of its own, so `++a++` is a syntax error, as in tsc.
+	expr.Argument = p.parseExpression(POSTFIX)
 
 	// Check if argument is assignable (Identifier, IndexExpression, or MemberExpression)
-	if !p.isValidLValue(expr.Argument) {
+	if expr.Argument == nil {
+		return nil
+	}
+	if !p.isValidLValue(expr.Argument) && !p.tscDiagnostics {
 		msg := fmt.Sprintf("invalid argument for prefix %s: expected identifier, member expression, or index expression, got %T",
 			expr.Operator, expr.Argument)
 		p.addError(expr.Token, msg)
@@ -6525,7 +8436,7 @@ func (p *Parser) parsePostfixUpdateExpression(left Expression) Expression {
 	}
 
 	// Check if argument is assignable (Identifier, IndexExpression, or MemberExpression)
-	if !p.isValidLValue(expr.Argument) {
+	if !p.isValidLValue(expr.Argument) && !p.tscDiagnostics {
 		msg := fmt.Sprintf("invalid argument for postfix %s: expected identifier, member expression, or index expression, got %T",
 			expr.Operator, expr.Argument)
 		p.addError(expr.Token, msg)
@@ -6549,6 +8460,7 @@ func (p *Parser) parseNonNullExpression(left Expression) Expression {
 
 // --- NEW: Array Literal Parsing ---
 func (p *Parser) parseArrayLiteral() Expression {
+	defer p.withIn()()
 	array := p.arena.NewArrayLiteral()
 	array.Token = p.curToken // '['
 	debugPrint("parseArrayLiteral: start '['")
@@ -6556,12 +8468,23 @@ func (p *Parser) parseArrayLiteral() Expression {
 	// parseExpressionList expects an element expression before commas; for sparse arrays,
 	// treat missing elements as undefined placeholders.
 	elements := []Expression{}
+	var elisions []bool // lazily backfilled to stay parallel to elements - see below
+	sawElision := false
 	// Advance to first token after '['
 	p.nextToken()
 	for !p.curTokenIs(lexer.RBRACKET) && !p.curTokenIs(lexer.EOF) {
 		if p.curTokenIs(lexer.COMMA) {
-			// Elision: push an explicit undefined literal node
+			// Elision: push an explicit undefined literal node, and record
+			// this position as a genuine hole (as opposed to a literal
+			// `undefined`) for compileArrayLiteral - see ArrayLiteral.Elisions.
+			if !sawElision {
+				// First hole seen: backfill `false` for every element parsed
+				// so far so elisions stays index-aligned with elements.
+				elisions = make([]bool, len(elements))
+				sawElision = true
+			}
 			elements = append(elements, &UndefinedLiteral{Token: p.curToken})
+			elisions = append(elisions, true)
 			// Consume comma and continue; multiple commas generate multiple holes
 			p.nextToken()
 			continue
@@ -6592,14 +8515,32 @@ func (p *Parser) parseArrayLiteral() Expression {
 				Left:     elem,
 				Value:    defaultExpr,
 			}
+		} else if p.isCompoundAssignmentToken(p.peekToken.Type) {
+			// Compound assignment operators (+=, -=, ||=, etc.) have no
+			// destructuring-default meaning the way bare '=' does above -
+			// `[x += 1] = arr` isn't valid destructuring syntax either, so
+			// there's no cover-grammar ambiguity to protect against here.
+			// Parse a real assignment expression directly (paserati#454).
+			p.nextToken() // move onto the compound-assignment operator
+			elem = p.parseAssignmentExpression(elem)
+			if elem == nil {
+				return nil
+			}
 		}
 
 		elements = append(elements, elem)
+		if sawElision {
+			// Keep elisions parallel to elements once any hole has been seen.
+			elisions = append(elisions, false)
+		}
 		if debugParser {
 			debugPrint("parseArrayLiteral: appended element=%T ('%s')", elem, elem.String())
 		}
 		// Optional comma between elements
 		if p.peekTokenIs(lexer.COMMA) {
+			if _, isSpread := elem.(*SpreadElement); isSpread {
+				array.CommaAfterSpread = true
+			}
 			p.nextToken() // move to comma
 			p.nextToken() // move past comma
 			debugPrint("parseArrayLiteral: consumed ',', cur='%s'", p.curToken.Literal)
@@ -6607,17 +8548,33 @@ func (p *Parser) parseArrayLiteral() Expression {
 		}
 		// Otherwise, expect ']' next
 		if !p.peekTokenIs(lexer.RBRACKET) {
-			p.addError(p.curToken, "expected ',' or ']' in array literal")
-			return nil
+			if !p.canRecover() {
+				p.addError(p.curToken, "expected ',' or ']' in array literal")
+				return nil
+			}
+			switch p.recoverMissingComma(lexer.RBRACKET) {
+			case listContinue:
+				p.nextToken()
+				continue
+			case listAbort:
+				array.Elements = elements
+				array.Elisions = elisions
+				return array
+			}
 		}
 		p.nextToken() // move to ']'
 	}
-	debugPrint("parseArrayLiteral: end ']' elements=%d", len(elements))
+	if debugParser {
+		debugPrint("parseArrayLiteral: end ']' elements=%d", len(elements))
+	}
 	if !p.curTokenIs(lexer.RBRACKET) {
 		p.peekError(lexer.RBRACKET)
-		return nil
+		if !p.canRecover() {
+			return nil
+		}
 	}
 	array.Elements = elements
+	array.Elisions = elisions
 	return array
 }
 
@@ -6628,6 +8585,13 @@ func (p *Parser) parseIndexExpression(left Expression) Expression {
 		Left:  left,
 	}
 
+	if p.peekTokenIs(lexer.RBRACKET) && p.canRecover() {
+		// tsc: a missing argument, reported at the ']'.
+		p.addErrorWithCode(p.peekToken, "TS1011", "An element access expression should take an argument.")
+		exp.Index = p.missingExpression()
+		p.nextToken()
+		return exp
+	}
 	p.nextToken() // Consume '[', move to the start of the index expression
 	exp.Index = p.parseExpression(LOWEST)
 	if exp.Index == nil {
@@ -6656,6 +8620,16 @@ func (p *Parser) parseMemberExpression(left Expression) Expression {
 
 	// Parse property name (allowing keywords as property names)
 	propIdent := p.parsePropertyName()
+	if propIdent == nil && p.canRecover() {
+		// tsc's parseRightSideOfDot: a missing name, reported at the token,
+		// which is left for whatever follows.
+		p.addErrorWithCode(p.curToken, errors.TS1003, "Identifier expected.")
+		if p.stepBackForMissing() {
+			exp.Property = p.missingExpression()
+			return exp
+		}
+		return nil
+	}
 	if propIdent == nil {
 		// If the token after '.' is not a valid property name, it's a syntax error.
 		msg := fmt.Sprintf("expected identifier after '.', got %s", p.curToken.Type)
@@ -6664,6 +8638,12 @@ func (p *Parser) parseMemberExpression(left Expression) Expression {
 	}
 
 	exp.Property = propIdent
+	if propIdent.Token.Type == lexer.PRIVATE_IDENT {
+		if _, isSuper := left.(*SuperExpression); isSuper {
+			p.addError(propIdent.Token, "Unexpected private field")
+		}
+		p.notePrivateReference(propIdent.Token)
+	}
 
 	// We don't call parseExpression here because the right side MUST be an identifier.
 	// The precedence check in the main parseExpression loop handles chaining, e.g., a.b.c
@@ -6672,6 +8652,26 @@ func (p *Parser) parseMemberExpression(left Expression) Expression {
 
 // addError creates a SyntaxError and appends it to the parser's error list.
 // Limits the number of errors to prevent memory exhaustion from infinite parsing loops.
+// addErrorWithCode reports a syntax error tagged with the TypeScript error
+// code it corresponds to. Messages on coded diagnostics must match
+// TypeScript's wording exactly — see checker.addErrorWithCode.
+func (p *Parser) addErrorWithCode(tok *lexer.Token, code string, msg string) {
+	// tsc's scanner reports a bad token as it scans it, before the parser
+	// can complain about what it expected there.
+	if p.tscDiagnostics && tok != nil && tok.Type == lexer.ILLEGAL && len(tok.Diags) == 0 && code != errors.TS1127 && !grammarCodes[code] {
+		p.reportIllegalToken(tok)
+		return
+	}
+	before := len(p.errors)
+	p.addError(tok, msg)
+	if len(p.errors) > before {
+		if syntaxErr, ok := p.errors[len(p.errors)-1].(*errors.SyntaxError); ok {
+			syntaxErr.ErrorCode = code
+			syntaxErr.Grammar = grammarCodes[code]
+		}
+	}
+}
+
 func (p *Parser) addError(tok *lexer.Token, msg string) {
 	// Prevent memory exhaustion from infinite error generation
 	const maxErrors = 1000
@@ -6693,6 +8693,14 @@ func (p *Parser) addError(tok *lexer.Token, msg string) {
 		return // Stop adding more errors
 	}
 
+	// Like tsc's parseErrorAtPosition, never report a second syntax error at the
+	// same position: the first one is the root cause, later ones are fallout.
+	code, msg := tsCodeForMessage(msg)
+	if n := len(p.errors); n > 0 && !grammarCodes[code] {
+		if last, ok := p.errors[n-1].(*errors.SyntaxError); ok && !last.Grammar && last.Position.StartPos == tok.StartPos && last.Position.Line == tok.Line {
+			return
+		}
+	}
 	syntaxErr := &errors.SyntaxError{
 		Position: errors.Position{
 			Line:     tok.Line,
@@ -6701,7 +8709,9 @@ func (p *Parser) addError(tok *lexer.Token, msg string) {
 			EndPos:   tok.EndPos,
 			Source:   p.source, // Use parser's cached source context
 		},
-		Msg: msg,
+		Msg:       msg,
+		ErrorCode: code,
+		Grammar:   grammarCodes[code],
 	}
 	p.errors = append(p.errors, syntaxErr)
 }
@@ -6749,6 +8759,16 @@ func (p *Parser) parseSwitchStatement() *SwitchStatement {
 				continue // Continue parsing the next case/default if found
 			}
 			// parseSwitchCase leaves the current token at the start of the *next* case/default or RBRACE
+		} else if p.tscDiagnostics && p.canRecover() {
+			// tsc's parseList(SwitchClauses): report the token, then end the
+			// case block at one an enclosing list can use (the missing '}'
+			// lands on the same token), or skip it.
+			p.addErrorWithCode(p.curToken, "TS1130", "'case' or 'default' expected.")
+			if listAbortsAt(p.curToken) {
+				p.stepBackForMissing()
+				return stmt
+			}
+			p.nextToken()
 		} else {
 			msg := fmt.Sprintf("expected 'case' or 'default' inside switch block, got %s instead", p.curToken.Type)
 			p.addError(p.curToken, msg)
@@ -6812,12 +8832,24 @@ func (p *Parser) parseSwitchCase() *SwitchCase {
 	for !p.curTokenIs(lexer.CASE) && !p.curTokenIs(lexer.DEFAULT) && !p.curTokenIs(lexer.RBRACE) && !p.curTokenIs(lexer.EOF) {
 		stmt := p.parseStatement() // parseStatement consumes tokens including optional semicolon
 		if stmt != nil {
-			caseClause.Body.Statements = append(caseClause.Body.Statements, stmt)
+			if ls, ok := stmt.(*LetStatement); ok && (ls.IsUsing || ls.IsAwaitUsing) {
+				// A case clause's StatementList may not directly contain a
+				// using declaration: it has no scope boundary of its own.
+				switch {
+				case p.tscDiagnostics && ls.IsAwaitUsing:
+					p.addErrorWithCode(ls.Token, "TS1548", "'await using' declarations are not allowed in 'case' or 'default' clauses unless contained within a block.")
+				case p.tscDiagnostics:
+					p.addErrorWithCode(ls.Token, "TS1547", "'using' declarations are not allowed in 'case' or 'default' clauses unless contained within a block.")
+				default:
+					p.addError(ls.Token, "'using' declarations are not allowed directly in a case or default clause")
+				}
+			}
+			caseClause.Body.Statements = appendFlatteningGroups(caseClause.Body.Statements, stmt)
 
 			// --- Hoisting Check (same as parseBlockStatement) ---
 			// Check if the statement IS an ExpressionStatement containing a FunctionLiteral
 			if exprStmt, isExprStmt := stmt.(*ExpressionStatement); isExprStmt && exprStmt.Expression != nil {
-				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil {
+				if funcLit, isFuncLit := exprStmt.Expression.(*FunctionLiteral); isFuncLit && funcLit.Name != nil && !funcLit.Parenthesized {
 					if _, exists := caseClause.Body.HoistedDeclarations[funcLit.Name.Value]; exists {
 						// Function with this name already hoisted in this block
 						p.addError(funcLit.Name.Token, fmt.Sprintf("duplicate hoisted function declaration in switch case: %s", funcLit.Name.Value))
@@ -6857,6 +8889,33 @@ func (p *Parser) parseTypeIdentifier() Expression {
 		return nil
 	}
 
+	// Assertion signature: `asserts x is T` or `asserts x`. The checker models it
+	// as a type predicate (a bare `asserts x` asserts truthiness: `unknown`).
+	if p.curToken.Literal == "asserts" && p.peekToken.Line == p.curToken.Line &&
+		(p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.THIS)) {
+		assertsTok := p.curToken
+		p.nextToken() // the asserted parameter (or `this`)
+		param := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+		pred := &TypePredicateExpression{Token: assertsTok, Parameter: param, Asserts: true}
+		if p.peekTokenIs(lexer.IS) && p.peekToken.Line == p.curToken.Line {
+			p.nextToken() // 'is'
+			p.nextToken() // first token of the type
+			pred.Type = p.parseTypeExpression()
+			if pred.Type == nil {
+				return nil
+			}
+		} else {
+			pred.Type = &Identifier{Token: p.curToken, Value: "unknown"}
+		}
+		return pred
+	}
+
+	// `unique symbol`: a type operator in tsc. Uniqueness is not modelled; it is
+	// approximated by plain `symbol`.
+	if p.curToken.Literal == "unique" && p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "symbol" && p.peekToken.Line == p.curToken.Line {
+		p.nextToken()
+	}
+
 	// Save the identifier
 	ident := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
@@ -6867,6 +8926,16 @@ func (p *Parser) parseTypeIdentifier() Expression {
 		return p.tryParseGenericTypeRef(ident)
 	}
 
+	return ident
+}
+
+// parseKeywordTypeIdentifier parses a contextual keyword used as a type
+// name in a type, as parseTypeIdentifier does an identifier.
+func (p *Parser) parseKeywordTypeIdentifier() Expression {
+	ident := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+	if p.peekTokenIs(lexer.LT) && p.peekToken.Line == p.curToken.Line {
+		return p.tryParseGenericTypeRef(ident)
+	}
 	return ident
 }
 
@@ -6928,11 +8997,43 @@ func (p *Parser) tryParseGenericTypeRef(name *Identifier) Expression {
 	}
 }
 func (p *Parser) parseObjectLiteral() Expression {
+	defer p.withIn()()
 	objLit := p.arena.NewObjectLiteral()
 	objLit.Token = p.curToken // The '{' token
 	objLit.Properties = []*ObjectProperty{}
+	// In a JS file a member's JSDoc types the function it holds; flushed
+	// once the member is parsed (the loop body has many exits).
+	docMember, docCount := -1, 0
+	flushDoc := func() {
+		if docMember >= 0 && len(objLit.Properties) > docCount {
+			p.applyJSDocToObjectMember(docMember, objLit.Properties[docCount])
+		}
+		docMember = -1
+	}
+	defer flushDoc()
 	for !p.peekTokenIs(lexer.RBRACE) && !p.peekTokenIs(lexer.EOF) {
+		flushDoc()
+		if p.jsFile {
+			docMember, docCount = p.peekToken.StartPos, len(objLit.Properties)
+		}
+		if p.tscDiagnostics && p.canRecover() && !startsObjectLiteralMember(p.peekToken) {
+			// abortParsingListOrMoveToNextToken: TS1136, then the list ends
+			// at a token an enclosing construct can use, else it is skipped.
+			p.addErrorWithCode(p.peekToken, "TS1136", "Property assignment expected.")
+			if listAbortsAt(p.peekToken) {
+				break
+			}
+			p.nextToken()
+			continue
+		}
 		p.nextToken() // Consume '{' or ',' to get to the key
+		if p.tscDiagnostics {
+			p.skipObjectLiteralModifiers()
+		}
+		if p.tscDiagnostics && p.curTokenIs(lexer.PRIVATE_IDENT) {
+			// checkGrammarObjectLiteralExpression
+			p.addGrammarErrorWithCode(p.curToken, "TS18016", "Private identifiers are not allowed outside class bodies.")
+		}
 
 		// --- NEW: Check for spread syntax (...expression) ---
 		if p.curTokenIs(lexer.SPREAD) {
@@ -7006,30 +9107,51 @@ func (p *Parser) parseObjectLiteral() Expression {
 			} else if p.curTokenIs(lexer.BIGINT) {
 				key = p.parseBigIntLiteral()
 			} else {
-				// Try to parse as property name (handles IDENT and all keywords)
-				key = p.parsePropertyName()
-				if key == nil {
+				// Try to parse as property name (handles IDENT and all
+				// keywords). Check the concrete *Identifier for nil BEFORE
+				// assigning into the Expression interface variable `key` -
+				// parsePropertyName's declared return type is *Identifier,
+				// not Expression, so assigning a nil *Identifier directly
+				// into `key` produces a non-nil Expression interface
+				// wrapping a nil pointer (Go's classic typed-nil-in-
+				// interface trap - see paserati#426, which hit the
+				// identical pattern in parseEnumDeclarationStatement). The
+				// `key == nil` check below would then never be true.
+				ident := p.parsePropertyName()
+				if ident != nil && p.tscDiagnostics && p.curTokenIs(lexer.PRIVATE_IDENT) {
+					p.addGrammarErrorWithCode(p.curToken, "TS18016", "Private identifiers are not allowed outside class bodies.")
+					if p.target != 0 && p.target < 2015 {
+						// checkGrammarAccessor
+						p.addGrammarErrorWithCode(p.curToken, "TS18028", "Private identifiers are only available when targeting ECMAScript 2015 and higher.")
+					}
+				}
+				if ident == nil {
 					p.addError(p.curToken, "expected identifier, string literal, number, computed property, or keyword after 'get'")
 					return nil
 				}
+				key = ident
 			}
 
 			// Expect '(' for getter function
-			if !p.expectPeek(lexer.LPAREN) {
+			if !p.expectPeekParenRecover() {
 				return nil
 			}
 
 			// Parse getter function (should have no parameters)
 			funcLit := &FunctionLiteral{Token: getToken}
-			funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+			funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
 			if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 				return nil
 			}
 
-			// Validate that getters have no parameters
-			if len(funcLit.Parameters) > 0 || funcLit.RestParameter != nil {
-				p.addError(p.curToken, "getters cannot have parameters")
-				return nil
+			// Validate that getters have no parameters (tsc's checker reports TS1054;
+			// a `this` parameter does not count)
+			if nonThisParamCount(funcLit.Parameters) > 0 || funcLit.RestParameter != nil {
+				if !p.canRecover() {
+					p.addError(p.curToken, "getters cannot have parameters")
+					return nil
+				}
+				p.addErrorWithCode(getToken, "TS1054", "A 'get' accessor cannot have parameters.")
 			}
 
 			// Optional return type annotation
@@ -7043,12 +9165,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 			}
 
 			// Expect '{' for body
-			if !p.expectPeek(lexer.LBRACE) {
+			if !p.expectPeekBraceRecover() {
 				return nil
 			}
 
 			// Parse function body
-			funcLit.Body = p.parseBlockStatement()
+			funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 			if funcLit.Body == nil {
 				return nil
 			}
@@ -7099,30 +9221,45 @@ func (p *Parser) parseObjectLiteral() Expression {
 			} else if p.curTokenIs(lexer.BIGINT) {
 				key = p.parseBigIntLiteral()
 			} else {
-				// Try to parse as property name (handles IDENT and all keywords)
-				key = p.parsePropertyName()
-				if key == nil {
+				// Try to parse as property name (handles IDENT and all
+				// keywords). See the identical comment in the getter branch
+				// above for why this must check the concrete *Identifier
+				// before assigning into the Expression interface variable.
+				ident := p.parsePropertyName()
+				if ident != nil && p.tscDiagnostics && p.curTokenIs(lexer.PRIVATE_IDENT) {
+					p.addGrammarErrorWithCode(p.curToken, "TS18016", "Private identifiers are not allowed outside class bodies.")
+					if p.target != 0 && p.target < 2015 {
+						// checkGrammarAccessor
+						p.addGrammarErrorWithCode(p.curToken, "TS18028", "Private identifiers are only available when targeting ECMAScript 2015 and higher.")
+					}
+				}
+				if ident == nil {
 					p.addError(p.curToken, "expected identifier, string literal, number, computed property, or keyword after 'set'")
 					return nil
 				}
+				key = ident
 			}
 
 			// Expect '(' for setter function
-			if !p.expectPeek(lexer.LPAREN) {
+			if !p.expectPeekParenRecover() {
 				return nil
 			}
 
 			// Parse setter function (should have exactly one parameter)
 			funcLit := &FunctionLiteral{Token: setToken}
-			funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+			funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
 			if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 				return nil
 			}
 
-			// Validate that setters have exactly one parameter
-			if len(funcLit.Parameters) != 1 || funcLit.RestParameter != nil {
-				p.addError(p.curToken, "setters must have exactly one parameter")
-				return nil
+			// Validate that setters have exactly one parameter (tsc's checker
+			// reports TS1049; a `this` parameter does not count)
+			if nonThisParamCount(funcLit.Parameters) != 1 || funcLit.RestParameter != nil {
+				if !p.canRecover() {
+					p.addError(p.curToken, "setters must have exactly one parameter")
+					return nil
+				}
+				p.addErrorWithCode(setToken, "TS1049", "A 'set' accessor must have exactly one parameter.")
 			}
 
 			// Optional return type annotation
@@ -7136,12 +9273,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 			}
 
 			// Expect '{' for body
-			if !p.expectPeek(lexer.LBRACE) {
+			if !p.expectPeekBraceRecover() {
 				return nil
 			}
 
 			// Parse function body
-			funcLit.Body = p.parseBlockStatement()
+			funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 			if funcLit.Body == nil {
 				return nil
 			}
@@ -7170,7 +9307,8 @@ func (p *Parser) parseObjectLiteral() Expression {
 
 		} else if p.curTokenIs(lexer.LBRACKET) {
 			// Computed property: [expression]: value
-			p.nextToken() // Consume '['
+			lbracketStart := p.curToken.StartPos // a computed method's source text starts at '['
+			p.nextToken()                        // Consume '['
 			key := p.parseExpression(COMMA)
 			if key == nil {
 				return nil // Error parsing expression inside []
@@ -7188,16 +9326,23 @@ func (p *Parser) parseObjectLiteral() Expression {
 			if p.peekTokenIs(lexer.LPAREN) {
 				// Parse as computed method - create a function literal
 				funcLit := &FunctionLiteral{
-					Token: p.curToken, // Current token (should be after ']')
+					Token:       p.curToken, // Current token (should be after ']')
+					SourceStart: lbracketStart + 1,
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil // Error parsing parameters
 				}
@@ -7213,12 +9358,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
 				// Parse function body
-				funcLit.Body = p.parseBlockStatement()
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 				if funcLit.Body == nil {
 					return nil
 				}
@@ -7234,7 +9379,11 @@ func (p *Parser) parseObjectLiteral() Expression {
 			} else {
 				// Regular computed property: [expr]: value
 				// Expect colon
-				if !p.expectPeek(lexer.COLON) {
+				if p.tscDiagnostics && !p.peekTokenIs(lexer.COLON) {
+					if !p.expectPeekRecover(lexer.COLON) {
+						return nil
+					}
+				} else if !p.expectPeek(lexer.COLON) {
 					return nil
 				}
 
@@ -7253,10 +9402,18 @@ func (p *Parser) parseObjectLiteral() Expression {
 			}
 		} else {
 			// --- NEW: Check for async methods/generators (async foo() or async *foo()) ---
-			// But first check if 'async' is just a property name (async: value, { async }, etc.)
-			if p.curTokenIs(lexer.ASYNC) && !p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.RBRACE) {
+			// But first check if 'async' is just a property name (async: value, { async },
+			// { async, other }, or a plain shorthand method literally named 'async' -
+			// { async(...) {} } - #229). Per the grammar, AsyncMethod requires a
+			// PropertyName between 'async' and '(', so 'async' immediately followed by
+			// '(' can't be the async-modifier form at all.
+			if p.curTokenIs(lexer.ASYNC) && !p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.RBRACE) && !p.peekTokenIs(lexer.LPAREN) {
 				asyncToken := p.curToken
 				p.nextToken() // Consume 'async' to see what's next
+				// AsyncMethod: async [no LineTerminator here] ClassElementName
+				if p.curToken.Line > asyncToken.Line {
+					p.addError(p.curToken, "Line terminator not permitted after 'async' in a method definition")
+				}
 
 				// Check if this is an async generator (async *foo())
 				isAsyncGenerator := p.curTokenIs(lexer.ASTERISK)
@@ -7267,11 +9424,10 @@ func (p *Parser) parseObjectLiteral() Expression {
 				var key Expression
 				var funcLit *FunctionLiteral
 
-				// Handle different name types
-				if p.curTokenIs(lexer.IDENT) || p.curTokenIs(lexer.YIELD) ||
-					p.curTokenIs(lexer.GET) || p.curTokenIs(lexer.SET) ||
-					p.curTokenIs(lexer.THROW) || p.curTokenIs(lexer.RETURN) ||
-					p.curTokenIs(lexer.LET) || p.curTokenIs(lexer.AWAIT) {
+				// Handle different name types. A method's PropertyName is an
+				// IdentifierName, which includes every reserved word (#203) -
+				// not just the handful this branch used to hand-maintain.
+				if p.isIdentifierNameToken(p.curToken) {
 					key = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 					funcLit = &FunctionLiteral{
 						Token:       asyncToken,
@@ -7307,12 +9463,18 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil
 				}
@@ -7328,7 +9490,7 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for method body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
@@ -7341,18 +9503,34 @@ func (p *Parser) parseObjectLiteral() Expression {
 					}
 				}
 
-				// Parse method body
-				funcLit.Body = p.parseBlockStatement()
-				if funcLit.Body == nil {
-					return nil
-				}
+				// Save and manage async function context when parsing body, same as
+				// parseFunctionLiteral and parseArrowFunctionBodyAndFinish (#129):
+				// without this, 'await' inside this method's body is resolved against
+				// whatever async/non-async depth the *enclosing* function left behind,
+				// so an async shorthand method nested inside a non-async function
+				// mis-parses its own 'await' as a plain identifier instead of an
+				// await-expression.
+				savedAsyncContext := p.inAsyncFunction
+				p.inAsyncFunction++
 
-				// Restore generator context
+				// Parse method body
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
+
+				// Restore async function context. Do this before checking the parsed
+				// body for nil so a malformed body doesn't leak the incremented depth
+				// into whatever the parser recovers into next.
+				p.inAsyncFunction = savedAsyncContext
+
+				// Restore generator context (same ordering, same reason).
 				if funcLit.IsGenerator {
 					p.inGenerator = savedGeneratorContext
 					if debugParser {
 						fmt.Printf("[PARSER] Restored generator context to %d (async generator method)\n", p.inGenerator)
 					}
+				}
+
+				if funcLit.Body == nil {
+					return nil
 				}
 
 				// Transform function if it has destructuring parameters
@@ -7386,12 +9564,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 				var key Expression
 				var funcLit *FunctionLiteral
 
-				// Handle different name types for generator methods
-				if p.curTokenIs(lexer.IDENT) || p.curTokenIs(lexer.YIELD) ||
-					p.curTokenIs(lexer.GET) || p.curTokenIs(lexer.SET) ||
-					p.curTokenIs(lexer.THROW) || p.curTokenIs(lexer.RETURN) ||
-					p.curTokenIs(lexer.LET) || p.curTokenIs(lexer.AWAIT) {
-					// *foo() or *yield() or other contextual keywords
+				// Handle different name types for generator methods. A method's
+				// PropertyName is an IdentifierName, which includes every
+				// reserved word (#203) - not just the handful this branch used
+				// to hand-maintain.
+				if p.isIdentifierNameToken(p.curToken) {
+					// *foo() or *class() or other IdentifierName
 					key = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 					funcLit = &FunctionLiteral{
 						Token:       asteriskToken,
@@ -7423,18 +9601,35 @@ func (p *Parser) parseObjectLiteral() Expression {
 						Token:       asteriskToken,
 						IsGenerator: true,
 					}
+				} else if p.canRecover() {
+					// tsc's parsePropertyName: a missing identifier name.
+					p.addErrorWithCode(p.curToken, errors.TS1003, "Identifier expected.")
+					if !p.stepBackForMissing() {
+						return nil
+					}
+					key = p.missingExpression()
+					funcLit = &FunctionLiteral{
+						Token:       asteriskToken,
+						IsGenerator: true,
+					}
 				} else {
 					p.addError(p.curToken, "expected identifier, string literal, or computed property name after '*' in generator method")
 					return nil
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil // Error parsing parameters
 				}
@@ -7450,7 +9645,7 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for method body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
@@ -7470,7 +9665,7 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Parse method body
-				funcLit.Body = p.parseBlockStatement()
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 				if funcLit.Body == nil {
 					return nil // Error parsing method body
 				}
@@ -7513,12 +9708,18 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil // Error parsing parameters
 				}
@@ -7534,12 +9735,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for method body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
 				// Parse method body
-				funcLit.Body = p.parseBlockStatement()
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 				if funcLit.Body == nil {
 					return nil // Error parsing method body
 				}
@@ -7564,12 +9765,18 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil // Error parsing parameters
 				}
@@ -7585,12 +9792,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for method body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
 				// Parse method body
-				funcLit.Body = p.parseBlockStatement()
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 				if funcLit.Body == nil {
 					return nil // Error parsing method body
 				}
@@ -7610,12 +9817,18 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '(' for parameters
-				if !p.expectPeek(lexer.LPAREN) {
+				if !p.expectPeekParenRecover() {
 					return nil
 				}
 
-				// Parse parameters
-				funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+				// Parse parameters (in the generator's [Yield] context)
+				if funcLit.IsGenerator {
+					p.inGenerator++
+				}
+				funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
+				if funcLit.IsGenerator {
+					p.inGenerator--
+				}
 				if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 					return nil // Error parsing parameters
 				}
@@ -7631,12 +9844,12 @@ func (p *Parser) parseObjectLiteral() Expression {
 				}
 
 				// Expect '{' for method body
-				if !p.expectPeek(lexer.LBRACE) {
+				if !p.expectPeekBraceRecover() {
 					return nil
 				}
 
 				// Parse method body
-				funcLit.Body = p.parseBlockStatement()
+				funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 				if funcLit.Body == nil {
 					return nil // Error parsing method body
 				}
@@ -7649,6 +9862,9 @@ func (p *Parser) parseObjectLiteral() Expression {
 			} else {
 				// --- NEW: Check for shorthand method syntax (identifier/keyword followed by '(' or '<') ---
 				propName := p.parsePropertyName()
+				if propName != nil {
+					p.skipObjectMemberMarker()
+				}
 				if propName != nil && (p.peekTokenIs(lexer.LPAREN) || p.peekTokenIs(lexer.LT)) {
 					// This is a shorthand method like methodName() { ... } or methodName<T>() { ... }
 					methodDef := p.parseShorthandMethod()
@@ -7658,7 +9874,10 @@ func (p *Parser) parseObjectLiteral() Expression {
 
 					// Create an ObjectProperty with the method name as key and the MethodDefinition as value
 					objLit.Properties = append(objLit.Properties, &ObjectProperty{Key: methodDef.Key, Value: methodDef})
-				} else if propName != nil && (p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RBRACE) || p.peekTokenIs(lexer.ASSIGN)) {
+				} else if propName != nil && (p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RBRACE) || p.peekTokenIs(lexer.ASSIGN)) &&
+					// tsc: only an identifier can be a shorthand; `{ class }`
+					// is a property missing its ':'.
+					!(p.tscDiagnostics && p.canRecover() && p.curToken.Type != lexer.IDENT && tscReservedWords[p.curToken.Literal]) {
 					// --- NEW: Check for shorthand property syntax ---
 					// This handles:
 					// 1. { name, age } - shorthand without default
@@ -7719,8 +9938,16 @@ func (p *Parser) parseObjectLiteral() Expression {
 						return nil
 					} // Error parsing key
 
+					// tsc: an identifier key not followed by ':' is a
+					// shorthand property (`{ a.b }` is `a` then junk).
+					if p.tscDiagnostics && p.canRecover() && !p.peekTokenIs(lexer.COLON) {
+						if id, ok := key.(*Identifier); ok && id.Token.Type == lexer.IDENT {
+							objLit.Properties = append(objLit.Properties, &ObjectProperty{Key: key, Value: &Identifier{Token: id.Token, Value: id.Value}})
+							goto memberDone
+						}
+					}
 					// Check for Colon *after* parsing the key (including potential closing ']')
-					if !p.expectPeek(lexer.COLON) {
+					if !p.expectPeekRecover(lexer.COLON) {
 						return nil // Expected ':'
 					}
 					// p.curToken is now COLON
@@ -7740,8 +9967,33 @@ func (p *Parser) parseObjectLiteral() Expression {
 			}
 		}
 
+	memberDone:
 		// Expect ',' or '}'
 		if !p.peekTokenIs(lexer.RBRACE) && !p.peekTokenIs(lexer.COMMA) {
+			if p.canRecover() {
+				// tsc: report the missing comma, then keep parsing members if the
+				// next token can start one, else end the list here.
+				p.addErrorWithCode(p.peekToken, errors.TS1005, "',' expected.")
+				// tsc parses object literal members with
+				// considerSemicolonAsDelimiter: a `;` on the same line is
+				// skipped as if it were the missing comma.
+				if p.tscDiagnostics && p.peekTokenIs(lexer.SEMICOLON) && p.peekToken.Line == p.curToken.Line {
+					p.nextToken()
+				}
+				// abortParsingListOrMoveToNextToken: a token that starts
+				// nothing here or in an enclosing list is skipped.
+				for p.tscDiagnostics && !p.startsPropertyName(p.peekToken) && !listAbortsAt(p.peekToken) &&
+					!p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.ILLEGAL) {
+					p.addErrorWithCode(p.peekToken, "TS1136", "Property assignment expected.")
+					p.nextToken()
+				}
+				if p.startsPropertyName(p.peekToken) {
+					continue
+				}
+				if !p.tscDiagnostics || !p.peekTokenIs(lexer.COMMA) {
+					break
+				}
+			}
 			msg := fmt.Sprintf("expected ',' or '}' after object property value, got %s", p.peekToken.Type)
 			p.addError(p.peekToken, msg)
 			return nil
@@ -7756,11 +10008,22 @@ func (p *Parser) parseObjectLiteral() Expression {
 		}
 	}
 
-	if !p.expectPeek(lexer.RBRACE) {
+	if !p.expectPeekRecover(lexer.RBRACE) {
 		return nil
 	} // Missing '}'
 
 	return objLit
+}
+
+// startsObjectLiteralMember is tsc's isListElement for ObjectLiteralMembers
+// (a private name is let through to its own grammar error).
+func startsObjectLiteralMember(t *lexer.Token) bool {
+	switch t.Type {
+	case lexer.LBRACKET, lexer.ASTERISK, lexer.SPREAD, lexer.DOT, lexer.PRIVATE_IDENT,
+		lexer.STRING, lexer.NUMBER, lexer.BIGINT, lexer.ILLEGAL:
+		return true
+	}
+	return isWordToken(t)
 }
 
 // parseShorthandMethod parses a shorthand method like methodName() { ... }
@@ -7789,12 +10052,12 @@ func (p *Parser) parseShorthandMethod() *MethodDefinition {
 	}
 
 	// Expect '(' for parameters
-	if !p.expectPeek(lexer.LPAREN) {
+	if !p.expectPeekParenRecover() {
 		return nil
 	}
 
 	// Parse parameters
-	funcLit.Parameters, funcLit.RestParameter, _ = p.parseFunctionParameters(false)
+	funcLit.Parameters, funcLit.RestParameter, _ = p.parseMethodParameters()
 	if funcLit.Parameters == nil && funcLit.RestParameter == nil {
 		return nil // Error parsing parameters
 	}
@@ -7810,12 +10073,12 @@ func (p *Parser) parseShorthandMethod() *MethodDefinition {
 	}
 
 	// Expect '{' for method body
-	if !p.expectPeek(lexer.LBRACE) {
+	if !p.expectPeekBraceRecover() {
 		return nil
 	}
 
 	// Parse method body
-	funcLit.Body = p.parseBlockStatement()
+	funcLit.Body = p.parseFunctionBody(funcLit.Parameters, funcLit.RestParameter, bodyMethod)
 	if funcLit.Body == nil {
 		return nil // Error parsing method body
 	}
@@ -7843,6 +10106,12 @@ func (p *Parser) parseShorthandMethod() *MethodDefinition {
 func (p *Parser) parseInterfaceDeclaration() *InterfaceDeclaration {
 	stmt := &InterfaceDeclaration{Token: p.curToken} // 'interface' token
 
+	if p.tscDiagnostics && (p.peekTokenIs(lexer.AWAIT) || p.peekTokenIs(lexer.YIELD)) {
+		// Outside an async function or generator these are identifiers.
+		tok := *p.peekToken
+		tok.Type = lexer.IDENT
+		p.peekToken = &tok
+	}
 	if !p.expectPeek(lexer.IDENT) {
 		return nil // Expected identifier after 'interface'
 	}
@@ -7851,6 +10120,10 @@ func (p *Parser) parseInterfaceDeclaration() *InterfaceDeclaration {
 
 	// Check for type parameters (same pattern as functions)
 	stmt.TypeParameters = p.tryParseTypeParameters()
+
+	if p.tscDiagnostics {
+		p.parseInterfaceHeritageTsc(stmt)
+	}
 
 	// Check for extends clause
 	if p.peekTokenIs(lexer.EXTENDS) {
@@ -7892,8 +10165,10 @@ func (p *Parser) parseInterfaceDeclaration() *InterfaceDeclaration {
 			break
 		}
 
+		memberStart := p.curToken.StartPos
 		prop := p.parseInterfaceProperty()
 		if prop != nil {
+			prop.Doc = p.l.DocBefore(memberStart)
 			stmt.Properties = append(stmt.Properties, prop)
 		}
 
@@ -7912,15 +10187,32 @@ func (p *Parser) parseInterfaceDeclaration() *InterfaceDeclaration {
 
 // parseInterfaceProperty parses a single property in an interface
 func (p *Parser) parseInterfaceProperty() *InterfaceProperty {
+	// `readonly` is a modifier unless it is itself the member name
+	// (`readonly: T`, `readonly?: T`, `readonly(): T`, ...).
+	if p.curTokenIs(lexer.READONLY) && !p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.QUESTION) &&
+		!p.peekTokenIs(lexer.LPAREN) && !p.peekTokenIs(lexer.LT) && !p.peekTokenIs(lexer.SEMICOLON) &&
+		!p.peekTokenIs(lexer.COMMA) && !p.peekTokenIs(lexer.RBRACE) {
+		p.nextToken()
+		prop := p.parseInterfaceProperty()
+		if prop != nil {
+			prop.Readonly = true
+		}
+		return prop
+	}
 	// Check for invalid access modifiers on interface type members (TS1070)
 	if (p.curTokenIs(lexer.PUBLIC) || p.curTokenIs(lexer.PRIVATE) ||
 		p.curTokenIs(lexer.PROTECTED) || p.curTokenIs(lexer.STATIC) ||
-		p.curTokenIs(lexer.OVERRIDE)) &&
+		p.curTokenIs(lexer.OVERRIDE) || p.tscDiagnostics && p.curToken.Type == lexer.IDENT && p.curToken.Literal == "accessor" && !p.curToken.HasEscape) &&
 		!p.peekTokenIs(lexer.LPAREN) && !p.peekTokenIs(lexer.QUESTION) &&
 		!p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.SEMICOLON) &&
 		!p.peekTokenIs(lexer.RBRACE) && p.peekToken.Line == p.curToken.Line {
-		p.addError(p.curToken, fmt.Sprintf("'%s' modifier cannot appear on a type member.", p.curToken.Literal))
+		modTok := p.curToken
 		p.nextToken() // consume the invalid modifier and continue parsing the actual member
+		if p.curTokenIs(lexer.LBRACKET) && p.isUnambiguouslyIndexSignature() {
+			p.addError(modTok, fmt.Sprintf("'%s' modifier cannot appear on an index signature.", modTok.Literal))
+		} else {
+			p.addError(modTok, fmt.Sprintf("'%s' modifier cannot appear on a type member.", modTok.Literal))
+		}
 	}
 
 	// Check for constructor signature first: `new (): T` or `new <T>(): T`
@@ -7990,6 +10282,7 @@ func (p *Parser) parseInterfaceProperty() *InterfaceProperty {
 	// Check for shorthand method syntax first (identifier, keyword, or string literal as property name)
 	propName := p.parsePropertyName()
 	var prop *InterfaceProperty
+	p.reportPrivateTypeMemberName(propName)
 
 	if propName != nil {
 		prop = &InterfaceProperty{
@@ -8004,7 +10297,7 @@ func (p *Parser) parseInterfaceProperty() *InterfaceProperty {
 		}
 	} else if p.curTokenIs(lexer.NUMBER) {
 		// Handle numeric literal property names like { 0: string; 1: number }
-		numIdent := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+		numIdent := p.numericMemberName()
 		prop = &InterfaceProperty{
 			Name: numIdent,
 		}
@@ -8074,6 +10367,13 @@ func (p *Parser) parseInterfaceProperty() *InterfaceProperty {
 
 // parseInterfaceBracketProperty parses both index signatures and computed property names
 func (p *Parser) parseInterfaceBracketProperty() *InterfaceProperty {
+	if p.tscDiagnostics && p.canRecover() && p.isUnambiguouslyIndexSignature() {
+		key, keyType, valueType, ok := p.parseIndexSignatureTsc()
+		if !ok {
+			return nil
+		}
+		return &InterfaceProperty{IsIndexSignature: true, KeyName: key, KeyType: keyType, ValueType: valueType}
+	}
 	// We're currently at '[', move to the content
 	p.nextToken()
 
@@ -8226,6 +10526,13 @@ func (p *Parser) parseInterfaceBracketProperty() *InterfaceProperty {
 			return prop
 		}
 
+		// A computed property without a type annotation is `any`, like a
+		// named one.
+		if p.tscDiagnostics && (p.peekTokenIs(lexer.SEMICOLON) || p.peekTokenIs(lexer.COMMA) ||
+			p.peekTokenIs(lexer.RBRACE) || p.peekTokenIs(lexer.EOF) || p.peekToken.Line != p.curToken.Line) {
+			return prop
+		}
+
 		// Otherwise, expect ':' for property type
 		if !p.expectPeek(lexer.COLON) {
 			return nil
@@ -8314,8 +10621,9 @@ func (p *Parser) parseConstructorTypeExpression() Expression {
 
 	// Parse parameter types (similar to function type parameters)
 	params, restParam, err := p.parseFunctionTypeParameterList()
+	cte.OptionalParams = append([]bool(nil), p.funcTypeOptional...)
+	cte.ParameterNames = p.funcTypeNames
 	if err != nil {
-		p.addError(p.curToken, err.Error())
 		return nil
 	}
 	cte.Parameters = params
@@ -8369,8 +10677,9 @@ func (p *Parser) parseInterfaceConstructorSignature() Expression {
 
 	// Parse parameter types (similar to function type parameters)
 	params, restParam, err := p.parseFunctionTypeParameterList()
+	cte.OptionalParams = append([]bool(nil), p.funcTypeOptional...)
+	cte.ParameterNames = p.funcTypeNames
 	if err != nil {
-		p.addError(p.curToken, err.Error())
 		return nil
 	}
 	cte.Parameters = params
@@ -8426,9 +10735,21 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 		Properties: []*ObjectTypeProperty{},
 	}
 
+	// Attach each member's JSDoc once the member is fully parsed; the loop body
+	// has many exits, so the previous member is flushed at the next iteration.
+	docIdx, docStart := -1, 0
+	flushDoc := func() {
+		if docIdx >= 0 && docIdx < len(objType.Properties) {
+			objType.Properties[docIdx].Doc = p.l.DocBefore(docStart)
+		}
+		docIdx = -1
+	}
+
 	// Parse properties
 	for !p.peekTokenIs(lexer.RBRACE) && !p.peekTokenIs(lexer.EOF) {
+		flushDoc()
 		p.nextToken() // Consume '{' or ';' to get to the property name or call signature
+		docIdx, docStart = len(objType.Properties), p.curToken.StartPos
 
 		// Check if this is a call signature starting with '('
 		if p.curTokenIs(lexer.LPAREN) {
@@ -8466,11 +10787,20 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 				IsCallSignature: true,
 				Type:            funcType,
 			})
-		} else if p.curTokenIs(lexer.LBRACKET) {
-			// Handle both index signatures and computed properties
+		} else if p.curTokenIs(lexer.LBRACKET) || (p.curTokenIs(lexer.READONLY) && p.peekTokenIs(lexer.LBRACKET)) {
+			// Handle both index signatures and computed properties; a leading
+			// `readonly` modifies either (`readonly [n: number]: string`).
+			isReadonly := false
+			if p.curTokenIs(lexer.READONLY) {
+				isReadonly = true
+				p.nextToken()
+			}
 			prop := p.parseObjectTypeBracketProperty()
 			if prop == nil {
 				return nil
+			}
+			if isReadonly {
+				prop.Readonly = true
 			}
 			objType.Properties = append(objType.Properties, prop)
 		} else if p.curTokenIs(lexer.NEW) && (p.peekTokenIs(lexer.LPAREN) || p.peekTokenIs(lexer.LT) || p.peekTokenIs(lexer.QUESTION)) {
@@ -8486,6 +10816,18 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 			objType.Properties = append(objType.Properties, prop)
 		} else {
 			// Regular property or method signature - try to parse property name (allowing keywords and string literals)
+			// tsc parses modifiers on any type member and refuses them in the
+			// checker (TS1070).
+			if (p.curTokenIs(lexer.PUBLIC) || p.curTokenIs(lexer.PRIVATE) ||
+				p.curTokenIs(lexer.PROTECTED) || p.curTokenIs(lexer.STATIC) ||
+				p.curTokenIs(lexer.OVERRIDE) || p.tscDiagnostics && p.curToken.Type == lexer.IDENT && p.curToken.Literal == "accessor" && !p.curToken.HasEscape) &&
+				!p.peekTokenIs(lexer.LPAREN) && !p.peekTokenIs(lexer.QUESTION) && !p.peekTokenIs(lexer.LBRACKET) &&
+				!p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.SEMICOLON) && !p.peekTokenIs(lexer.COMMA) &&
+				!p.peekTokenIs(lexer.LT) && !p.peekTokenIs(lexer.RBRACE) && p.peekToken.Line == p.curToken.Line {
+				modTok := p.curToken
+				p.nextToken()
+				p.addError(modTok, fmt.Sprintf("'%s' modifier cannot appear on a type member.", modTok.Literal))
+			}
 			isReadonly := false
 			if p.curTokenIs(lexer.READONLY) && !p.peekTokenIs(lexer.COLON) && !p.peekTokenIs(lexer.QUESTION) &&
 				!p.peekTokenIs(lexer.LPAREN) && !p.peekTokenIs(lexer.LT) &&
@@ -8496,6 +10838,7 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 
 			propName := p.parsePropertyName()
 			var prop *ObjectTypeProperty
+			p.reportPrivateTypeMemberName(propName)
 
 			if propName != nil {
 				prop = &ObjectTypeProperty{
@@ -8513,7 +10856,7 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 				}
 			} else if p.curTokenIs(lexer.NUMBER) {
 				// Handle numeric literal property names
-				numIdent := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+				numIdent := p.numericMemberName()
 				prop = &ObjectTypeProperty{
 					Name:     numIdent,
 					Readonly: isReadonly,
@@ -8586,11 +10929,16 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 		} else if p.peekTokenIs(lexer.RBRACE) {
 			// End of object type, will be consumed by outer loop condition
 			break
-		} else if p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.STRING) || p.peekTokenIs(lexer.NUMBER) ||
+		} else if p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.STRING) || p.peekTokenIs(lexer.NUMBER) || p.peekTokenIs(lexer.PRIVATE_IDENT) ||
 			p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LPAREN) || p.peekTokenIs(lexer.LT) || p.peekTokenIs(lexer.NEW) ||
 			p.peekTokenIs(lexer.READONLY) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type) {
 			// ASI: next token can start a new property, treat newline as separator
 			if p.peekToken.Line == p.curToken.Line {
+				if p.tscDiagnostics && p.canRecover() {
+					// parseTypeMemberSemicolon: report and parse the next member.
+					p.addErrorWithCode(p.peekToken, errors.TS1005, "';' expected.")
+					continue
+				}
 				p.addError(p.peekToken, "expected ';', ',' or '}' after object type property")
 				return nil
 			}
@@ -8605,7 +10953,16 @@ func (p *Parser) parseObjectTypeExpression() Expression {
 		return nil // Error message already added by expectPeek
 	}
 
+	flushDoc()
 	return objType
+}
+
+// reportPrivateTypeMemberName is checkPropertySignature/checkMethodDeclaration:
+// a type member cannot be named by a private identifier (TS18016).
+func (p *Parser) reportPrivateTypeMemberName(name *Identifier) {
+	if p.tscDiagnostics && name != nil && name.Token.Type == lexer.PRIVATE_IDENT && p.canRecover() {
+		p.addSemanticErrorWithCode(name.Token, "TS18016", "Private identifiers are not allowed outside class bodies.")
+	}
 }
 
 // parsePropertyName parses a property name, allowing keywords to be used as identifiers
@@ -8636,6 +10993,7 @@ func (p *Parser) parsePropertyName() *Identifier {
 // parsePrivateIdent parses a standalone private identifier for use in 'in' expressions.
 // Syntax: #field in obj - checks if private field exists on object
 func (p *Parser) parsePrivateIdent() Expression {
+	p.notePrivateReference(p.curToken)
 	return &PrivateIdentifier{
 		Token: p.curToken,
 		Value: p.curToken.Literal, // includes the # prefix
@@ -8874,6 +11232,9 @@ func (p *Parser) parseOptionalChainingExpression(left Expression) Expression {
 		}
 
 		exp.Property = propIdent
+		if propIdent.Token.Type == lexer.PRIVATE_IDENT {
+			p.notePrivateReference(propIdent.Token)
+		}
 		// Check for continuation chain (e.g., obj?.a.b.c)
 		exp.Continuation = p.parseOptionalChainContinuation()
 		return exp
@@ -8902,6 +11263,9 @@ func (p *Parser) parseOptionalChainContinuation() Expression {
 			propIdent := p.parsePropertyName()
 			if propIdent == nil {
 				return result
+			}
+			if propIdent.Token.Type == lexer.PRIVATE_IDENT {
+				p.notePrivateReference(propIdent.Token)
 			}
 			result = &MemberExpression{
 				Token:    p.curToken,
@@ -9065,7 +11429,8 @@ func (p *Parser) parseForOfStatement() *ForOfStatement {
 	// Parse iterable expression
 	p.nextToken() // Move past 'of'
 	debugPrint("parseForOfStatement: Parsing iterable, cur='%s'", p.curToken.Literal)
-	stmt.Iterable = p.parseExpression(LOWEST)
+	// for-of takes an AssignmentExpression, not an Expression: no comma.
+	stmt.Iterable = p.parseExpression(COMMA)
 
 	// Expect ')'
 	if !p.expectPeek(lexer.RPAREN) {
@@ -9082,6 +11447,24 @@ func (p *Parser) parseForOfStatement() *ForOfStatement {
 }
 
 // parseForStatementOrForOf determines if this is for...of, for...in, or regular for and parses accordingly
+// tscEmptyForOfDeclList reports whether the declaration keyword at cur is
+// followed by `of <identifier> )`, which tsc reads as an empty list before
+// the for-of keyword (canFollowContextualOfKeyword).
+func (p *Parser) tscEmptyForOfDeclList() bool {
+	if p.tscDiagnostics && p.canRecover() && p.peekTokenIs(lexer.IN) && (p.curTokenIs(lexer.VAR) || p.curTokenIs(lexer.CONST)) {
+		// `in` ends the declaration list (isVariableDeclaratorListTerminator).
+		return true
+	}
+	if !p.tscDiagnostics || !p.canRecover() || !p.peekTokenIs(lexer.OF) {
+		return false
+	}
+	if !p.curTokenIs(lexer.VAR) && !p.curTokenIs(lexer.CONST) && !p.curTokenIs(lexer.LET) {
+		return false
+	}
+	next := p.lookAhead(1)
+	return (next.Type == lexer.IDENT || p.isKeywordThatCanBeIdentifier(next.Type)) && p.lookAhead(2).Type == lexer.RPAREN
+}
+
 func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) Statement {
 	// We're positioned at the variable declaration or identifier
 	// Parse the variable part and see what comes next
@@ -9089,7 +11472,13 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 	var varStmt Statement
 	var varName string
 
-	if p.curTokenIs(lexer.LET) {
+	if p.tscEmptyForOfDeclList() {
+		// tsc's parseVariableDeclarationList: in `for (var of x)` the `of`
+		// is the for-of keyword and the list is empty (TS1123, a grammar error).
+		kw := p.curToken
+		p.addGrammarErrorWithCode(&lexer.Token{Line: kw.Line, Column: kw.Column + len(kw.Literal), StartPos: kw.EndPos, EndPos: kw.EndPos}, "TS1123", "Variable declaration list cannot be empty.")
+		varStmt = &VarStatement{Token: kw}
+	} else if p.curTokenIs(lexer.LET) {
 		// In non-strict mode, 'let' is an identifier when followed by 'in' or 'of'
 		// Per ECMAScript spec: lookahead ∉ { let [ }
 		// So "for (let in obj)" treats 'let' as an identifier, not a declaration
@@ -9110,10 +11499,13 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				varStmt = p.parseArrayDestructuringDeclaration(letToken, false, false)
 				varName = "" // Destructuring doesn't have a single name
 
-				// If parsing failed (e.g., invalid syntax), varStmt will be a typed nil
-				// In Go, when a function returns a typed nil pointer (*T)(nil) and it's assigned
-				// to an interface variable, the interface is not nil even though the value is nil
-				if varStmt == nil || varStmt.(*ArrayDestructuringDeclaration) == nil {
+				// If parsing failed (e.g., invalid syntax), varStmt holds a
+				// typed nil - a *ArrayDestructuringDeclaration(nil) wrapped
+				// in the Statement interface is itself non-nil (Go's
+				// classic typed-nil-in-interface trap - see paserati#426),
+				// so the check must type-assert back to the concrete
+				// pointer, not compare the interface to nil directly.
+				if varStmt.(*ArrayDestructuringDeclaration) == nil {
 					return nil
 				}
 
@@ -9122,7 +11514,7 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 					p.nextToken() // consume '='
 					p.nextToken() // move to RHS
 					if arrayDecl, ok := varStmt.(*ArrayDestructuringDeclaration); ok {
-						arrayDecl.Value = p.parseExpression(LOWEST)
+						arrayDecl.Value = p.parseExpression(COMMA) // COMMA: an initializer stops at the declarator comma
 					}
 				}
 			} else if p.curTokenIs(lexer.LBRACE) {
@@ -9130,10 +11522,9 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				varStmt = p.parseObjectDestructuringDeclaration(letToken, false, false)
 				varName = "" // Destructuring doesn't have a single name
 
-				// If parsing failed (e.g., invalid syntax), varStmt will be a typed nil
-				// In Go, when a function returns a typed nil pointer (*T)(nil) and it's assigned
-				// to an interface variable, the interface is not nil even though the value is nil
-				if varStmt == nil || varStmt.(*ObjectDestructuringDeclaration) == nil {
+				// See the identical comment for the ArrayDestructuringDeclaration
+				// case above - the same typed-nil-in-interface concern applies.
+				if varStmt.(*ObjectDestructuringDeclaration) == nil {
 					return nil
 				}
 
@@ -9142,7 +11533,7 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 					p.nextToken() // consume '='
 					p.nextToken() // move to RHS
 					if objDecl, ok := varStmt.(*ObjectDestructuringDeclaration); ok {
-						objDecl.Value = p.parseExpression(LOWEST)
+						objDecl.Value = p.parseExpression(COMMA) // COMMA: an initializer stops at the declarator comma
 					}
 				}
 			} else if p.curTokenIs(lexer.IDENT) || p.isContextualKeywordAsIdent() {
@@ -9159,6 +11550,51 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				return nil
 			}
 		}
+	} else if p.tscAwaitUsingOfAt(-1) && p.lookAheadIsNameThenRParen(2) {
+		// tsc's parseVariableDeclarationList: in `for (await using of x)` the
+		// `of` is the loop's and the list is empty (TS1123, a grammar error).
+		usingToken := p.curToken
+		p.nextToken() // Move to 'using'
+		kw := p.curToken
+		p.addGrammarErrorWithCode(&lexer.Token{Line: kw.Line, Column: kw.Column + len(kw.Literal), StartPos: kw.EndPos, EndPos: kw.EndPos}, "TS1123", "Variable declaration list cannot be empty.")
+		varStmt = &LetStatement{Token: usingToken, IsUsing: true, IsAwaitUsing: true}
+	} else if p.startsUsingDeclarationForLoop() || p.startsAwaitUsingDeclaration() || p.tscAwaitUsingOfAt(-1) {
+		// `for (using d of xs)` disposes each iteration; `for (using d = e;;)`
+		// disposes when the loop completes. Only a plain binding name is
+		// allowed — no destructuring patterns.
+		usingToken := p.curToken
+		isAwaitUsing := p.startsAwaitUsingDeclaration() || p.tscAwaitUsingOfAt(-1)
+		if isAwaitUsing {
+			p.nextToken() // Move to 'using'
+		}
+		p.nextToken() // Move past 'using' to the binding name
+
+		usingStmt := &LetStatement{Token: usingToken, IsUsing: true, IsAwaitUsing: isAwaitUsing}
+		declarator := &VarDeclarator{}
+		if p.curTokenIs(lexer.LBRACKET) || p.curTokenIs(lexer.LBRACE) {
+			// See parseUsingStatement in parse_using.go: a binding pattern
+			// isn't a valid `using` target, but is parsed anyway (as a
+			// throwaway pattern) so the loop head still parses.
+			patternToken := p.curToken
+			kind := "'using'"
+			if isAwaitUsing {
+				kind = "'await using'"
+			}
+			p.addErrorWithCode(patternToken, errors.TS1492, fmt.Sprintf("%s declarations may not have binding patterns.", kind))
+			if patternToken.Type == lexer.LBRACKET {
+				p.parseArrayParameterPattern()
+			} else {
+				p.parseObjectParameterPattern()
+			}
+			declarator.Name = &Identifier{Token: patternToken, Value: "<pattern>"}
+			varName = ""
+		} else {
+			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+			varName = p.curToken.Literal
+		}
+		usingStmt.Declarations = []*VarDeclarator{declarator}
+		usingStmt.Name = declarator.Name
+		varStmt = usingStmt
 	} else if p.curTokenIs(lexer.CONST) {
 		constToken := p.curToken
 		p.nextToken() // Move past CONST
@@ -9169,10 +11605,9 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 			varStmt = p.parseArrayDestructuringDeclaration(constToken, true, false)
 			varName = "" // Destructuring doesn't have a single name
 
-			// If parsing failed (e.g., invalid syntax), varStmt will be a typed nil
-			// In Go, when a function returns a typed nil pointer (*T)(nil) and it's assigned
-			// to an interface variable, the interface is not nil even though the value is nil
-			if varStmt == nil || varStmt.(*ArrayDestructuringDeclaration) == nil {
+			// See the identical comment in the `let` branch above (the
+			// typed-nil-in-interface concern applies here too).
+			if varStmt.(*ArrayDestructuringDeclaration) == nil {
 				return nil
 			}
 
@@ -9181,7 +11616,7 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				p.nextToken() // consume '='
 				p.nextToken() // move to RHS
 				if arrayDecl, ok := varStmt.(*ArrayDestructuringDeclaration); ok {
-					arrayDecl.Value = p.parseExpression(LOWEST)
+					arrayDecl.Value = p.parseExpression(COMMA) // COMMA: an initializer stops at the declarator comma
 				}
 			}
 		} else if p.curTokenIs(lexer.LBRACE) {
@@ -9189,10 +11624,9 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 			varStmt = p.parseObjectDestructuringDeclaration(constToken, true, false)
 			varName = "" // Destructuring doesn't have a single name
 
-			// If parsing failed (e.g., invalid syntax), varStmt will be a typed nil
-			// In Go, when a function returns a typed nil pointer (*T)(nil) and it's assigned
-			// to an interface variable, the interface is not nil even though the value is nil
-			if varStmt == nil || varStmt.(*ObjectDestructuringDeclaration) == nil {
+			// See the identical comment in the `let` branch above (the
+			// typed-nil-in-interface concern applies here too).
+			if varStmt.(*ObjectDestructuringDeclaration) == nil {
 				return nil
 			}
 
@@ -9201,7 +11635,7 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				p.nextToken() // consume '='
 				p.nextToken() // move to RHS
 				if objDecl, ok := varStmt.(*ObjectDestructuringDeclaration); ok {
-					objDecl.Value = p.parseExpression(LOWEST)
+					objDecl.Value = p.parseExpression(COMMA) // COMMA: an initializer stops at the declarator comma
 				}
 			}
 		} else if p.curTokenIs(lexer.IDENT) || p.isContextualKeywordAsIdent() {
@@ -9224,7 +11658,11 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 		// Check for destructuring patterns
 		if p.curTokenIs(lexer.LBRACKET) {
 			// Array destructuring: for(var [a, b] ...)
-			varStmt = p.parseArrayDestructuringDeclaration(varToken, false, false)
+			arrayDecl := p.parseArrayDestructuringDeclaration(varToken, false, false)
+			if arrayDecl == nil {
+				return nil // Error already reported (e.g. a rest element with an initializer)
+			}
+			varStmt = arrayDecl
 			varName = "" // Destructuring doesn't have a single name
 
 			// Check if there's an initializer for regular for loops
@@ -9232,12 +11670,18 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				p.nextToken() // consume '='
 				p.nextToken() // move to RHS
 				if arrayDecl, ok := varStmt.(*ArrayDestructuringDeclaration); ok && arrayDecl != nil {
-					arrayDecl.Value = p.parseExpression(LOWEST)
+					// COMMA, not LOWEST: a declarator initializer must stop at the
+					// comma separating it from the next declarator.
+					arrayDecl.Value = p.parseExpression(COMMA)
 				}
 			}
 		} else if p.curTokenIs(lexer.LBRACE) {
 			// Object destructuring: for(var {a, b} ...)
-			varStmt = p.parseObjectDestructuringDeclaration(varToken, false, false)
+			objectDecl := p.parseObjectDestructuringDeclaration(varToken, false, false)
+			if objectDecl == nil {
+				return nil // Error already reported
+			}
+			varStmt = objectDecl
 			varName = "" // Destructuring doesn't have a single name
 
 			// Check if there's an initializer for regular for loops
@@ -9245,7 +11689,8 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 				p.nextToken() // consume '='
 				p.nextToken() // move to RHS
 				if objDecl, ok := varStmt.(*ObjectDestructuringDeclaration); ok && objDecl != nil {
-					objDecl.Value = p.parseExpression(LOWEST)
+					// COMMA, not LOWEST: see the ArrayDestructuringDeclaration case.
+					objDecl.Value = p.parseExpression(COMMA)
 				}
 			}
 		} else if p.curTokenIs(lexer.IDENT) || p.curTokenIs(lexer.LET) || p.isContextualKeywordAsIdent() {
@@ -9269,6 +11714,9 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 			exprStmt := &ExpressionStatement{Token: p.curToken, Expression: expr}
 			varStmt = exprStmt
 			varName = "" // Member expression doesn't have a simple name
+		} else if p.tscDiagnostics {
+			// tsc parses any expression here; its checker judges the target.
+			varStmt = &ExpressionStatement{Token: p.curToken, Expression: p.parseExpression(LESSGREATER)}
 		} else {
 			// 'this' alone cannot be assignment target
 			p.addError(p.curToken, "'this' cannot be used as an assignment target in for-of/for-in")
@@ -9276,8 +11724,10 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 		}
 	} else if p.curTokenIs(lexer.IDENT) || p.curTokenIs(lexer.LET) || p.isContextualKeywordAsIdent() {
 		// Could be bare identifier or member expression (including 'let' as identifier in non-strict mode)
-		// Check if followed by . or [ to determine if it's a member expression
-		if p.peekTokenIs(lexer.DOT) || p.peekTokenIs(lexer.LBRACKET) {
+		// Check if followed by . [ ( ?. or a template to determine if it's a
+		// member/call expression
+		if p.peekTokenIs(lexer.DOT) || p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LPAREN) ||
+			p.peekTokenIs(lexer.OPTIONAL_CHAINING) || p.peekTokenIs(lexer.TEMPLATE_START) {
 			// Member expression: parse it fully, but stop before 'in'/'of' operators
 			// Use LESSGREATER precedence so we don't consume 'in' as an infix operator
 			expr := p.parseExpression(LESSGREATER)
@@ -9314,6 +11764,13 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 		exprStmt := &ExpressionStatement{Token: p.curToken, Expression: expr}
 		varStmt = exprStmt
 		varName = "" // Parenthesized expression doesn't have a simple name
+	} else if p.tscDiagnostics && !p.curTokenIs(lexer.SEMICOLON) {
+		// tsc parses any expression as the initializer.
+		expr := p.parseExpression(LESSGREATER)
+		if expr == nil {
+			return nil
+		}
+		varStmt = &ExpressionStatement{Token: p.curToken, Expression: expr}
 	} else {
 		return nil
 	}
@@ -9325,10 +11782,26 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 
 		stmt := &ForOfStatement{Token: forToken, IsAsync: isAsync}
 		stmt.Variable = varStmt
+		p.checkForInOfHead(varStmt, true)
+
+		// ForInOfStatement's lookahead restrictions: a for-of LHS may not
+		// start with `let`, nor (outside for-await) with `async of`.
+		if es, ok := varStmt.(*ExpressionStatement); ok && es != nil {
+			// Only a bare identifier: `for ((async) of x)` is fine.
+			if id, ok := es.Expression.(*Identifier); ok && id.Token != nil && id.Token == es.Token {
+				if id.Token.Type == lexer.LET {
+					p.addError(id.Token, "SyntaxError: The left-hand side of a for-of loop may not be 'let'")
+				} else if id.Token.Type == lexer.ASYNC && !isAsync && !p.tscDiagnostics {
+					// (tsc's checker reports it: TS1106)
+					p.addError(id.Token, "SyntaxError: The left-hand side of a for-of loop may not be 'async'")
+				}
+			}
+		}
 
 		// Parse iterable
 		p.nextToken() // consume 'of', move to iterable
-		stmt.Iterable = p.parseExpression(LOWEST)
+		// for-of takes an AssignmentExpression, not an Expression: no comma.
+		stmt.Iterable = p.parseExpression(COMMA)
 
 		// Expect ')'
 		if !p.expectPeek(lexer.RPAREN) {
@@ -9343,13 +11816,18 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 	} else if p.peekTokenIs(lexer.IN) {
 		// This is a for...in loop!
 		if isAsync {
-			p.addError(p.curToken, "for-await can only be used with for-of loops, not for-in loops")
-			return nil
+			if !p.canRecover() {
+				p.addError(p.curToken, "for-await can only be used with for-of loops, not for-in loops")
+				return nil
+			}
+			// tsc: parseExpected(OfKeyword) fails, then it is a for-in.
+			p.addErrorWithCode(p.peekToken, errors.TS1005, "'of' expected.")
 		}
 		p.nextToken() // consume variable name, cur='in'
 
 		stmt := &ForInStatement{Token: forToken}
 		stmt.Variable = varStmt
+		p.checkForInOfHead(varStmt, false)
 
 		// Parse object
 		p.nextToken() // consume 'in', move to object
@@ -9380,6 +11858,17 @@ func (p *Parser) parseForStatementOrForOf(forToken *lexer.Token, isAsync bool) S
 
 // parseRegularForStatement parses a standard C-style for loop
 // Precondition: curToken is the first token after '(' or we're at '(' for empty initializer
+// parseRegularForOrForIn is parseRegularForStatement, or the for-in it found
+// instead (tsc mode, `for (expr in obj)`).
+func (p *Parser) parseRegularForOrForIn(forToken *lexer.Token) Statement {
+	st := p.parseRegularForStatement(forToken)
+	if fi := p.tscForIn; fi != nil {
+		p.tscForIn = nil
+		return fi
+	}
+	return st
+}
+
 func (p *Parser) parseRegularForStatement(forToken *lexer.Token) *ForStatement {
 	stmt := &ForStatement{Token: forToken}
 
@@ -9397,88 +11886,36 @@ func (p *Parser) parseRegularForStatement(forToken *lexer.Token) *ForStatement {
 		}
 	}
 
-	// Now parse initializer if curToken is not SEMICOLON
+	// Now parse initializer if curToken is not SEMICOLON.
+	//
+	// This is only ever an *expression* initializer. A let/const/var for-head is
+	// routed to parseForStatementOrForOf by parseForStatement (which checks for
+	// the keyword in peek position before it can get here), because deciding
+	// between for-of/for-in and a regular for needs the head binding parsed
+	// first. This function is only reached with an empty initializer, or with a
+	// non-declaration one - so the three keyword branches that used to live here
+	// were dead, and were a fourth stale copy of the declarator loop that
+	// parseVariableDeclarationList now owns. Verified dead against the whole Go
+	// test suite and all 23,523 test262 language/ tests before removal.
 	if !p.curTokenIs(lexer.SEMICOLON) {
-		// IMPORTANT: 'let' is only a declaration keyword if followed by '[', '{', or an identifier
-		// Otherwise, 'let' can be used as an identifier in non-strict mode
-		isLetDeclaration := p.curTokenIs(lexer.LET) &&
-			(p.peekTokenIs(lexer.LBRACKET) || p.peekTokenIs(lexer.LBRACE) ||
-				p.peekTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type))
-		if isLetDeclaration {
-			letStmt := &LetStatement{Token: p.curToken}
-			if !p.expectPeek(lexer.IDENT) {
+		exprStmt := &ExpressionStatement{Token: p.curToken}
+		// tsc parses the initializer with `in` disallowed; an `in` after it
+		// makes a for-in over any expression (its checker judges the target).
+		p.noIn = p.tscDiagnostics
+		exprStmt.Expression = p.parseExpression(LOWEST)
+		p.noIn = false
+		stmt.Initializer = exprStmt
+		if p.tscDiagnostics && p.peekTokenIs(lexer.IN) {
+			p.nextToken() // cur = 'in'
+			forIn := &ForInStatement{Token: forToken, Variable: exprStmt}
+			p.nextToken()
+			forIn.Object = p.parseExpression(LOWEST)
+			if !p.expectPeek(lexer.RPAREN) {
 				return nil
 			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken()
-				p.nextToken()
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken()
-				p.nextToken()
-				// Use COMMA precedence to allow assignment expressions but stop at commas
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			letStmt.Declarations = []*VarDeclarator{declarator}
-			// Set legacy fields for backward compatibility
-			letStmt.Name = declarator.Name
-			letStmt.TypeAnnotation = declarator.TypeAnnotation
-			letStmt.Value = declarator.Value
-			stmt.Initializer = letStmt
-		} else if p.curTokenIs(lexer.CONST) {
-			constStmt := &ConstStatement{Token: p.curToken}
-			if !p.expectPeek(lexer.IDENT) {
-				return nil
-			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken()
-				p.nextToken()
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken()
-				p.nextToken()
-				// Use COMMA precedence to allow assignment expressions but stop at commas
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			constStmt.Declarations = []*VarDeclarator{declarator}
-			constStmt.Name = declarator.Name
-			constStmt.TypeAnnotation = declarator.TypeAnnotation
-			constStmt.Value = declarator.Value
-			stmt.Initializer = constStmt
-		} else if p.curTokenIs(lexer.VAR) {
-			varStmt := &VarStatement{Token: p.curToken}
-			if !p.expectPeek(lexer.IDENT) {
-				return nil
-			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken()
-				p.nextToken()
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken()
-				p.nextToken()
-				// Use COMMA precedence to allow assignment expressions but stop at commas
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			varStmt.Declarations = []*VarDeclarator{declarator}
-			varStmt.Name = declarator.Name
-			varStmt.TypeAnnotation = declarator.TypeAnnotation
-			varStmt.Value = declarator.Value
-			stmt.Initializer = varStmt
-		} else {
-			// Expression initializer (handles any expression including function calls)
-			exprStmt := &ExpressionStatement{Token: p.curToken}
-			exprStmt.Expression = p.parseExpression(LOWEST)
-			stmt.Initializer = exprStmt
+			forIn.Body = p.parseForBody()
+			p.tscForIn = forIn
+			return nil
 		}
 		if !p.expectPeek(lexer.SEMICOLON) {
 			return nil
@@ -9527,9 +11964,39 @@ func (p *Parser) parseRegularForStatement(forToken *lexer.Token) *ForStatement {
 }
 
 // parseRegularForStatementWithVar parses regular for loop when we already parsed a variable
-func (p *Parser) parseRegularForStatementWithVar(forToken *lexer.Token, varStmt Statement, varName string) *ForStatement {
+func (p *Parser) parseRegularForStatementWithVar(forToken *lexer.Token, varStmt Statement, varName string) Statement {
 	stmt := &ForStatement{Token: forToken}
 	stmt.Initializer = varStmt
+
+	// A head that is a plain expression (member/this/bracket/brace/paren
+	// prefixed) was parsed at LESSGREATER by parseForStatementOrForOf so that a
+	// following `in`/`of` would not be consumed as an infix operator. Neither
+	// followed, so this is a C-style for: resume the infix climb down to LOWEST
+	// to pick up the rest of the initializer - `=`, compound assignment, `||`,
+	// `&&`, `??`, `==`, `|`, `?:`, `,` (issue #194). Without this, `=` used to
+	// be consumed below and its RHS silently discarded, and every other
+	// operator below LESSGREATER was a "';' expected" parse error.
+	if exprStmt, ok := varStmt.(*ExpressionStatement); ok && exprStmt.Expression != nil {
+		// tsc parses the initializer with `in` disallowed: `for (a = 1 in b)`
+		// is a for-in.
+		p.noIn = p.tscDiagnostics
+		exprStmt.Expression = p.parseInfixContinuation(exprStmt.Expression, LOWEST)
+		p.noIn = false
+		if exprStmt.Expression == nil {
+			return nil
+		}
+		if p.tscDiagnostics && p.peekTokenIs(lexer.IN) {
+			p.nextToken() // cur = 'in'
+			forIn := &ForInStatement{Token: forToken, Variable: exprStmt}
+			p.nextToken()
+			forIn.Object = p.parseExpression(LOWEST)
+			if !p.expectPeek(lexer.RPAREN) {
+				return nil
+			}
+			forIn.Body = p.parseForBody()
+			return forIn
+		}
+	}
 
 	// Continue parsing the initializer (might have type annotation or assignment)
 	if p.peekTokenIs(lexer.COLON) {
@@ -9550,6 +12017,7 @@ func (p *Parser) parseRegularForStatementWithVar(forToken *lexer.Token, varStmt 
 		// Handle assignment
 		p.nextToken()
 		p.nextToken()
+		p.noIn = p.tscDiagnostics
 		if letStmt, ok := varStmt.(*LetStatement); ok {
 			// Use COMMA precedence to stop at comma separators for multi-variable declarations
 			letStmt.Value = p.parseExpression(COMMA)
@@ -9560,90 +12028,52 @@ func (p *Parser) parseRegularForStatementWithVar(forToken *lexer.Token, varStmt 
 			// Use COMMA precedence to stop at comma separators for multi-variable declarations
 			vs.Value = p.parseExpression(COMMA)
 		}
-		// For expression statements, we'd need to create an assignment expression
+		// An *ExpressionStatement head never reaches here with '=' pending:
+		// parseInfixContinuation above already consumed it as an assignment.
+		p.noIn = false
 	}
 
 	// Sync Declarations with legacy fields for all statement types
-	if vs, ok := varStmt.(*VarStatement); ok {
-		if len(vs.Declarations) > 0 {
-			vs.Declarations[0].Value = vs.Value
-			vs.Declarations[0].TypeAnnotation = vs.TypeAnnotation
+	switch s := varStmt.(type) {
+	case *VarStatement:
+		if len(s.Declarations) > 0 {
+			s.Declarations[0].Value = s.Value
+			s.Declarations[0].TypeAnnotation = s.TypeAnnotation
 		}
-		// Parse additional comma-separated declarations: for (var x = 1, y = 2; ...)
-		for p.peekTokenIs(lexer.COMMA) {
-			p.nextToken() // Consume ','
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			// Optional assignment
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken() // Consume '='
-				p.nextToken() // Consume token starting the expression
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			vs.Declarations = append(vs.Declarations, declarator)
+	case *LetStatement:
+		if len(s.Declarations) > 0 {
+			s.Declarations[0].Value = s.Value
+			s.Declarations[0].TypeAnnotation = s.TypeAnnotation
 		}
-	} else if letStmt, ok := varStmt.(*LetStatement); ok {
-		if len(letStmt.Declarations) > 0 {
-			letStmt.Declarations[0].Value = letStmt.Value
-			letStmt.Declarations[0].TypeAnnotation = letStmt.TypeAnnotation
+	case *ConstStatement:
+		if len(s.Declarations) > 0 {
+			s.Declarations[0].Value = s.Value
+			s.Declarations[0].TypeAnnotation = s.TypeAnnotation
 		}
-		// Parse additional comma-separated declarations: for (let x = 1, y = 2; ...)
-		for p.peekTokenIs(lexer.COMMA) {
-			p.nextToken() // Consume ','
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			// Optional assignment
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken() // Consume '='
-				p.nextToken() // Consume token starting the expression
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			letStmt.Declarations = append(letStmt.Declarations, declarator)
+	}
+
+	// tsc: a classic for-head `using` declaration still needs an
+	// initializer (checkGrammarVariableDeclaration).
+	if ls, ok := varStmt.(*LetStatement); ok && ls.IsUsing && ls.Value == nil && p.tscDiagnostics &&
+		!p.peekTokenIs(lexer.OF) && !p.peekTokenIs(lexer.IN) && ls.Name != nil && ls.Name.Value != "<pattern>" {
+		p.addGrammarErrorWithCode(ls.Name.Token, errors.TS1155, fmt.Sprintf("%s declarations must be initialized.", usingKind(ls.IsAwaitUsing)))
+	}
+
+	// Parse any additional comma-separated declarators:
+	// for (let x = 1, y = 2; ...) and for (let i = 0, {a} = obj; ...).
+	if kind, declToken, isDecl := forInitDeclKind(varStmt); isDecl {
+		initializer := p.continueForInitDeclarators(varStmt, declToken, kind)
+		if initializer == nil {
+			return nil
 		}
-	} else if constStmt, ok := varStmt.(*ConstStatement); ok {
-		if len(constStmt.Declarations) > 0 {
-			constStmt.Declarations[0].Value = constStmt.Value
-			constStmt.Declarations[0].TypeAnnotation = constStmt.TypeAnnotation
-		}
-		// Parse additional comma-separated declarations: for (const x = 1, y = 2; ...)
-		for p.peekTokenIs(lexer.COMMA) {
-			p.nextToken() // Consume ','
-			if !p.expectPeekIdentifierOrKeyword() {
-				return nil
-			}
-			declarator := &VarDeclarator{}
-			declarator.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-			// Optional Type Annotation
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // Consume ':'
-				p.nextToken() // Consume token starting the type expression
-				declarator.TypeAnnotation = p.parseTypeExpression()
-			}
-			// Optional assignment (const requires it, but parser doesn't enforce)
-			if p.peekTokenIs(lexer.ASSIGN) {
-				p.nextToken() // Consume '='
-				p.nextToken() // Consume token starting the expression
-				declarator.Value = p.parseExpression(COMMA)
-			}
-			constStmt.Declarations = append(constStmt.Declarations, declarator)
+		stmt.Initializer = initializer
+	}
+
+	// tsc parses any declaration list before `of`/`in` and reports the
+	// shapes a for-of/for-in head may not have as grammar errors.
+	if (p.peekTokenIs(lexer.OF) || p.peekTokenIs(lexer.IN)) && p.tscDiagnostics {
+		if _, _, isDecl := forInitDeclKind(stmt.Initializer); isDecl {
+			return p.finishForInOfWithDeclList(forToken, stmt.Initializer)
 		}
 	}
 
@@ -9679,8 +12109,68 @@ func (p *Parser) parseRegularForStatementWithVar(forToken *lexer.Token, varStmt 
 	return stmt
 }
 
+// finishForInOfWithDeclList finishes a for-of/for-in whose head declaration
+// list has more than one declarator, an initializer or a type annotation
+// (checkGrammarForInOrForOfStatement and checkForInStatement/ForOf in tsc).
+// curToken is the end of the list; `of` or `in` is next.
+func (p *Parser) finishForInOfWithDeclList(forToken *lexer.Token, head Statement) Statement {
+	isOf := p.peekTokenIs(lexer.OF)
+	var decls []*VarDeclarator
+	switch s := head.(type) {
+	case *VarStatement:
+		decls = s.Declarations
+	case *LetStatement:
+		decls = s.Declarations
+	case *ConstStatement:
+		decls = s.Declarations
+	}
+	if len(decls) > 1 && decls[1] != nil && decls[1].Name != nil {
+		if isOf {
+			p.addGrammarErrorWithCode(decls[1].Name.Token, "TS1188", "Only a single variable declaration is allowed in a 'for...of' statement.")
+		} else {
+			p.addGrammarErrorWithCode(decls[1].Name.Token, "TS1091", "Only a single variable declaration is allowed in a 'for...in' statement.")
+		}
+	} else if len(decls) == 1 && decls[0] != nil && decls[0].Name != nil {
+		d := decls[0]
+		if d.Value != nil {
+			if isOf {
+				p.addGrammarErrorWithCode(d.Name.Token, "TS1190", "The variable declaration of a 'for...of' statement cannot have an initializer.")
+			} else {
+				p.addGrammarErrorWithCode(d.Name.Token, "TS1189", "The variable declaration of a 'for...in' statement cannot have an initializer.")
+			}
+		} else if d.TypeAnnotation != nil {
+			if isOf {
+				p.addSemanticErrorWithCode(d.Name.Token, "TS2483", "The left-hand side of a 'for...of' statement cannot use a type annotation.")
+			} else {
+				p.addSemanticErrorWithCode(d.Name.Token, "TS2404", "The left-hand side of a 'for...in' statement cannot use a type annotation.")
+			}
+		}
+	}
+	p.nextToken() // cur = of/in
+	p.nextToken() // the iterated expression
+	var iter Expression
+	if isOf {
+		iter = p.parseExpression(COMMA)
+	} else {
+		iter = p.parseExpression(LOWEST)
+	}
+	if !p.expectPeek(lexer.RPAREN) {
+		return nil
+	}
+	body := p.parseForBody()
+	if isOf {
+		return &ForOfStatement{Token: forToken, Variable: head, Iterable: iter, Body: body}
+	}
+	return &ForInStatement{Token: forToken, Variable: head, Object: iter, Body: body}
+}
+
 // parseForBody parses the body of any for loop
 func (p *Parser) parseForBody() *BlockStatement {
+	// curToken is the ')' closing the for-head (regular/for-of/for-in alike,
+	// every caller reaches here via expectPeek(RPAREN)). An un-braced body
+	// starting with `/` is a regex literal, not division - see
+	// parseIfStatement's identical rescan for why (#235).
+	p.rescanPeekAsRegex()
 	if p.peekTokenIs(lexer.LBRACE) {
 		if !p.expectPeek(lexer.LBRACE) {
 			return nil
@@ -9689,7 +12179,7 @@ func (p *Parser) parseForBody() *BlockStatement {
 	} else {
 		// Single statement
 		p.nextToken()
-		bodyStmt := p.parseStatement()
+		bodyStmt := p.parseSubStatement(subStatementOther)
 		if bodyStmt == nil {
 			return nil
 		}
@@ -9710,141 +12200,11 @@ func (p *Parser) parseMethodTypeSignature() Expression {
 		return nil
 	}
 
-	// Parse parameter list (similar to parseFunctionTypeParameterList)
-	params := []Expression{}
-	optionalParams := []bool{}
-	var restParam Expression
-
-	// Handle empty parameter list: () : ...
-	if p.peekTokenIs(lexer.RPAREN) {
-		p.nextToken() // Consume ')'
-	} else {
-		// Parse first parameter type
-		p.nextToken() // Consume '('
-
-		if p.curTokenIs(lexer.SPREAD) {
-			restParam = p.parseRestParameterType()
-			if restParam == nil {
-				return nil
-			}
-			if !p.expectPeek(lexer.RPAREN) {
-				return nil
-			}
-		} else {
-			// Handle optional parameter name with potential '?' token
-			parsedFirstParam := false
-			if p.curTokenIs(lexer.IDENT) {
-				if p.peekTokenIs(lexer.QUESTION) {
-					// Optional parameter: name?: type
-					p.nextToken() // Consume IDENT
-					p.nextToken() // Consume '?'
-					// Current token should now be ':', just advance to the type
-					if !p.curTokenIs(lexer.COLON) {
-						p.addError(p.curToken, "expected ':' after '?' in optional parameter")
-						return nil
-					}
-					p.nextToken() // Move to the actual type
-					optionalParams = append(optionalParams, true)
-				} else if p.peekTokenIs(lexer.COLON) {
-					// Required parameter: name: type
-					p.nextToken() // Consume IDENT
-					p.nextToken() // Consume ':', move to the actual type
-					optionalParams = append(optionalParams, false)
-				} else if p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RPAREN) {
-					params = append(params, &Identifier{
-						Token: &lexer.Token{Type: lexer.IDENT, Literal: "any"},
-						Value: "any",
-					})
-					optionalParams = append(optionalParams, false)
-					parsedFirstParam = true
-				}
-				// else: just a type without parameter name
-			} // Now curToken should be the start of the type expression
-
-			if !parsedFirstParam {
-				paramType := p.parseTypeExpression()
-				if paramType == nil {
-					return nil
-				}
-				params = append(params, paramType)
-				if len(optionalParams) < len(params) {
-					optionalParams = append(optionalParams, false)
-				}
-			}
-
-			// Parse subsequent parameter types
-			for p.peekTokenIs(lexer.COMMA) {
-				p.nextToken() // Consume ','
-				p.nextToken() // Move to next token
-
-				// Handle trailing comma - if we see ')' after a comma, we're done
-				if p.curTokenIs(lexer.RPAREN) {
-					// This is a trailing comma, we're already at the closing paren
-					// Don't need to expectPeek for RPAREN later
-					break
-				}
-
-				if p.curTokenIs(lexer.SPREAD) {
-					restParam = p.parseRestParameterType()
-					if restParam == nil {
-						return nil
-					}
-					if !p.expectPeek(lexer.RPAREN) {
-						return nil
-					}
-					break
-				}
-
-				// Handle optional parameter name with potential '?' token
-				parsedParam := false
-				if p.curTokenIs(lexer.IDENT) {
-					if p.peekTokenIs(lexer.QUESTION) {
-						// Optional parameter: name?: type
-						p.nextToken() // Consume IDENT
-						p.nextToken() // Consume '?'
-						// Current token should now be ':', just advance to the type
-						if !p.curTokenIs(lexer.COLON) {
-							p.addError(p.curToken, "expected ':' after '?' in optional parameter")
-							return nil
-						}
-						p.nextToken() // Move to the actual type
-						optionalParams = append(optionalParams, true)
-					} else if p.peekTokenIs(lexer.COLON) {
-						// Required parameter: name: type
-						p.nextToken() // Consume IDENT
-						p.nextToken() // Consume ':', move to the actual type
-						optionalParams = append(optionalParams, false)
-					} else if p.peekTokenIs(lexer.COMMA) || p.peekTokenIs(lexer.RPAREN) {
-						params = append(params, &Identifier{
-							Token: &lexer.Token{Type: lexer.IDENT, Literal: "any"},
-							Value: "any",
-						})
-						optionalParams = append(optionalParams, false)
-						parsedParam = true
-					}
-					// else: just a type without parameter name
-				} // Now curToken should be the start of the type expression
-
-				if parsedParam {
-					continue
-				}
-
-				paramType := p.parseTypeExpression()
-				if paramType == nil {
-					return nil
-				}
-				params = append(params, paramType)
-				if len(optionalParams) < len(params) {
-					optionalParams = append(optionalParams, false)
-				}
-			}
-
-			// Expect closing parenthesis (unless we already consumed it due to trailing comma)
-			if !p.curTokenIs(lexer.RPAREN) && !p.expectPeek(lexer.RPAREN) {
-				return nil
-			}
-		}
+	sig, ok := p.parseTypeSignatureParams()
+	if !ok {
+		return nil
 	}
+	params, optionalParams, restParam := sig.params, sig.optional, sig.rest
 
 	// Check for ':' for return type (not '=>' like in arrow functions)
 	// Return type is optional — if missing, defaults to void
@@ -9860,11 +12220,14 @@ func (p *Parser) parseMethodTypeSignature() Expression {
 
 	// Create a FunctionTypeExpression to represent the method signature
 	funcType := &FunctionTypeExpression{
-		Token:          &lexer.Token{Type: lexer.LPAREN, Literal: "("},
-		Parameters:     params,
-		OptionalParams: optionalParams,
-		RestParameter:  restParam,
-		ReturnType:     returnType,
+		Token:             &lexer.Token{Type: lexer.LPAREN, Literal: "("},
+		Parameters:        params,
+		OptionalParams:    optionalParams,
+		RestParameter:     restParam,
+		ParameterNames:    sig.paramNames,
+		ThisType:          sig.this,
+		ReturnType:        returnType,
+		IsMethodSignature: true,
 	}
 
 	return funcType
@@ -9875,6 +12238,16 @@ func (p *Parser) parseMethodTypeSignature() Expression {
 // Returns nil if no specific token can be easily extracted.
 func GetTokenFromNode(node Node) *lexer.Token {
 	switch n := node.(type) {
+	case *JSXElement:
+		return n.Token
+	case *JSXTagType:
+		return n.Token
+	case *JSXText:
+		return n.Token
+	case *JSXExpressionContainer:
+		return n.Token
+	case *JSXNamespacedName:
+		return n.Token
 	// Statements (use the primary keyword/token)
 	case *LetStatement:
 		return n.Token
@@ -9971,6 +12344,8 @@ func GetTokenFromNode(node Node) *lexer.Token {
 		return n.Token // The '|' token
 	case *ArrayTypeExpression:
 		return n.Token // The '[' token
+	case *ReadonlyTypeExpression:
+		return n.Token // The 'readonly' token
 	case *FunctionTypeExpression:
 		return n.Token // The '(' token
 	case *ObjectTypeExpression:
@@ -9987,9 +12362,27 @@ func GetTokenFromNode(node Node) *lexer.Token {
 		}
 		return &lexer.Token{} // Empty program, return zero value
 
+	case *ComputedPropertyName:
+		// The node keeps no '[' token; it is taken to sit right before the
+		// key expression, as it does unless whitespace separates them.
+		if n.Expr == nil {
+			return &lexer.Token{}
+		}
+		t := *GetTokenFromNode(n.Expr)
+		if t.Column > 1 && t.StartPos > 0 {
+			t.Column--
+			t.StartPos--
+		}
+		t.Type, t.Literal = lexer.LBRACKET, "["
+		return &t
+
 	// Add other node types as needed
 	default:
-		// Cannot easily determine a representative token
+		// Fall back to the node's own `Token` field (most AST nodes - notably
+		// the type-expression nodes - carry one), else a zero token.
+		if tok := tokenFieldOf(node); tok != nil {
+			return tok
+		}
 		return &lexer.Token{} // Return zero value
 	}
 }
@@ -10010,7 +12403,7 @@ func (p *Parser) parseTypeParameters() ([]*TypeParameter, error) {
 
 	// Handle empty type parameter list
 	if p.curTokenIs(lexer.GT) {
-		p.addError(p.curToken, "Type parameter list cannot be empty.")
+		p.addGrammarErrorWithCode(p.curToken, "TS1098", "Type parameter list cannot be empty.")
 		return typeParams, nil
 	}
 
@@ -10049,9 +12442,12 @@ func (p *Parser) parseTypeParameters() ([]*TypeParameter, error) {
 
 // parseTypeParameter parses a single type parameter: T or T extends string or T = DefaultType or T extends string = DefaultType
 func (p *Parser) parseTypeParameter() *TypeParameter {
-	// TypeScript 5.0 supports `const` type parameters. The modifier affects
-	// inference precision, but the runtime type model can parse and ignore it.
-	if p.curTokenIs(lexer.CONST) {
+	// Type parameter modifiers: `const` (TS 5.0) and the variance annotations
+	// `in` / `out`. They affect inference and variance checking only; the type
+	// model parses and ignores them. A modifier is only a modifier when the next
+	// token is the parameter's name.
+	for (p.curTokenIs(lexer.CONST) || p.curTokenIs(lexer.IN) || (p.curTokenIs(lexer.IDENT) && p.curToken.Literal == "out")) &&
+		(p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.IN) || p.peekTokenIs(lexer.CONST) || isContextualKeywordType(p.peekToken.Type)) {
 		p.nextToken()
 	}
 
@@ -10110,7 +12506,9 @@ func (p *Parser) tryParseTypeParameters() []*TypeParameter {
 
 	// Try to parse type parameters
 	p.nextToken() // consume '<'
-	typeParams, err := p.parseTypeParameters()
+	var typeParams []*TypeParameter
+	var err error
+	p.speculatively(func() { typeParams, err = p.parseTypeParameters() })
 
 	if err != nil {
 		// Backtrack on failure
@@ -10129,52 +12527,40 @@ func (p *Parser) tryParseTypeParameters() []*TypeParameter {
 
 // parseGenericArrowFunction parses arrow functions that start with type parameters
 // Handles syntax like: <T>(x: T) => x or <T, U>(a: T, b: U) => [a, b]
+// When the angle brackets turn out not to open type parameters, `<T>expr` is a
+// type assertion.
 func (p *Parser) parseGenericArrowFunction() Expression {
 	if !p.curTokenIs(lexer.LT) {
 		p.addError(p.curToken, "internal error: parseGenericArrowFunction called without '<'")
 		return nil
 	}
-
-	startState := p.l.SaveState()
 	startCur := p.curToken
-	startPeek := p.peekToken
-	startErrors := len(p.errors)
 
-	// Parse type parameters
-	typeParams, err := p.parseTypeParameters()
-	if err == nil && p.expectPeek(lexer.LPAREN) {
-		// Parse regular parameters
-		params, restParam, parseErr := p.parseFunctionParameters(false) // No parameter properties in function type parameter lists
-		if parseErr == nil {
-			// Optional return type annotation
-			var returnTypeAnnotation Expression
-			if p.peekTokenIs(lexer.COLON) {
-				p.nextToken() // consume ':'
-				p.nextToken() // move to type
-				returnTypeAnnotation = p.parseTypeExpression()
-				if returnTypeAnnotation == nil {
-					p.addError(p.curToken, "expected return type after ':'")
-					return nil
-				}
-			}
-
-			// Expect '=>'
-			if p.expectPeek(lexer.ARROW) {
-				p.errors = p.errors[:startErrors]
-				return p.parseArrowFunctionBodyAndFinish(typeParams, params, restParam, returnTypeAnnotation, false)
+	if p.jsx {
+		// In a JSX file `<` starts JSX unless it reads as a generic arrow's
+		// type parameters; there are no `<T>expr` type assertions.
+		if p.isJSXGenericArrowStart() {
+			if arrow, failed := p.tryParseGenericArrow(false, startCur.StartPos); arrow != nil || !failed {
+				return arrow
 			}
 		}
+		return p.parseJSXElementExpression()
 	}
 
-	p.l.RestoreState(startState)
-	p.curToken = startCur
-	p.peekToken = startPeek
-	p.errors = p.errors[:startErrors]
+	if arrow, failed := p.tryParseGenericArrow(false, startCur.StartPos); arrow != nil || !failed {
+		return arrow
+	}
 
 	p.nextToken() // Move to the asserted type
-	targetType := p.parseTypeExpression()
+	var targetType Expression
+	if p.curTokenIs(lexer.CONST) && p.peekTokenIs(lexer.GT) {
+		// `<const>expr` is the const assertion `expr as const`
+		targetType = &Identifier{Token: p.curToken, Value: "const"}
+	} else {
+		targetType = p.parseTypeExpression()
+	}
 	if targetType == nil {
-		p.addError(p.curToken, fmt.Sprintf("failed to parse type parameters: %v", err))
+		p.addError(p.curToken, "failed to parse type parameters")
 		return nil
 	}
 
@@ -10193,6 +12579,60 @@ func (p *Parser) parseGenericArrowFunction() Expression {
 		Expression: assertedExpr,
 		TargetType: targetType,
 	}
+}
+
+// tryParseGenericArrow attempts `<T,...>(params)[: R] => body` with cur at '<'.
+// On success it returns the arrow function. On a mismatch the parser state is
+// restored and failed is true; failed is false only when a committed parse
+// returned nil after reporting an error.
+func (p *Parser) tryParseGenericArrow(isAsync bool, start int) (arrow Expression, failed bool) {
+	startState := p.l.SaveState()
+	startCur := p.curToken
+	startPeek := p.peekToken
+	startErrors := len(p.errors)
+
+	p.speculating++
+	specDone := false
+	endSpec := func() {
+		if !specDone {
+			specDone = true
+			p.speculating--
+		}
+	}
+	defer endSpec()
+
+	// Parse type parameters
+	typeParams, err := p.parseTypeParameters()
+	if err == nil && p.expectPeek(lexer.LPAREN) {
+		// Parse regular parameters
+		params, restParam, parseErr := p.parseFunctionParameters(false) // No parameter properties in function type parameter lists
+		if parseErr == nil {
+			// Optional return type annotation
+			var returnTypeAnnotation Expression
+			if p.peekTokenIs(lexer.COLON) {
+				p.nextToken() // consume ':'
+				p.nextToken() // move to type
+				returnTypeAnnotation = p.parseTypeExpression()
+				if returnTypeAnnotation == nil {
+					p.addError(p.curToken, "expected return type after ':'")
+					return nil, false
+				}
+			}
+
+			// Expect '=>'
+			if p.expectPeek(lexer.ARROW) {
+				p.errors = p.errors[:startErrors]
+				endSpec()
+				return p.parseArrowFunctionBodyAndFinish(start, typeParams, params, restParam, returnTypeAnnotation, isAsync), false
+			}
+		}
+	}
+
+	p.l.RestoreState(startState)
+	p.curToken = startCur
+	p.peekToken = startPeek
+	p.errors = p.errors[:startErrors]
+	return nil, true
 }
 
 // parseGenericFunctionTypeExpression parses generic function types in type annotation context
@@ -10217,8 +12657,10 @@ func (p *Parser) parseGenericFunctionTypeExpression() Expression {
 
 	// Parse function type parameters (for type annotations)
 	params, restParam, parseErr := p.parseFunctionTypeParameterList()
+	genericOptionals := append([]bool(nil), p.funcTypeOptional...)
+	genericThis := p.funcTypeThis
+	genericNames := p.funcTypeNames
 	if parseErr != nil {
-		p.addError(p.curToken, fmt.Sprintf("failed to parse function type parameters: %v", parseErr))
 		return nil
 	}
 
@@ -10240,7 +12682,10 @@ func (p *Parser) parseGenericFunctionTypeExpression() Expression {
 		Token:          p.curToken, // Should be the '(' token
 		TypeParameters: typeParams,
 		Parameters:     params,
+		OptionalParams: genericOptionals,
 		RestParameter:  restParam,
+		ParameterNames: genericNames,
+		ThisType:       genericThis,
 		ReturnType:     returnType,
 	}
 
@@ -10274,6 +12719,44 @@ func (p *Parser) isValidDestructuringTarget(expr Expression) bool {
 	}
 }
 
+// destructuringPatternLiteral turns a nested pattern that was converted
+// together with its default (`{a, ...b} = d` inside a larger pattern) back
+// into the literal form an enclosing conversion expects, keeping element
+// defaults and the rest element. ok is false for any other expression.
+func destructuringPatternLiteral(expr Expression) (pattern, def Expression, ok bool) {
+	withDefault := func(tok *lexer.Token, target, def Expression) Expression {
+		if def == nil {
+			return target
+		}
+		return &AssignmentExpression{Token: tok, Operator: "=", Left: target, Value: def}
+	}
+	switch d := expr.(type) {
+	case *ObjectDestructuringAssignment:
+		lit := &ObjectLiteral{Token: d.Token}
+		for _, prop := range d.Properties {
+			lit.Properties = append(lit.Properties, &ObjectProperty{Key: prop.Key, Value: withDefault(d.Token, prop.Target, prop.Default)})
+		}
+		if d.RestProperty != nil {
+			lit.Properties = append(lit.Properties, &ObjectProperty{Key: &SpreadElement{Token: d.Token, Argument: d.RestProperty.Target}})
+		}
+		return lit, d.Value, true
+	case *ArrayDestructuringAssignment:
+		lit := &ArrayLiteral{Token: d.Token}
+		for _, el := range d.Elements {
+			switch {
+			case el == nil || el.Target == nil:
+				lit.Elements = append(lit.Elements, nil)
+			case el.IsRest:
+				lit.Elements = append(lit.Elements, &SpreadElement{Token: d.Token, Argument: el.Target})
+			default:
+				lit.Elements = append(lit.Elements, withDefault(d.Token, el.Target, el.Default))
+			}
+		}
+		return lit, d.Value, true
+	}
+	return nil, nil, false
+}
+
 // GetSource returns the source file associated with this parser
 func (p *Parser) GetSource() *source.SourceFile {
 	return p.source
@@ -10293,13 +12776,21 @@ func (p *Parser) parseTryStatement() *TryStatement {
 	if stmt.Body == nil {
 		return nil
 	}
+	if !p.parseTryClauses(stmt) {
+		return nil
+	}
+	return stmt
+}
 
+// parseTryClauses parses the catch and finally clauses of a try statement whose
+// block ends at the current token.
+func (p *Parser) parseTryClauses(stmt *TryStatement) bool {
 	// Optional catch clause
 	if p.peekTokenIs(lexer.CATCH) {
 		p.nextToken() // consume 'catch'
 		stmt.CatchClause = p.parseCatchClause()
 		if stmt.CatchClause == nil {
-			return nil
+			return false
 		}
 	}
 
@@ -10308,23 +12799,32 @@ func (p *Parser) parseTryStatement() *TryStatement {
 		p.nextToken() // consume 'finally'
 
 		if !p.expectPeek(lexer.LBRACE) {
-			p.addError(p.curToken, "expected '{' after 'finally'")
-			return nil
+			if !p.tscDiagnostics {
+				p.addError(p.curToken, "expected '{' after 'finally'")
+			}
+			return false
 		}
 
 		stmt.FinallyBlock = p.parseBlockStatement()
 		if stmt.FinallyBlock == nil {
-			return nil
+			return false
 		}
 	}
 
 	// Must have either catch or finally
 	if stmt.CatchClause == nil && stmt.FinallyBlock == nil {
+		if p.canRecover() {
+			// tsc: parseExpected(finally) with its own message; the finally
+			// block is then missing.
+			p.addErrorWithCode(p.peekToken, "TS1472", "'catch' or 'finally' expected.")
+			stmt.FinallyBlock = &BlockStatement{Token: p.peekToken, HoistedDeclarations: map[string]Expression{}}
+			return true
+		}
 		p.addError(stmt.Token, "try statement must have a catch clause, finally clause, or both")
-		return nil
+		return false
 	}
 
-	return stmt
+	return true
 }
 
 // parseCatchClause parses a catch clause
@@ -10373,8 +12873,23 @@ func (p *Parser) parseCatchClause() *CatchClause {
 			// Object destructuring: catch ({message, code})
 			clause.Parameter = p.parseObjectParameterPattern()
 		default:
+			if p.canRecover() && p.reportMissingBindingIdentifier() {
+				clause.Parameter = p.missingExpression()
+				break
+			}
 			p.addError(p.curToken, fmt.Sprintf("expected identifier or destructuring pattern for catch parameter, got %s", p.curToken.Type))
 			return nil
+		}
+
+		// Optional TypeScript type annotation: catch (e: unknown) / catch ({ message }: any).
+		// The checker restricts it to 'any' or 'unknown' (TS1196).
+		if p.peekTokenIs(lexer.COLON) {
+			p.nextToken() // Consume ':'
+			p.nextToken() // Move to the start of the type expression
+			clause.TypeAnnotation = p.parseTypeExpression()
+			if clause.TypeAnnotation == nil {
+				return nil
+			}
 		}
 
 		if !p.expectPeek(lexer.RPAREN) {
@@ -10390,6 +12905,7 @@ func (p *Parser) parseCatchClause() *CatchClause {
 	if clause.Body == nil {
 		return nil
 	}
+	p.checkCatchScope(clause)
 
 	return clause
 }
@@ -10399,8 +12915,16 @@ func (p *Parser) parseThrowStatement() *ThrowStatement {
 	stmt := &ThrowStatement{Token: p.curToken} // 'throw' token
 	throwLine := p.curToken.Line
 
+	if p.canRecover() && p.peekToken.Line != throwLine {
+		// tsc: the expression is missing (an empty identifier) and the
+		// checker reports the line break.
+		p.addGrammarErrorWithCode(&lexer.Token{Line: throwLine, Column: stmt.Token.Column + 5, StartPos: stmt.Token.EndPos, EndPos: stmt.Token.EndPos}, "TS1142", "Line break not permitted here.")
+		stmt.Value = p.missingExpression()
+		return stmt
+	}
+
 	// In JavaScript, throw requires an expression on the same line
-	if p.peekTokenIs(lexer.SEMICOLON) || p.peekTokenIs(lexer.EOF) {
+	if (p.peekTokenIs(lexer.SEMICOLON) || p.peekTokenIs(lexer.EOF)) && !p.canRecover() {
 		p.addError(p.curToken, "throw statement requires an expression")
 		return nil
 	}
@@ -10419,10 +12943,7 @@ func (p *Parser) parseThrowStatement() *ThrowStatement {
 		return nil
 	}
 
-	// Optional semicolon
-	if p.peekTokenIs(lexer.SEMICOLON) {
-		p.nextToken()
-	}
+	p.consumeStatementEnd()
 
 	return stmt
 }
@@ -10431,10 +12952,7 @@ func (p *Parser) parseThrowStatement() *ThrowStatement {
 func (p *Parser) parseDebuggerStatement() *DebuggerStatement {
 	stmt := &DebuggerStatement{Token: p.curToken} // 'debugger' token
 
-	// Optional semicolon
-	if p.peekTokenIs(lexer.SEMICOLON) {
-		p.nextToken()
-	}
+	p.consumeStatementEnd()
 
 	return stmt
 }
@@ -10456,7 +12974,9 @@ func (p *Parser) tryParseTypeArguments() []Expression {
 		p.nextToken() // consume current token to get to '<'
 	}
 
-	typeArgs, err := p.parseTypeArguments()
+	var typeArgs []Expression
+	var err error
+	p.speculatively(func() { typeArgs, err = p.parseTypeArguments() })
 
 	if err != nil {
 		// Backtrack on failure
@@ -10592,8 +13112,10 @@ func (p *Parser) parseKeyofTypeExpression() Expression {
 	// Move to the type expression after 'keyof'
 	p.nextToken()
 
-	// Parse the type that we're getting keys from
-	kte.Type = p.parseTypeExpression()
+	// Parse the type that we're getting keys from. A type operator binds
+	// tighter than & and |: `keyof T & string` is (keyof T) & string, while
+	// `keyof T[]` is keyof (T[]).
+	kte.Type = p.parseTypeExpressionRecursive(TYPE_INTERSECTION)
 	if kte.Type == nil {
 		p.addError(p.curToken, "expected type expression after 'keyof'")
 		return nil
@@ -10611,25 +13133,98 @@ func (p *Parser) parseTypeofTypeExpression() Expression {
 
 	p.nextToken()
 
-	if !p.curTokenIsIdentLike() {
+	var path []string
+	if p.curTokenIs(lexer.IMPORT) {
+		// typeof import("x").a.b
+		imp, ok := p.parseImportTypeExpression().(*ImportTypeExpression)
+		if !ok {
+			return nil
+		}
+		tte.Import = imp
+		path = []string{}
+	} else if !p.curTokenIsIdentLike() && !p.curTokenIs(lexer.THIS) && p.canRecover() && p.isIdentifierNameToken(p.curToken) {
+		// tsc's parseEntityName(allowReservedWords): any keyword names it.
+		path = []string{p.curToken.Literal}
+	} else if !p.curTokenIsIdentLike() && !p.curTokenIs(lexer.THIS) && p.canRecover() {
+		// A missing name; the token is left for what follows.
+		p.addErrorWithCode(p.curToken, errors.TS1003, "Identifier expected.")
+		if !p.stepBackForMissing() {
+			return nil
+		}
+		// The query has no name to resolve: stand in an error type.
+		return p.missingExpression()
+	} else if !p.curTokenIsIdentLike() && !p.curTokenIs(lexer.THIS) {
 		p.addError(p.curToken, "expected identifier after 'typeof'")
 		return nil
+	} else {
+		path = []string{p.curToken.Literal}
 	}
-
-	path := []string{p.curToken.Literal}
 	for p.peekTokenIs(lexer.DOT) {
 		p.nextToken() // consume '.'
 		p.nextToken() // move to next segment
-		if !p.curTokenIsIdentLike() {
+		if !p.curTokenIsIdentLike() && !p.isKeywordThatCanBeIdentifier(p.curToken.Type) {
+			if p.tscDiagnostics && p.canRecover() {
+				// tsc's parseRightSideOfDot: a missing name.
+				p.addErrorWithCode(p.curToken, errors.TS1003, "Identifier expected.")
+				p.stepBackForMissing()
+				break
+			}
 			p.addError(p.curToken, fmt.Sprintf("expected identifier after '.' in typeof expression, got %s", p.curToken.Type))
 			return nil
 		}
 		path = append(path, p.curToken.Literal)
 	}
 
+	// Type arguments (an instantiation expression in a type query): `typeof f<T>`.
+	// They are erased.
+	if p.peekTokenIs(lexer.LT) && p.peekToken.Line == p.curToken.Line {
+		p.tryParseTypeArguments()
+	}
+
 	tte.Path = path
-	tte.Identifier = path[0]
+	if tte.Import == nil {
+		tte.Identifier = path[0]
+	}
 	return tte
+}
+
+// parseImportTypeExpression parses `import("x")` in a type, with an optional
+// import attributes argument (`import("x", { with: { ... } })`), which is
+// skipped.
+func (p *Parser) parseImportTypeExpression() Expression {
+	tok := p.curToken
+	if !p.expectPeek(lexer.LPAREN) {
+		return nil
+	}
+	if !p.expectPeek(lexer.STRING) {
+		return nil
+	}
+	ite := &ImportTypeExpression{Token: tok, Specifier: p.curToken.Literal, Source: &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}}
+	if p.peekTokenIs(lexer.COMMA) {
+		p.nextToken() // ','
+		depth := 0
+		for !p.peekTokenIs(lexer.EOF) && !(depth == 0 && p.peekTokenIs(lexer.RPAREN)) {
+			p.nextToken()
+			if p.curToken.Type == lexer.STRING && p.curToken.Literal == "resolution-mode" && p.peekTokenIs(lexer.COLON) {
+				p.nextToken() // ':'
+				if p.peekTokenIs(lexer.STRING) {
+					p.nextToken()
+					ite.ResolutionMode = p.curToken.Literal
+				}
+				continue
+			}
+			switch p.curToken.Type {
+			case lexer.LBRACE, lexer.LPAREN, lexer.LBRACKET:
+				depth++
+			case lexer.RBRACE, lexer.RPAREN, lexer.RBRACKET:
+				depth--
+			}
+		}
+	}
+	if !p.expectPeek(lexer.RPAREN) {
+		return nil
+	}
+	return ite
 }
 
 // parseInferTypeExpression parses an infer type expression like 'infer R'
@@ -10648,6 +13243,30 @@ func (p *Parser) parseInferTypeExpression() Expression {
 	}
 
 	ite.TypeParameter = p.curToken.Literal
+
+	// `infer U extends C`: tsc takes the constraint when in the extends clause of
+	// a conditional, and elsewhere only if it is not followed by '?'.
+	if p.peekTokenIs(lexer.EXTENDS) {
+		savedCur, savedPeek := p.curToken, p.peekToken
+		savedState := p.l.SaveState()
+		savedErrs := len(p.errors)
+		p.nextToken() // 'extends'
+		p.nextToken() // first token of the constraint
+		savedDisallow := p.disallowCondType
+		p.disallowCondType = true
+		var constraint Expression
+		p.speculatively(func() { constraint = p.parseTypeExpressionRecursive(TYPE_CONDITIONAL) })
+		p.disallowCondType = savedDisallow
+		if constraint != nil && len(p.errors) == savedErrs && (p.disallowCondType || !p.peekTokenIs(lexer.QUESTION)) {
+			ite.Constraint = constraint
+		} else {
+			p.curToken, p.peekToken = savedCur, savedPeek
+			p.l.RestoreState(savedState)
+			if len(p.errors) > savedErrs {
+				p.errors = p.errors[:savedErrs]
+			}
+		}
+	}
 
 	return ite
 }
@@ -10728,6 +13347,10 @@ func (p *Parser) parseTemplateLiteralType() Expression {
 func (p *Parser) parseTypePredicateExpression(left Expression) Expression {
 	// left should be an identifier representing the parameter
 	param, ok := left.(*Identifier)
+	if te, isThis := left.(*ThisExpression); isThis {
+		// `this is T`
+		param, ok = &Identifier{Token: te.Token, Value: "this"}, true
+	}
 	if !ok {
 		p.addError(p.curToken, "type predicate parameter must be an identifier")
 		return nil
@@ -10758,8 +13381,14 @@ func (p *Parser) parseGenericCallOrComparison(left Expression) Expression {
 	_, isIdent := left.(*Identifier)
 	_, isMember := left.(*MemberExpression)
 	_, isIndex := left.(*IndexExpression)
-
-	if isIdent || isMember || isIndex {
+	_, isNumberLit := left.(*NumberLiteral)
+	_, isStringLit := left.(*StringLiteral)
+	_, isAssign := left.(*AssignmentExpression)
+	_, isInfix := left.(*InfixExpression)
+	_ = isIdent
+	_ = isMember
+	_ = isIndex
+	if !isNumberLit && !isStringLit && !isAssign && !isInfix {
 		// Check if this looks like a generic call by doing a simple lookahead
 		// We need to look for pattern: callee < TypeExpr > (
 		if p.looksLikeGenericCall() {
@@ -10770,7 +13399,9 @@ func (p *Parser) parseGenericCallOrComparison(left Expression) Expression {
 			lexerState := p.l.SaveState()
 
 			// Try to parse type arguments (current token is '<')
-			typeArgs, err := p.parseTypeArguments()
+			var typeArgs []Expression
+			var err error
+			p.speculatively(func() { typeArgs, err = p.parseTypeArguments() })
 			if err == nil && typeArgs != nil && p.peekTokenIs(lexer.LPAREN) {
 				// Success! This is a generic call: callee<types>(args)
 				p.nextToken() // consume '('
@@ -10799,7 +13430,28 @@ func (p *Parser) parseGenericCallOrComparison(left Expression) Expression {
 		savedErrorCount := len(p.errors)
 		lexerState := p.l.SaveState()
 
-		if typeArgs, err := p.parseTypeArguments(); err == nil && len(typeArgs) > 0 && p.peekTokenIs(lexer.TEMPLATE_START) {
+		var tagArgs []Expression
+		var tagErr error
+		p.speculatively(func() { tagArgs, tagErr = p.parseTypeArguments() })
+		// Type arguments with no call - a tagged template or an instantiation
+		// expression (`f<number>`): erased, only the callee remains.
+		if tagErr == nil && len(tagArgs) > 0 && p.peekTokenIs(lexer.LPAREN) && p.inHeritage == 0 {
+			// A generic call the lookahead above did not take for one
+			// (`createCallerFactory<$Root>()`): type arguments then '(' are
+			// a call, as tsc parses them.
+			p.nextToken() // consume '('
+			callExpr := &CallExpression{Token: p.curToken, Function: left, TypeArguments: tagArgs}
+			callExpr.Arguments = p.parseExpressionList(lexer.RPAREN)
+			return callExpr
+		}
+		if tagErr == nil && len(tagArgs) > 0 && (p.peekTokenIs(lexer.TEMPLATE_START) || p.canFollowTypeArgumentsInExpression()) {
+			if p.inHeritage > 0 {
+				// `extends React.Component<P>`: the checker needs them.
+				p.heritageTypeArgs = tagArgs
+			} else if p.tscDiagnostics && p.peekTokenIs(lexer.DOT) {
+				// tsc's parsePropertyAccessExpressionRest
+				p.addErrorWithCode(savedCur, "TS1477", "An instantiation expression cannot be followed by a property access.")
+			}
 			return left
 		}
 
@@ -10928,6 +13580,16 @@ func (p *Parser) parseMappedTypeExpression(startToken *lexer.Token) Expression {
 	}
 	debugPrint("Parsed constraint type, cur: %s, peek: %s", p.curToken.Literal, p.peekToken.Literal)
 
+	// Key remapping: [P in K as N]
+	if p.peekTokenIs(lexer.AS) {
+		p.nextToken() // 'as'
+		p.nextToken() // first token of the name type
+		mappedType.NameType = p.parseTypeExpression()
+		if mappedType.NameType == nil {
+			return nil
+		}
+	}
+
 	// After parseTypeExpression, we should be positioned at the last token of the constraint
 	// and peeking at ']'
 	if !p.expectPeek(lexer.RBRACKET) {
@@ -10998,14 +13660,73 @@ func (p *Parser) parseMappedTypeExpression(startToken *lexer.Token) Expression {
 // import { export1 as alias1 } from "module"
 // import defaultImport, { export1, export2 } from "module"
 // import defaultImport, * as name from "module"
+// isImportEquals reports whether the `import` at curToken starts an
+// import-equals declaration: `import x =` or `import type x =`.
+func (p *Parser) isImportEquals() bool {
+	if p.peekTokenIs(lexer.TYPE) {
+		next := p.lookAhead(1)
+		return (next.Type == lexer.IDENT || p.isKeywordThatCanBeIdentifier(next.Type)) && next.Type != lexer.FROM && p.lookAhead(2).Type == lexer.ASSIGN
+	}
+	return (p.peekTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) && p.peekTokenIs2(lexer.ASSIGN)
+}
+
+// parseImportEqualsDeclaration parses `import x = require("m");` or
+// `import x = N.M;` (curToken is 'import').
+func (p *Parser) parseImportEqualsDeclaration(exported bool) *ImportEqualsDeclaration {
+	decl := &ImportEqualsDeclaration{Token: p.curToken, IsExported: exported}
+	p.nextToken()
+	if p.curTokenIs(lexer.TYPE) && !p.peekTokenIs(lexer.ASSIGN) {
+		decl.IsTypeOnly = true
+		p.nextToken()
+	}
+	decl.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+	if !p.expectPeek(lexer.ASSIGN) {
+		return nil
+	}
+	p.nextToken()
+	if p.curTokenIs(lexer.IDENT) && p.curToken.Literal == "require" && p.peekTokenIs(lexer.LPAREN) {
+		p.nextToken() // '('
+		if !p.expectPeek(lexer.STRING) {
+			return nil
+		}
+		decl.Require = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
+		if !p.expectPeek(lexer.RPAREN) {
+			return nil
+		}
+	} else {
+		if !p.curTokenIsIdentLike() && !p.isKeywordThatCanBeIdentifier(p.curToken.Type) {
+			p.addError(p.curToken, "Identifier expected.")
+			return nil
+		}
+		var entity Expression = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+		for p.peekTokenIs(lexer.DOT) {
+			dot := p.peekToken
+			p.nextToken()
+			p.nextToken()
+			if !p.isIdentifierNameToken(p.curToken) {
+				p.addError(p.curToken, "Identifier expected.")
+				return nil
+			}
+			entity = &MemberExpression{Token: dot, Object: entity, Property: &Identifier{Token: p.curToken, Value: p.curToken.Literal}}
+		}
+		decl.Entity = entity
+	}
+	if p.peekTokenIs(lexer.SEMICOLON) {
+		p.nextToken()
+	}
+	return decl
+}
+
 func (p *Parser) parseImportDeclaration() *ImportDeclaration {
 	stmt := &ImportDeclaration{Token: p.curToken}
 
 	// Move to the next token to see what kind of import this is
 	p.nextToken()
+	stmt.ClauseToken = p.curToken
 
-	// Check for type-only import: import type { ... } from "module"
-	if p.curToken.Type == lexer.TYPE {
+	// Check for type-only import: import type { ... } from "module".
+	// `type` directly followed by `from` or `,` is a default binding named "type".
+	if p.curToken.Type == lexer.TYPE && p.peekToken.Type != lexer.FROM && p.peekToken.Type != lexer.COMMA {
 		stmt.IsTypeOnly = true
 		p.nextToken() // consume 'type' keyword
 	}
@@ -11013,9 +13734,30 @@ func (p *Parser) parseImportDeclaration() *ImportDeclaration {
 	// Check for deferred namespace import: import defer * as ns from "module"
 	// Note: defer is a contextual keyword - only treated as keyword if followed by *
 	// If followed by anything else (e.g., 'from'), defer is an identifier (default binding name)
-	if p.curToken.Type == lexer.IDENT && p.curToken.Literal == "defer" && p.peekToken.Type == lexer.ASTERISK {
+	if p.curToken.Type == lexer.IDENT && p.curToken.Literal == "defer" && (p.peekToken.Type == lexer.ASTERISK || p.tscDeferPhaseClause()) {
 		stmt.IsDeferred = true
 		p.nextToken() // consume 'defer', now on '*'
+	}
+
+	// Source phase import: import source x from "module". `source` is
+	// contextual: `import source from "m"` is a default import named source,
+	// while `import source from from "m"` binds `from` in the source phase.
+	if !stmt.IsTypeOnly && !stmt.IsDeferred && p.curToken.Type == lexer.IDENT && p.curToken.Literal == "source" &&
+		isImportBindingName(p.peekToken.Type) && (p.peekToken.Type != lexer.FROM || p.peekTokenIs2(lexer.FROM)) {
+		stmt.IsSource = true
+		p.nextToken() // consume 'source', now on the binding
+		stmt.Specifiers = []ImportSpecifier{&ImportDefaultSpecifier{
+			Token: p.curToken,
+			Local: &Identifier{Token: p.curToken, Value: p.curToken.Literal},
+		}}
+		if !p.expectPeek(lexer.FROM) || !p.expectPeek(lexer.STRING) {
+			return nil
+		}
+		stmt.Source = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
+		if p.peekToken.Type == lexer.SEMICOLON {
+			p.nextToken()
+		}
+		return stmt
 	}
 
 	// Check for bare import: import "module-name"
@@ -11029,6 +13771,7 @@ func (p *Parser) parseImportDeclaration() *ImportDeclaration {
 
 		// Parse import attributes for bare imports too
 		if p.peekToken.Type == lexer.WITH {
+			stmt.AttributesToken = p.peekToken
 			p.nextToken() // consume source string
 			p.nextToken() // consume 'with'
 
@@ -11050,7 +13793,7 @@ func (p *Parser) parseImportDeclaration() *ImportDeclaration {
 	var specifiers []ImportSpecifier
 
 	// Check for different import patterns
-	if p.curToken.Type == lexer.IDENT {
+	if isImportBindingName(p.curToken.Type) {
 		// Default import: import defaultName from "module"
 		// Or mixed: import defaultName, { named } from "module"
 		// Or mixed: import defaultName, * as name from "module"
@@ -11100,6 +13843,7 @@ func (p *Parser) parseImportDeclaration() *ImportDeclaration {
 
 	// Parse import attributes (import assertions): with { type: "json" }
 	if p.peekToken.Type == lexer.WITH {
+		stmt.AttributesToken = p.peekToken
 		p.nextToken() // consume source string
 		p.nextToken() // consume 'with'
 
@@ -11125,6 +13869,12 @@ func (p *Parser) parseImportAttributes() map[string]string {
 
 	// Verify current token is '{'
 	if p.curToken.Type != lexer.LBRACE {
+		if p.tscDiagnostics && p.canRecover() {
+			// parseExpected('{'): the attributes are missing, the import stays.
+			p.addErrorWithCode(p.curToken, errors.TS1005, "'{' expected.")
+			p.stepBackForMissing()
+			return attributes
+		}
 		p.addError(p.curToken, fmt.Sprintf("Expected '{' to start import attributes, got %s", p.curToken.Type))
 		return nil
 	}
@@ -11134,16 +13884,21 @@ func (p *Parser) parseImportAttributes() map[string]string {
 
 	for p.curToken.Type != lexer.RBRACE {
 		// Parse key (must be identifier, string, or certain keywords like 'type')
+		// AttributeKey is an IdentifierName (reserved words included) or a
+		// string literal.
 		var key string
-		if p.curToken.Type == lexer.IDENT {
+		if p.curToken.Type == lexer.STRING || p.isIdentifierNameToken(p.curToken) {
 			key = p.curToken.Literal
-		} else if p.curToken.Type == lexer.STRING {
-			key = p.curToken.Literal
-		} else if p.curToken.Type == lexer.TYPE {
-			// Allow 'type' keyword as attribute key
-			key = "type"
+		} else if p.curTokenIs(lexer.EOF) && p.tscDiagnostics && p.canRecover() {
+			p.addErrorWithCode(p.curToken, errors.TS1005, "'}' expected.")
+			p.stepBackForMissing()
+			return attributes
 		} else {
 			p.addError(p.curToken, fmt.Sprintf("Expected identifier or string for import attribute key, got %s", p.curToken.Type))
+			return nil
+		}
+		if _, dup := attributes[key]; dup {
+			p.addError(p.curToken, fmt.Sprintf("SyntaxError: Duplicate import attribute key '%s'", key))
 			return nil
 		}
 
@@ -11191,9 +13946,11 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 		if !p.expectPeek(lexer.AS) {
 			return nil
 		}
-		if !p.expectPeek(lexer.IDENT) {
+		if !isImportBindingName(p.peekToken.Type) {
+			p.peekError(lexer.IDENT)
 			return nil
 		}
+		p.nextToken()
 
 		namespaceSpec := &ImportNamespaceSpecifier{
 			Token: p.curToken,
@@ -11205,20 +13962,42 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 		// Named imports: { name1, name2 as alias, "string name" as alias, default as alias }
 		p.nextToken() // consume '{'
 
+		// Empty named import list: import {} from 'module' - valid per spec,
+		// equivalent to importing the module for its side effects only. Must
+		// return a non-nil (but empty) slice: the caller treats a nil return
+		// from this function as "parse failed" and aborts the whole import
+		// declaration, but `specs` here is nil (Go zero value, never
+		// appended to) rather than a deliberate failure signal.
+		if p.curToken.Type == lexer.RBRACE {
+			return []ImportSpecifier{}
+		}
+
 		for {
 			var imported *Identifier
 			var importedToken *lexer.Token
 
-			// Check for type-only import: { type name }
+			// Check for type-only import: { type name }. Per TS's
+			// disambiguation rule, a leading 'type' is the type-only
+			// modifier only when followed by another binding name - not
+			// when followed by 'as' (`{ type as alias }` imports the
+			// binding literally named "type", aliased to "alias" - 'type'
+			// itself is the imported name here, not a modifier; a distinct
+			// type-only import of it would need `{ type type as alias }`)
+			// or by ',' / '}' (`{ type }` imports the binding named
+			// "type" under its own name). Unconditionally consuming 'type'
+			// here used to make `{ type as osType }` (e.g. chokidar's
+			// `import { type as osType } from 'node:os'`) fail to parse,
+			// since 'as' isn't a valid binding name to land on afterward.
 			isTypeOnlySpecifier := false
-			if p.curToken.Type == lexer.TYPE {
+			if p.curToken.Type == lexer.TYPE && (isImportBindingName(p.peekToken.Type) && p.peekToken.Type != lexer.AS || p.peekToken.Type == lexer.STRING) {
 				isTypeOnlySpecifier = true
 				p.nextToken() // consume 'type'
 			}
 
 			// Handle different import name patterns
-			if p.curToken.Type == lexer.IDENT {
-				// Regular identifier: { name } or { name as alias }
+			if isImportBindingName(p.curToken.Type) {
+				// Regular identifier, or a contextual keyword used as a binding
+				// name (e.g. `{ from }`, `{ async as fn }`).
 				imported = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 				importedToken = p.curToken
 			} else if p.curToken.Type == lexer.STRING {
@@ -11231,6 +14010,11 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 			} else if p.curToken.Type == lexer.DEFAULT {
 				// Default as alias: { default as alias }
 				imported = &Identifier{Token: p.curToken, Value: "default"}
+				importedToken = p.curToken
+			} else if p.isIdentifierNameToken(p.curToken) && p.peekToken.Type == lexer.AS {
+				// Any other IdentifierName, reserved words included, can name
+				// the export as long as it is renamed: { if as if_ }
+				imported = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 				importedToken = p.curToken
 			} else {
 				// Expected identifier, string, or default
@@ -11245,8 +14029,10 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 				p.nextToken() // consume imported name/string/default
 				p.nextToken() // consume 'as'
 
-				if p.curToken.Type != lexer.IDENT {
-					p.peekError(lexer.IDENT)
+				if !isImportBindingName(p.curToken.Type) {
+					// curToken (not peekToken) is the offending token here: the
+					// two nextToken() calls above already moved past 'as' onto it.
+					p.addErrorWithCode(p.curToken, errors.TS1003, "Identifier expected.")
 					return nil
 				}
 				local = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
@@ -11282,9 +14068,10 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 				return specs
 			}
 
-			// Next specifier should be identifier, string, default, or type
-			if p.curToken.Type != lexer.IDENT && p.curToken.Type != lexer.STRING &&
-				p.curToken.Type != lexer.DEFAULT && p.curToken.Type != lexer.TYPE {
+			// Next specifier should be an identifier, contextual keyword, string,
+			// 'default', or 'type'.
+			if !isImportBindingName(p.curToken.Type) && p.curToken.Type != lexer.STRING &&
+				p.curToken.Type != lexer.DEFAULT && !p.isIdentifierNameToken(p.curToken) {
 				p.addError(p.curToken, "Expected identifier, string literal, 'default', or 'type' in import specifier")
 				return nil
 			}
@@ -11294,9 +14081,24 @@ func (p *Parser) parseImportSpecifierList() []ImportSpecifier {
 		if !p.expectPeek(lexer.RBRACE) {
 			return nil
 		}
+	} else {
+		// Without this, an unexpected token here returned nil with no error
+		// recorded, and the caller's nil *ImportDeclaration reached the
+		// module loader as a non-nil Statement and dereferenced.
+		p.addError(p.curToken, "Expected '{', '*', or an identifier after 'import'")
+		return nil
 	}
 
 	return specs
+}
+
+// isImportBindingName reports whether a token can name an import binding.
+// Contextual keywords (`from`, `type`, `satisfies`, `async`, `get`, `set`,
+// `of`, `as`, `static`, `readonly`, `override`, `abstract`, `undefined`, `is`)
+// are plain identifiers in this position: `import from from "m"` binds the
+// default export as `from`, and likewise for the others.
+func isImportBindingName(t lexer.TokenType) bool {
+	return t == lexer.IDENT || isContextualKeywordType(t)
 }
 
 // parseExportDeclaration parses various export statement forms:
@@ -11316,8 +14118,14 @@ func (p *Parser) parseExportDeclaration() Statement {
 
 	// Check for duplicate 'export' modifier (TS1030)
 	if p.curTokenIs(lexer.EXPORT) {
-		p.addError(p.curToken, "'export' modifier already seen.")
+		p.addGrammarErrorWithCode(p.curToken, "TS1030", "'export' modifier already seen.")
 		p.nextToken() // consume the duplicate export
+	}
+
+	// tsc parses `export using` / `export await using` and its checker
+	// rejects the modifier.
+	if p.tscDiagnostics && p.canRecover() && (p.curToken.Literal == "using" || p.curTokenIs(lexer.AWAIT)) && p.tscIsDeclaration() {
+		return p.parseModifiedUsing(exportToken)
 	}
 
 	// Check for type-only export: export type { ... } from "module" or export type * from "module"
@@ -11332,6 +14140,28 @@ func (p *Parser) parseExportDeclaration() Statement {
 		}
 		// If peek is not '{' or '*', this is a type alias declaration, so don't consume 'type'
 		// Let it fall through to the case statement which will handle lexer.TYPE
+	}
+
+	if p.curTokenIs(lexer.AS) && p.peekTokenIs(lexer.IDENT) && p.peekToken.Literal == "namespace" {
+		// export as namespace Lib; (a UMD global, declared by a declaration
+		// file for script use). It declares nothing a module sees.
+		p.nextToken() // 'namespace'
+		if !p.expectPeek(lexer.IDENT) {
+			return nil
+		}
+		name := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+		if p.peekTokenIs(lexer.SEMICOLON) {
+			p.nextToken()
+		}
+		return &EmptyStatement{Token: exportToken, UMDName: name}
+	}
+
+	if p.curTokenIs(lexer.IMPORT) && p.isImportEquals() {
+		// export import X = N.M; / export import x = require("m");
+		if decl := p.parseImportEqualsDeclaration(true); decl != nil {
+			return decl
+		}
+		return nil
 	}
 
 	switch p.curToken.Type {
@@ -11351,6 +14181,12 @@ func (p *Parser) parseExportDeclaration() Statement {
 		// export const x = 1; export function foo() {} export async function bar() {} export abstract class Foo {}
 		return p.parseExportNamedDeclarationWithDeclaration(exportToken)
 
+	case lexer.AT:
+		// export @dec class C {}
+		stmt := p.parseDecoratedExportedClass(exportToken, p.parseDecoratorList())
+		p.rescanPeekAsRegex()
+		return stmt
+
 	case lexer.ASSIGN:
 		// export = expr; (CommonJS module export assignment)
 		p.nextToken() // consume '='
@@ -11358,23 +14194,30 @@ func (p *Parser) parseExportDeclaration() Statement {
 			p.addError(exportToken, "Expression expected.")
 			return nil
 		}
-		// Parse the expression and return it as a statement so the checker can validate it
 		expr := p.parseExpression(LOWEST)
 		if p.peekTokenIs(lexer.SEMICOLON) {
 			p.nextToken()
 		}
 		if expr != nil {
-			return &ExpressionStatement{Token: exportToken, Expression: expr}
+			return &ExportAssignment{Token: exportToken, Expression: expr}
 		}
 		return nil
 
 	case lexer.IDENT:
 		if p.curToken.Literal == "declare" {
-			// export declare const x: number; — ambient declaration
-			return p.parseDeclareStatement()
+			// export declare const x: number; — an exported ambient declaration
+			decl := p.parseDeclareStatement()
+			if decl == nil {
+				return nil
+			}
+			if ns, ok := decl.(*NamespaceDeclaration); ok {
+				ns.IsExported = true
+			}
+			return &ExportNamedDeclaration{Token: exportToken, Declaration: decl}
 		}
-		// export namespace X { ... } — TypeScript namespace export
-		if p.curToken.Literal == "namespace" &&
+		// export namespace X { ... } — TypeScript namespace export (also the
+		// older `export module X { ... }` spelling)
+		if (p.curToken.Literal == "namespace" || p.curToken.Literal == "module") &&
 			(p.peekTokenIs(lexer.IDENT) || p.isKeywordThatCanBeIdentifier(p.peekToken.Type)) {
 			ns := p.parseNamespaceDeclaration(false)
 			if ns == nil {
@@ -11383,31 +14226,92 @@ func (p *Parser) parseExportDeclaration() Statement {
 			ns.IsExported = true
 			return &ExportNamedDeclaration{Token: exportToken, Declaration: ns}
 		}
+		if p.curToken.HasEscape {
+			// e.g. `export d\u0065fault 0`: an escaped keyword is just an identifier.
+			p.addError(p.curToken, "Keyword must not contain escaped characters")
+		} else if !p.exportStartsNothing(exportToken) {
+			p.addError(p.curToken, "SyntaxError: Unexpected token '"+p.curToken.Literal+"' after export")
+		}
 		return nil
 
 	default:
-		// Should not reach here due to expectPeek checks above
+		if !p.exportStartsNothing(exportToken) {
+			p.addError(p.curToken, "SyntaxError: Unexpected token '"+p.curToken.Literal+"' after export")
+		}
 		return nil
 	}
+}
+
+// exportStartsNothing handles an `export` that does not begin a declaration
+// (cur is the token after it): like tsc's statement list, report TS1128 at
+// the 'export' and skip just that token. It reports false when recovery is
+// not possible.
+func (p *Parser) exportStartsNothing(exportToken *lexer.Token) bool {
+	if !p.canRecover() || p.prevToken != exportToken {
+		return false
+	}
+	p.addErrorWithCode(exportToken, errors.TS1128, "Declaration or statement expected.")
+	return p.stepBackForMissing()
 }
 
 // parseExportDefaultDeclaration parses: export default expression;
 func (p *Parser) parseExportDefaultDeclaration(exportToken *lexer.Token) *ExportDefaultDeclaration {
 	stmt := &ExportDefaultDeclaration{Token: exportToken}
 
-	// Parse the default export expression
 	p.nextToken() // Move past 'default'
-	stmt.Declaration = p.parseExpression(LOWEST)
+
+	// export default abstract class C {}
+	if p.curTokenIs(lexer.ABSTRACT) && p.peekTokenIs(lexer.CLASS) && p.peekToken.Line == p.curToken.Line {
+		p.nextToken() // 'class'
+		p.abstractClassPending = true
+		cls, ok := p.prefixParseFns[lexer.CLASS]().(*ClassExpression)
+		if !ok || cls == nil {
+			return nil
+		}
+		cls.IsAbstract = true
+		stmt.Declaration = cls
+		stmt.IsDeclaration = true
+		if p.peekToken.Type == lexer.SEMICOLON {
+			p.nextToken()
+		}
+		return stmt
+	}
+
+	// `export default function ...` / `class ...` is a declaration: it ends at
+	// its closing brace, so `export default function() {}()` is not a call.
+	if p.curTokenIs(lexer.FUNCTION) || p.curTokenIs(lexer.CLASS) ||
+		(p.curTokenIs(lexer.ASYNC) && p.peekTokenIs(lexer.FUNCTION) && p.peekToken.Line == p.curToken.Line) {
+		stmt.Declaration = p.prefixParseFns[p.curToken.Type]()
+		if stmt.Declaration == nil {
+			return nil
+		}
+		stmt.IsDeclaration = true
+		if p.peekToken.Type == lexer.SEMICOLON {
+			p.nextToken()
+		}
+		return stmt
+	}
+
+	// Otherwise it is `export default AssignmentExpression ;`
+	stmt.Declaration = p.parseExpression(ARG_SEPARATOR)
 	if stmt.Declaration == nil {
 		return nil
 	}
-
-	// Optional semicolon
-	if p.peekToken.Type == lexer.SEMICOLON {
-		p.nextToken()
-	}
-
+	p.expectExportStatementEnd()
 	return stmt
+}
+
+// expectExportStatementEnd consumes an export statement's terminating
+// semicolon, reporting an error when none can be inserted automatically:
+// the next token must be ';', '}', EOF or start a new line.
+func (p *Parser) expectExportStatementEnd() {
+	switch {
+	case p.peekTokenIs(lexer.SEMICOLON):
+		p.nextToken()
+	case p.peekTokenIs(lexer.RBRACE), p.peekTokenIs(lexer.EOF), p.peekToken.Line > p.curToken.Line:
+	default:
+		p.addError(p.peekToken, "SyntaxError: Unexpected token '"+p.peekToken.Literal+"' after export declaration")
+	}
 }
 
 // parseExportAllDeclaration parses: export * from "module" or export * as name from "module" or export type * from "module"
@@ -11421,15 +14325,15 @@ func (p *Parser) parseExportAllDeclaration(exportToken *lexer.Token, isTypeOnly 
 		p.nextToken() // consume '*'
 		p.nextToken() // consume 'as'
 
-		// Accept identifier, string literal, or 'default' keyword
-		if p.curToken.Type == lexer.IDENT {
-			stmt.Exported = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-		} else if p.curToken.Type == lexer.STRING {
+		// Accept identifier, string literal, or any reserved word: per spec a
+		// ModuleExportName binding is either a StringLiteral or an
+		// IdentifierName, and IdentifierName explicitly includes reserved
+		// words (e.g. 'export * as class from ...' is valid).
+		if p.curToken.Type == lexer.STRING {
 			// Arbitrary module namespace names: export * as "name" from "module"
 			stmt.Exported = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
-		} else if p.curToken.Type == lexer.DEFAULT {
-			// export * as default from "module"
-			stmt.Exported = &Identifier{Token: p.curToken, Value: "default"}
+		} else if p.isIdentifierNameToken(p.curToken) {
+			stmt.Exported = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 		} else {
 			p.addError(p.curToken, "expected identifier, string literal, or 'default' after 'as' in export declaration")
 			return nil
@@ -11453,6 +14357,7 @@ func (p *Parser) parseExportAllDeclaration(exportToken *lexer.Token, isTypeOnly 
 
 	// Parse import attributes (import assertions): with { type: "json" }
 	if p.peekToken.Type == lexer.WITH {
+		stmt.AttributesToken = p.peekToken
 		p.nextToken() // consume source string
 		p.nextToken() // consume 'with'
 
@@ -11462,11 +14367,7 @@ func (p *Parser) parseExportAllDeclaration(exportToken *lexer.Token, isTypeOnly 
 		}
 	}
 
-	// Optional semicolon
-	if p.peekToken.Type == lexer.SEMICOLON {
-		p.nextToken()
-	}
-
+	p.expectExportStatementEnd()
 	return stmt
 }
 
@@ -11483,10 +14384,10 @@ func isExportSpecifierName(t lexer.TokenType) bool {
 		lexer.THROW, lexer.TRY, lexer.CATCH, lexer.FINALLY,
 		lexer.FUNCTION, lexer.CLASS, lexer.CONST, lexer.LET, lexer.VAR,
 		lexer.NEW, lexer.DELETE, lexer.TYPEOF, lexer.VOID, lexer.IN, lexer.INSTANCEOF,
-		lexer.THIS, lexer.SUPER, lexer.NULL, lexer.TRUE, lexer.FALSE,
+		lexer.THIS, lexer.SUPER, lexer.NULL, lexer.TRUE, lexer.FALSE, lexer.UNDEFINED,
 		lexer.IMPORT, lexer.EXPORT, lexer.EXTENDS, lexer.IMPLEMENTS,
 		lexer.STATIC, lexer.GET, lexer.SET, lexer.ASYNC, lexer.AWAIT, lexer.YIELD,
-		lexer.TYPE, lexer.INTERFACE, lexer.ENUM,
+		lexer.TYPE, lexer.INTERFACE, lexer.ENUM, lexer.SATISFIES,
 		lexer.PRIVATE, lexer.PROTECTED, lexer.PUBLIC, lexer.READONLY, lexer.ABSTRACT,
 		lexer.KEYOF, lexer.INFER, lexer.IS:
 		return true
@@ -11529,6 +14430,10 @@ func (p *Parser) parseExportNamedDeclarationWithSpecifiers(exportToken *lexer.To
 				Value: p.curToken.Literal,
 			}
 		}
+		if !p.parseExportFromAttributes(stmt) {
+			return nil
+		}
+		p.expectExportStatementEnd()
 		return stmt
 	}
 
@@ -11545,6 +14450,14 @@ func (p *Parser) parseExportNamedDeclarationWithSpecifiers(exportToken *lexer.To
 		if !isExportSpecifierName(p.curToken.Type) {
 			p.addError(p.curToken, "expected identifier or string in export specifier")
 			return nil
+		}
+		// An inline type modifier: `export { type T }`. `type` itself is the
+		// name when nothing (or only `as` and the alias) follows.
+		specTypeOnly := false
+		if p.curTokenIs(lexer.TYPE) && isExportSpecifierName(p.peekToken.Type) &&
+			(!p.peekTokenIs(lexer.AS) || isExportSpecifierName(p.lookAhead(1).Type)) {
+			specTypeOnly = true
+			p.nextToken()
 		}
 		local = p.parseExportSpecifierExpr()
 		exported = local // Default: same as local name
@@ -11563,9 +14476,10 @@ func (p *Parser) parseExportNamedDeclarationWithSpecifiers(exportToken *lexer.To
 		}
 
 		namedSpec := &ExportNamedSpecifier{
-			Token:    p.curToken,
-			Local:    local,
-			Exported: exported,
+			Token:      p.curToken,
+			Local:      local,
+			Exported:   exported,
+			IsTypeOnly: specTypeOnly,
 		}
 		specifiers = append(specifiers, namedSpec)
 
@@ -11594,6 +14508,10 @@ func (p *Parser) parseExportNamedDeclarationWithSpecifiers(exportToken *lexer.To
 					Value: p.curToken.Literal,
 				}
 			}
+			if !p.parseExportFromAttributes(stmt) {
+				return nil
+			}
+			p.expectExportStatementEnd()
 			return stmt
 		}
 
@@ -11626,26 +14544,35 @@ func (p *Parser) parseExportNamedDeclarationWithSpecifiers(exportToken *lexer.To
 		}
 	}
 
-	// Optional semicolon
-	if p.peekToken.Type == lexer.SEMICOLON {
-		p.nextToken()
+	if !p.parseExportFromAttributes(stmt) {
+		return nil
 	}
-
+	p.expectExportStatementEnd()
 	return stmt
 }
 
 // parseExportNamedDeclarationWithDeclaration parses: export const x = 1; export function foo() {}
-func (p *Parser) parseExportNamedDeclarationWithDeclaration(exportToken *lexer.Token) *ExportNamedDeclaration {
-	stmt := &ExportNamedDeclaration{Token: exportToken}
-
+func (p *Parser) parseExportNamedDeclarationWithDeclaration(exportToken *lexer.Token) Statement {
 	// Parse the declaration statement
 	declaration := p.parseStatement()
 	if declaration == nil {
 		return nil
 	}
 
-	stmt.Declaration = declaration
-	return stmt
+	// `export let a = 1, {b} = obj` desugars to several declaration statements
+	// (see DeclarationGroup); each is exported in its own right, and the group
+	// is spliced back into the enclosing statement list by
+	// appendFlatteningGroups - export only ever appears in a statement list.
+	if group, ok := declaration.(*DeclarationGroup); ok {
+		exported := &DeclarationGroup{Token: group.Token}
+		for _, d := range group.Declarations {
+			exported.Declarations = append(exported.Declarations,
+				&ExportNamedDeclaration{Token: exportToken, Declaration: d})
+		}
+		return exported
+	}
+
+	return &ExportNamedDeclaration{Token: exportToken, Declaration: declaration}
 }
 
 // parseLeadingPipeUnionType handles union types that start with | like:
@@ -11697,8 +14624,8 @@ func (p *Parser) parseEnumMemberTypeExpression(left Expression) Expression {
 	}
 
 	switch left.(type) {
-	case *Identifier, *MemberExpression:
-		// OK — simple name or already-chained qualified name
+	case *Identifier, *MemberExpression, *ImportTypeExpression:
+		// OK — simple name, already-chained qualified name, or import("x")
 	default:
 		p.addError(p.curToken, "enum member type access requires identifier before '.'")
 		return nil
@@ -11707,7 +14634,9 @@ func (p *Parser) parseEnumMemberTypeExpression(left Expression) Expression {
 	dotToken := p.curToken
 	p.nextToken()
 
-	if !p.curTokenIs(lexer.IDENT) {
+	// The right side of a qualified name is an IdentifierName, so keywords
+	// are fine there: z.infer<T>, ts.default, N.type.
+	if !p.isIdentifierNameToken(p.curToken) {
 		p.addError(p.curToken, fmt.Sprintf("expected member name after '.', got %s", p.curToken.Type))
 		return nil
 	}
@@ -11723,12 +14652,28 @@ func (p *Parser) parseEnumMemberTypeExpression(left Expression) Expression {
 		Property: memberName,
 	}
 
-	debugPrint("parseEnumMemberTypeExpression: created %s.%s", left.String(), memberName.Value)
+	if debugParser {
+		debugPrint("parseEnumMemberTypeExpression: created %s.%s", left.String(), memberName.Value)
+	}
+	// Qualified generic reference: N.C<T>
+	if p.peekTokenIs(lexer.LT) && p.peekToken.Line == p.curToken.Line {
+		if g, ok := p.tryParseGenericTypeRef(memberName).(*GenericTypeRef); ok {
+			g.Qualifier = left
+			return g
+		}
+	}
 	return memberExpr
 }
 
 // parseObjectTypeBracketProperty parses both index signatures and computed property names in object types
 func (p *Parser) parseObjectTypeBracketProperty() *ObjectTypeProperty {
+	if p.tscDiagnostics && p.canRecover() && p.isUnambiguouslyIndexSignature() {
+		key, keyType, valueType, ok := p.parseIndexSignatureTsc()
+		if !ok {
+			return nil
+		}
+		return &ObjectTypeProperty{IsIndexSignature: true, KeyName: key, KeyType: keyType, ValueType: valueType}
+	}
 	// We're currently at '[', move to the content
 	p.nextToken()
 
@@ -11875,8 +14820,10 @@ func (p *Parser) isGetterMethod() bool {
 		return false
 	}
 	// get identifier(...) or get [computed](...) or get keywordAsIdentifier(...) - this is a getter method
+	// tsc parses a private name here and its checker rejects it (TS18016).
 	return p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.STRING) || p.peekTokenIs(lexer.NUMBER) ||
 		p.peekTokenIs(lexer.BIGINT) || p.peekTokenIs(lexer.LBRACKET) ||
+		(p.tscDiagnostics && p.peekTokenIs(lexer.PRIVATE_IDENT)) ||
 		p.isKeywordThatCanBeIdentifier(p.peekToken.Type)
 }
 
@@ -11890,7 +14837,120 @@ func (p *Parser) isSetterMethod() bool {
 		return false
 	}
 	// set identifier(...) or set [computed](...) or set keywordAsIdentifier(...) - this is a setter method
+	// tsc parses a private name here and its checker rejects it (TS18016).
 	return p.peekTokenIs(lexer.IDENT) || p.peekTokenIs(lexer.STRING) || p.peekTokenIs(lexer.NUMBER) ||
 		p.peekTokenIs(lexer.BIGINT) || p.peekTokenIs(lexer.LBRACKET) ||
+		(p.tscDiagnostics && p.peekTokenIs(lexer.PRIVATE_IDENT)) ||
 		p.isKeywordThatCanBeIdentifier(p.peekToken.Type)
+}
+
+// leftmostOperand follows member, index, call and tag chains down to the
+// expression the chain starts from.
+func leftmostOperand(e Expression) Expression {
+	for {
+		switch n := e.(type) {
+		case *MemberExpression:
+			e = n.Object
+		case *IndexExpression:
+			e = n.Left
+		case *CallExpression:
+			e = n.Function
+		case *TaggedTemplateExpression:
+			e = n.Tag
+		default:
+			return e
+		}
+	}
+}
+
+func isImportCall(e Expression) bool {
+	switch e.(type) {
+	case *DynamicImportExpression, *DeferredImportExpression:
+		return true
+	}
+	return false
+}
+
+// safeFinishBinding runs the declaration binder; on a partial AST (parse
+// errors) it must never take the parse down with it.
+func (p *Parser) safeFinishBinding(program *Program) {
+	defer func() { _ = recover() }()
+	p.finishBinding(program)
+}
+
+// assignmentTokens are the assignment operators.
+var assignmentTokens = map[lexer.TokenType]bool{
+	lexer.ASSIGN: true, lexer.PLUS_ASSIGN: true, lexer.MINUS_ASSIGN: true, lexer.ASTERISK_ASSIGN: true,
+	lexer.SLASH_ASSIGN: true, lexer.REMAINDER_ASSIGN: true, lexer.EXPONENT_ASSIGN: true,
+	lexer.BITWISE_AND_ASSIGN: true, lexer.BITWISE_OR_ASSIGN: true, lexer.BITWISE_XOR_ASSIGN: true,
+	lexer.LEFT_SHIFT_ASSIGN: true, lexer.RIGHT_SHIFT_ASSIGN: true, lexer.UNSIGNED_RIGHT_SHIFT_ASSIGN: true,
+	lexer.LOGICAL_AND_ASSIGN: true, lexer.LOGICAL_OR_ASSIGN: true, lexer.COALESCE_ASSIGN: true,
+}
+
+// tscIsLeftHandSide is false for the expressions tsc's isLeftHandSideExpression
+// rejects that an assignment could otherwise follow here: unparenthesized
+// binary, unary, update, await and yield expressions.
+func tscIsLeftHandSide(e Expression) bool {
+	switch n := e.(type) {
+	case *InfixExpression:
+		return n.Parenthesized
+	case *PrefixExpression:
+		return n.Parenthesized
+	case *TypeofExpression:
+		return n.Parenthesized
+	case *UpdateExpression, *AwaitExpression, *YieldExpression:
+		return false
+	}
+	return true
+}
+
+// numericMemberName is the member name a numeric literal key denotes (cur is
+// the NUMBER token): its value's ECMAScript ToString, as tsc names the
+// property, so `1.0`, `1.` and `0x1` all name "1". The token keeps the
+// source position.
+func (p *Parser) numericMemberName() *Identifier {
+	tok := p.curToken
+	name := tok.Literal
+	if lit, ok := p.parseNumberLiteral().(*NumberLiteral); ok && lit != nil {
+		name = jsNumberString(lit.Value)
+	}
+	return &Identifier{Token: tok, Value: name}
+}
+
+// jsNumberString is ECMAScript Number::toString for a finite or infinite
+// float64.
+func jsNumberString(f float64) string {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	case f == 0:
+		return "0"
+	}
+	if a := math.Abs(f); a < 1e-6 || a >= 1e21 {
+		s := strconv.FormatFloat(f, 'e', -1, 64)
+		mant, exp, _ := strings.Cut(s, "e")
+		sign := exp[:1]
+		digits := strings.TrimLeft(exp[1:], "0")
+		return mant + "e" + sign + digits
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64)
+}
+
+// isIdentifierLike reports whether s is spelled like an identifier (or a
+// keyword), as a member name may be.
+func isIdentifierLike(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if r == '_' || r == '$' || unicode.IsLetter(r) || i > 0 && unicode.IsDigit(r) {
+			continue
+		}
+		return false
+	}
+	return true
 }

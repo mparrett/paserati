@@ -2,24 +2,52 @@ package checker
 
 import (
 	"fmt"
+	"github.com/nooga/paserati/pkg/errors"
+	"slices"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/types"
 )
 
 func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
+	if c.jsCtorActive != nil && c.jsCtorThisAssignment(node) {
+		return
+	}
+	expando, expandoName := c.expandoAssignmentTarget(node)
+	if expando != nil {
+		// The property exists from its first assignment on; its type is
+		// filled in below from the assigned value.
+		if _, has := expando.Props()[expandoName]; !has {
+			setExpandoProperty(expando, expandoName, types.Any)
+		}
+	}
+
 	// Visit LHS (Identifier, IndexExpr, MemberExpr)
 	c.visit(node.Left)
+	if m, ok := node.Left.(*parser.MemberExpression); ok && m.Property != nil {
+		if objT := m.Object.GetComputedType(); objT != nil {
+			c.validateMemberWrite(objT, c.extractPropertyName(m.Property), m.Property)
+		}
+	}
 	lhsType := node.Left.GetComputedType()
 	if lhsType == nil {
 		lhsType = types.Any
 	} // Handle nil from error
 
-	// Visit RHS value with contextual typing if applicable
-	if arrayLit, isArrayLit := node.Value.(*parser.ArrayLiteral); isArrayLit {
-		// For array literals, provide contextual typing from the LHS
-		contextualType := &ContextualType{ExpectedType: lhsType}
-		c.checkArrayLiteralWithContext(arrayLit, contextualType)
+	// Visit RHS value with contextual typing from the LHS. A narrowed variable
+	// (`if (!b) { b = ... }`) is typed by its declared type, not the narrowed one.
+	contextType := lhsType
+	if identLHS, isIdent := node.Left.(*parser.Identifier); isIdent && node.Operator == "=" {
+		if declared := c.env.ResolveDeclaredType(identLHS.Value); declared != nil {
+			contextType = declared
+		}
+	}
+	if expando != nil {
+		contextType = nil
+	}
+	if contextType != nil {
+		c.visitWithContext(node.Value, &ContextualType{ExpectedType: contextType})
 	} else {
 		c.visit(node.Value)
 	}
@@ -27,43 +55,30 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 	if rhsType == nil {
 		rhsType = types.Any
 	} // Handle nil from error
+	if expando != nil {
+		widened := c.rel.DeeplyWidenType(rhsType)
+		if prev := expando.Props()[expandoName]; prev != nil && prev != types.Any {
+			widened = types.NewUnionType(prev, widened)
+		}
+		setExpandoProperty(expando, expandoName, widened)
+		node.SetComputedType(rhsType)
+		return
+	}
 
 	// Widen types for operator checks
-	widenedLhsType := types.GetWidenedType(lhsType) // Needed for operator checks AND assignability target
-	widenedRhsType := types.GetWidenedType(rhsType)
-	isAnyLhs := widenedLhsType == types.Any
-	isAnyRhs := widenedRhsType == types.Any
+	widenedLhsType := c.rel.GetWidenedType(lhsType) // Needed for operator checks AND assignability target
 
 	// Operator-Specific Pre-Checks
 	validOperands := true
+	assignedType := rhsType // what the operation hands to the target
 	switch node.Operator {
-	// Arithmetic Compound Assignments (Check if LHS/RHS are numeric)
-	case "+=", "-=", "*=", "/=", "%=", "**=":
-		if !isAnyLhs && widenedLhsType != types.Number {
-			// Exception: Allow string += any
-			if !(node.Operator == "+=" && widenedLhsType == types.String) {
-				c.addError(node.Left, fmt.Sprintf("operator '%s' requires LHS operand of type 'number' or 'any', got '%s'", node.Operator, widenedLhsType.String()))
-				validOperands = false
-			}
-		}
-		if !isAnyRhs && widenedRhsType != types.Number {
-			// Exception: Allow string += any or number += string
-			if !(node.Operator == "+=" && (widenedLhsType == types.String || widenedRhsType == types.String || isAnyRhs)) { // Adjusted check for RHS in +=
-				c.addError(node.Value, fmt.Sprintf("operator '%s' requires RHS operand of type 'number', 'string' (if LHS is string), or 'any', got '%s'", node.Operator, widenedRhsType.String()))
-				validOperands = false
-			}
-		}
-		// Note: += specifically allows string concatenation, checks adjusted slightly.
-
-	// Bitwise/Shift Compound Assignments (Require numeric operands)
-	case "&=", "|=", "^=", "<<=", ">>=", ">>>=":
-		if !isAnyLhs && widenedLhsType != types.Number {
-			c.addError(node.Left, fmt.Sprintf("operator '%s' requires LHS operand of type 'number' or 'any', got '%s'", node.Operator, widenedLhsType.String()))
-			validOperands = false
-		}
-		if !isAnyRhs && widenedRhsType != types.Number {
-			c.addError(node.Value, fmt.Sprintf("operator '%s' requires RHS operand of type 'number' or 'any', got '%s'", node.Operator, widenedRhsType.String()))
-			validOperands = false
+	// Arithmetic, bitwise and shift compound assignments: TypeScript checks the
+	// operator on the two operands and assigns the operation's result.
+	case "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>=":
+		var resultType types.Type
+		resultType, validOperands = c.compoundAssignmentResult(node, lhsType, rhsType)
+		if validOperands {
+			assignedType = resultType
 		}
 
 	// Logical/Coalesce Compound Assignments (No extra numeric checks needed)
@@ -79,25 +94,43 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 		validOperands = false
 	}
 
+	// checkAssignmentOperator: the target must be a variable or property
+	// access, and a name that is not a variable is an error of its own.
+	// tsc only gets here for compound arithmetic when both operands were ok.
+	if c.checkAssignmentTargetName(node.Left) {
+		validOperands = false
+	} else if validOperands && !c.checkReferenceExpression(node.Left,
+		errors.TS2364, "The left-hand side of an assignment expression must be a variable or a property access.",
+		errors.TS2779, "The left-hand side of an assignment expression may not be an optional property access.") {
+		validOperands = false
+	}
+
 	// --- Check LHS const status ---
 	// ... (keep existing const check) ...
 	if identLHS, ok := node.Left.(*parser.Identifier); ok {
 		_, isConst, found := c.env.Resolve(identLHS.Value)
 		if found && isConst {
-			c.addError(node.Left, fmt.Sprintf("cannot assign to constant variable '%s'", identLHS.Value))
-			// Still proceed to check assignability for more errors
+			c.addErrorWithCode(node.Left, errors.TS2588, fmt.Sprintf("Cannot assign to '%s' because it is a constant.", identLHS.Value))
+			// tsc types the target as an error type: nothing more is reported.
+			validOperands = false
 		}
 	}
 
 	// --- Check LHS readonly status ---
-	if memberLHS, ok := node.Left.(*parser.MemberExpression); ok {
-		c.checkReadonlyPropertyAssignment(memberLHS)
+	// A write to a read-only target is reported as that alone, as tsc does.
+	if c.checkReadonlyAssignmentTarget(node.Left) {
+		validOperands = false
 	}
 
 	// --- Final Assignability Check ---
 	if validOperands {
 		// <<< USE WIDENED LHS TYPE AS TARGET for assignability check >>>
 		targetType := widenedLhsType
+		if _, isTP := lhsType.(*types.TypeParameterType); isTP {
+			// A target of type T takes only what is assignable to T, not
+			// to its constraint (`this.t = u` with U extends Foo is an error).
+			targetType = lhsType
+		}
 		// For simple identifiers, if a declared type exists, we should respect that *exact* type
 		// instead of widening it for the target check.
 		if identLHS, isIdent := node.Left.(*parser.Identifier); isIdent {
@@ -110,7 +143,27 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 				// This preserves stricter checking for annotated variables.
 				if _, isLiteral := resolvedType.(*types.LiteralType); !isLiteral {
 					targetType = resolvedType
+				} else if declared := c.env.ResolveDeclaredType(identLHS.Value); declared != nil {
+					// A literal here may be a narrowing; the declared type is
+					// the target (`let k: "a"` accepts only "a").
+					targetType = declared
 				}
+			}
+		}
+
+		// A readonly member (writable only in its class's constructor) keeps
+		// its literal type: `readonly n = 1` accepts only 1.
+		if memberLHS, isMember := node.Left.(*parser.MemberExpression); isMember && memberLHS.Property != nil {
+			if objT := memberLHS.Object.GetComputedType(); objT != nil && c.isReadonlyProperty(objT, c.extractPropertyName(memberLHS.Property), 0) {
+				targetType = lhsType
+			}
+		}
+
+		// An element access without a narrowing keeps its declared type,
+		// literal or not (`[n: number]: 42` accepts only 42).
+		if indexLHS, isIndex := node.Left.(*parser.IndexExpression); isIndex {
+			if key := expressionToNarrowingKey(indexLHS); key == "" || c.resolveMemberExpressionOriginalType(key) == nil {
+				targetType = lhsType
 			}
 		}
 
@@ -130,7 +183,15 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 			}
 		}
 
-		if !types.IsAssignable(rhsType, targetType) { // <<< Use targetType (usually widened LHS)
+		// A property declared `Required<T>`/`Partial<T>` is still a mapped type here.
+		targetType = c.expandIfMappedType(targetType)
+
+		excessReported := false
+		if node.Operator == "=" && c.rel.IsAssignable(assignedType, targetType) && c.findExcessProperty(node.Value, targetType) != nil {
+			c.reportNotAssignable(node.Left, node.Value, assignedType, targetType, headAssign)
+			excessReported = true
+		}
+		if !excessReported && !c.rel.IsAssignable(assignedType, targetType) { // <<< Use targetType (usually widened LHS)
 			// If the resolved type rejected the RHS, check if we're in a narrowing scope
 			// where the declared type is wider and would accept the assignment.
 			// This handles: if (x === null) { x = "default"; } where x: string | null
@@ -139,7 +200,7 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 			if identLHS, isIdent := node.Left.(*parser.Identifier); isIdent {
 				declaredType := c.env.ResolveDeclaredType(identLHS.Value)
 				if declaredType != nil && declaredType != targetType {
-					if types.IsAssignable(rhsType, declaredType) {
+					if c.rel.IsAssignable(assignedType, declaredType) {
 						allowAssignment = true
 					}
 				}
@@ -147,22 +208,14 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 
 			// Special case for ??=
 			if !allowAssignment && node.Operator == "??=" && (lhsType == types.Null || lhsType == types.Undefined) {
-				if types.IsAssignable(rhsType, widenedLhsType) {
+				if c.rel.IsAssignable(assignedType, widenedLhsType) {
 					allowAssignment = true
 				}
 			}
 
 			if !allowAssignment {
-				leftDesc := "location"
-				if ident, ok := node.Left.(*parser.Identifier); ok {
-					leftDesc = fmt.Sprintf("variable '%s'", ident.Value)
-				} else if _, ok := node.Left.(*parser.MemberExpression); ok {
-					leftDesc = "property"
-				} else if _, ok := node.Left.(*parser.IndexExpression); ok {
-					leftDesc = "element"
-				}
 				// Report error comparing RHS to the potentially stricter targetType
-				c.addError(node.Value, fmt.Sprintf("type '%s' is not assignable to %s of type '%s'", rhsType.String(), leftDesc, targetType.String()))
+				c.reportNotAssignable(node.Left, node.Value, assignedType, targetType, headAssign)
 			}
 		}
 	}
@@ -176,12 +229,29 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 		if identLHS, ok := node.Left.(*parser.Identifier); ok {
 			if rhsType != nil && rhsType != types.Any {
 				_, isConst, found := c.env.Resolve(identLHS.Value)
+				// A rejected assignment leaves the declared type in place.
+				if declared := c.env.ResolveDeclaredType(identLHS.Value); declared != nil && !c.rel.IsAssignable(c.rel.GetWidenedType(rhsType), declared) {
+					found = false
+				} else if declared == types.Any || declared == types.Unknown {
+					// A declared any (or unknown) is never narrowed by assignment.
+					found = false
+				}
 				if found && !isConst {
 					// Update the type in the nearest defining scope to the widened RHS type
-					widenedRhs := types.GetWidenedType(rhsType)
+					widenedRhs := c.assignedWidened(rhsType)
+					// The declared union reduced to what the value can be
+					// (`r.D = {}` leaves the object member, not `{}`).
+					if declared := c.env.ResolveDeclaredType(identLHS.Value); declared != nil {
+						if reduced := c.assignmentReducedType(declared, widenedRhs); reduced != nil {
+							widenedRhs = reduced
+						}
+					}
 					c.env.UpdateInChain(identLHS.Value, widenedRhs)
-					debugPrintf("// [Checker Assignment] Updated '%s' type to '%s' after assignment\n",
-						identLHS.Value, widenedRhs.String())
+					c.dropMemberNarrowings(identLHS.Value)
+					if checkerDebug {
+						debugPrintf("// [Checker Assignment] Updated '%s' type to '%s' after assignment\n",
+							identLHS.Value, widenedRhs.String())
+					}
 				}
 			}
 		}
@@ -192,8 +262,44 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 			if rhsType != nil {
 				key := expressionToNarrowingKey(memberLHS)
 				if key != "" {
-					widenedRhs := types.GetWidenedType(rhsType)
-					c.updateNarrowingInChain(key, widenedRhs)
+					widenedRhs := c.assignedWidened(rhsType)
+					if c.hasNarrowingInChain(key) {
+						if declared := c.resolveMemberExpressionOriginalType(key); declared != nil {
+							if reduced := c.assignmentReducedType(declared, widenedRhs); reduced != nil {
+								widenedRhs = reduced
+							}
+						}
+						c.updateNarrowingInChain(key, widenedRhs)
+					} else if narrowed := c.assignmentReducedType(memberLHS.GetComputedType(), widenedRhs); narrowed != nil {
+						// `st.n = (st.n || 0) + 1` leaves st.n a number (#635).
+						c.env.narrowings[key] = narrowed
+					}
+				}
+			}
+		}
+	}
+
+	// `x ??= v` leaves x non-nullish: its old value when that was non-nullish,
+	// else v.
+	if (node.Operator == "??=" || node.Operator == "||=") && validOperands && rhsType != nil && lhsType != nil {
+		kept := types.RemoveNullishTypes(lhsType)
+		if node.Operator == "||=" {
+			kept = types.RemoveNullishTypes(kept)
+		}
+		if kept != nil && kept != types.Never && kept != types.Any && rhsType != types.Any {
+			joined := types.NewUnionType(kept, c.rel.GetWidenedType(rhsType))
+			if ident, ok := node.Left.(*parser.Identifier); ok {
+				if _, isConst, found := c.env.Resolve(ident.Value); found && !isConst {
+					c.env.UpdateInChain(ident.Value, joined)
+					c.dropMemberNarrowings(ident.Value)
+				}
+			} else if member, ok := node.Left.(*parser.MemberExpression); ok {
+				if key := expressionToNarrowingKey(member); key != "" {
+					if c.hasNarrowingInChain(key) {
+						c.updateNarrowingInChain(key, joined)
+					} else {
+						c.env.narrowings[key] = joined
+					}
 				}
 			}
 		}
@@ -201,37 +307,16 @@ func (c *Checker) checkAssignmentExpression(node *parser.AssignmentExpression) {
 
 	// Set computed type for the overall assignment expression (evaluates to RHS value)
 	node.SetComputedType(rhsType)
-}
-
-// checkReadonlyPropertyAssignment checks if a property assignment violates readonly constraints
-func (c *Checker) checkReadonlyPropertyAssignment(memberExpr *parser.MemberExpression) {
-	// Get the object type
-	objectType := memberExpr.Object.GetComputedType()
-	if objectType == nil {
-		return // Can't check readonly if we don't know the object type
-	}
-
-	// Get the property name
-	if memberExpr.Property == nil {
-		return // No property to check
-	}
-	propertyName := c.extractPropertyName(memberExpr.Property)
-
-	// Check if the object type has this property and if it's readonly
-	if objType, ok := objectType.(*types.ObjectType); ok {
-		if propType, exists := objType.Properties[propertyName]; exists {
-			if types.IsReadonlyType(propType) {
-				// In TypeScript, readonly properties can be assigned in constructors
-				// Check if we're in a constructor context and assigning to 'this'
-				if c.currentClassContext != nil &&
-					c.currentClassContext.ContextType == types.AccessContextConstructor &&
-					c.isThisExpression(memberExpr.Object) {
-					// Allow readonly assignment in constructor when assigning to 'this'
-					return
-				}
-
-				c.addError(memberExpr, fmt.Sprintf("cannot assign to readonly property '%s'", propertyName))
+	switch node.Operator {
+	case "&&=", "||=", "??=":
+		// A logical assignment evaluates like the logical operator: the
+		// retained part of the old value or the assigned value.
+		if lhsType != nil && rhsType != nil {
+			if isEmptyArrayLiteral(node.Value) {
+				// A bare `[]` is tsc's `never[]` (see the logical operators).
+				rhsType = &types.ArrayType{ElementType: types.Never}
 			}
+			node.SetComputedType(c.logicalOperatorResultType(strings.TrimSuffix(node.Operator, "="), lhsType, rhsType))
 		}
 	}
 }
@@ -244,6 +329,9 @@ func (c *Checker) isThisExpression(expr parser.Expression) bool {
 
 // checkArrayDestructuringAssignment handles array destructuring assignments like [a, b, c] = expr
 func (c *Checker) checkArrayDestructuringAssignment(node *parser.ArrayDestructuringAssignment) {
+	saved := c.inDestructuringAssignment
+	c.inDestructuringAssignment = true
+	defer func() { c.inDestructuringAssignment = saved }()
 	// 1. Check RHS expression
 	c.visit(node.Value)
 	rhsType := node.Value.GetComputedType()
@@ -252,7 +340,13 @@ func (c *Checker) checkArrayDestructuringAssignment(node *parser.ArrayDestructur
 	}
 
 	// 2. Validate that RHS is array-like type
-	widenedRhsType := types.GetWidenedType(rhsType)
+	widenedRhsType := c.rel.GetWidenedType(rhsType)
+	if lit, ok := node.Value.(*parser.ArrayLiteral); ok {
+		// An array literal destructured in place is a tuple of its elements.
+		if tuple := c.arrayLiteralTuple(lit); tuple != nil {
+			widenedRhsType = tuple
+		}
+	}
 	var elementType types.Type
 
 	if arrayType, ok := widenedRhsType.(*types.ArrayType); ok {
@@ -265,9 +359,11 @@ func (c *Checker) checkArrayDestructuringAssignment(node *parser.ArrayDestructur
 	} else if widenedRhsType == types.Any {
 		// Allow destructuring of 'any' type
 		elementType = types.Any
+	} else if c.isGeneratorType(widenedRhsType) || c.isSpreadableIterableType(widenedRhsType) {
+		elementType = c.getSpreadElementType(widenedRhsType)
 	} else {
 		// RHS is not array-like
-		c.addError(node.Value, fmt.Sprintf("type '%s' is not array-like and cannot be destructured", rhsType.String()))
+		c.reportNotIterable(node.Value, rhsType)
 		elementType = types.Any // Continue with Any to avoid cascading errors
 	}
 
@@ -304,8 +400,11 @@ func (c *Checker) checkArrayDestructuringWithTuple(node *parser.ArrayDestructuri
 
 		var targetType types.Type
 		if element.IsRest {
-			// Rest element gets an array of remaining tuple elements
-			if i < len(tupleType.ElementTypes) {
+			// Rest element gets the remaining tuple elements
+			if tupleType.RestElementType == nil && !slices.Contains(tupleType.OptionalElements, true) {
+				remaining := tupleType.ElementTypes[min(i, len(tupleType.ElementTypes)):]
+				targetType = &types.TupleType{ElementTypes: append([]types.Type(nil), remaining...)}
+			} else if i < len(tupleType.ElementTypes) {
 				// Create an array type with union of remaining elements
 				remainingTypes := tupleType.ElementTypes[i:]
 				if len(remainingTypes) == 0 {
@@ -342,9 +441,19 @@ func (c *Checker) checkArrayDestructuringWithTuple(node *parser.ArrayDestructuri
 			}
 
 			// Check that default value is assignable to expected element type
+			if declared := c.declaredAssignmentTarget(element.Target); declared != nil {
+				// `[x = d] = src` assigns d to x (tsc checks the default as
+				// `x = d`): it must fit x's declared type, and x then holds
+				// the element or the default.
+				if !c.rel.IsAssignable(defaultType, declared) {
+					c.addErrorWithCode(element.Default, errors.TS2322, fmt.Sprintf("Type '%s' is not assignable to type '%s'.", defaultType.String(), declared.String()))
+				}
+				c.checkDestructuringTarget(element.Target, defaultAssignedType(targetType, defaultType), i)
+				continue
+			}
 			if targetType != types.Undefined && targetType != types.Any {
-				if !types.IsAssignable(defaultType, targetType) {
-					c.addError(element.Default, fmt.Sprintf("default value type '%s' is not assignable to expected element type '%s'", defaultType.String(), targetType.String()))
+				if !c.rel.IsAssignable(defaultType, targetType) {
+					c.addErrorWithCode(element.Default, errors.TS2322, fmt.Sprintf("Type '%s' is not assignable to type '%s'.", defaultType.String(), targetType.String()))
 				}
 			}
 
@@ -369,6 +478,9 @@ func (c *Checker) checkArrayDestructuringWithTuple(node *parser.ArrayDestructuri
 
 // checkObjectDestructuringAssignment handles object destructuring assignments like {a, b} = expr
 func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestructuringAssignment) {
+	saved := c.inDestructuringAssignment
+	c.inDestructuringAssignment = true
+	defer func() { c.inDestructuringAssignment = saved }()
 	// 1. Check RHS expression
 	c.visit(node.Value)
 	rhsType := node.Value.GetComputedType()
@@ -376,8 +488,11 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 		rhsType = types.Any
 	}
 
+	c.checkDestructuringExcess(node.Properties, node.RestProperty != nil, node.Value)
+	rhsType = c.destructurableObject(rhsType)
+
 	// 2. Widen the RHS type for compatibility checking
-	widenedRhsType := types.GetWidenedType(rhsType)
+	widenedRhsType := c.rel.GetWidenedType(rhsType)
 
 	// 3. Validate that RHS is object-like (has properties)
 	if widenedRhsType != types.Any {
@@ -386,7 +501,7 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 			// Valid: object type with known properties (includes interfaces)
 		default:
 			// For Phase 2, we require object types or Any
-			c.addError(node.Value, fmt.Sprintf("object destructuring requires RHS to be object-like, got '%s'", rhsType.String()))
+			c.reportBadObjectDestructure(node.Value, rhsType)
 			return
 		}
 	}
@@ -414,7 +529,7 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 				if foundPropType, exists := c.resolveObjectMemberForDestructuring(rhsType, propName); exists {
 					propType = foundPropType
 				} else if prop.Default == nil {
-					c.addError(prop.Key, fmt.Sprintf("property '%s' does not exist on type %s", propName, rhsType.String()))
+					c.addErrorWithCode(prop.Key, errors.TS2339, fmt.Sprintf("Property '%s' does not exist on type '%s'.", propName, rhsType.String()))
 				} else {
 					// Property doesn't exist on object - will be undefined at runtime
 					propType = types.Undefined
@@ -433,9 +548,16 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 			}
 
 			// Check that default value is assignable to expected property type
+			if declared := c.declaredAssignmentTarget(prop.Target); declared != nil {
+				if !c.rel.IsAssignable(defaultType, declared) {
+					c.addErrorWithCode(prop.Default, errors.TS2322, fmt.Sprintf("Type '%s' is not assignable to type '%s'.", defaultType.String(), declared.String()))
+				}
+				c.checkDestructuringTargetForProperty(prop.Target, defaultAssignedType(propType, defaultType), propName)
+				continue
+			}
 			if propType != types.Undefined && propType != types.Any {
-				if !types.IsAssignable(defaultType, propType) {
-					c.addError(prop.Default, fmt.Sprintf("default value type '%s' is not assignable to expected property type '%s'", defaultType.String(), propType.String()))
+				if !c.rel.IsAssignable(defaultType, propType) {
+					c.addErrorWithCode(prop.Default, errors.TS2322, fmt.Sprintf("Type '%s' is not assignable to type '%s'.", defaultType.String(), propType.String()))
 				}
 			}
 
@@ -474,7 +596,7 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 
 			// Build remaining properties map
 			remainingProps := make(map[string]types.Type)
-			for propName, propType := range objType.Properties {
+			for propName, propType := range objType.Props() {
 				if _, wasExtracted := extractedProps[propName]; !wasExtracted {
 					remainingProps[propName] = propType
 				}
@@ -487,13 +609,333 @@ func (c *Checker) checkObjectDestructuringAssignment(node *parser.ObjectDestruct
 			restType = &types.ObjectType{Properties: make(map[string]types.Type)}
 		}
 
-		// Set type for rest property target
-		if identTarget, ok := node.RestProperty.Target.(*parser.Identifier); ok {
-			identTarget.SetComputedType(restType)
-			c.env.Update(identTarget.Value, restType)
+		// The remaining properties are assigned to the rest target, which
+		// keeps its declared type.
+		switch target := node.RestProperty.Target.(type) {
+		case *parser.Identifier:
+			c.checkIdentifierTarget(target, restType)
+		case *parser.MemberExpression, *parser.IndexExpression:
+			c.visit(target)
 		}
 	}
 
 	// Set computed type for the overall expression (evaluates to RHS value)
 	node.SetComputedType(rhsType)
+}
+
+// assignmentReducedType is the declared union narrowed by an assignment: the
+// members the assigned type can be. It returns nil when nothing narrows.
+// assignedWidened widens an assigned literal for assignment narrowing. A
+// type parameter stays itself: GetWidenedType's step to its constraint is
+// for arithmetic, and `v = r` of `let v: R | symbol` narrows v to R.
+func (c *Checker) assignedWidened(t types.Type) types.Type {
+	if _, isParam := t.(*types.TypeParameterType); isParam {
+		return t
+	}
+	return c.rel.GetWidenedType(t)
+}
+
+func (c *Checker) assignmentReducedType(declared, assigned types.Type) types.Type {
+	union, ok := declared.(*types.UnionType)
+	if !ok || assigned == nil || assigned == types.Any {
+		return nil
+	}
+	assignedMembers := []types.Type{assigned}
+	if au, ok := assigned.(*types.UnionType); ok {
+		assignedMembers = au.Types
+	}
+	var kept []types.Type
+	for _, m := range union.Types {
+		for _, a := range assignedMembers {
+			// A lib interface Paserati does not model (IteratorResult<T>)
+			// is an object type: it narrows to the declared object members,
+			// never to null, undefined or a primitive.
+			if ref, ok := a.(*types.GenericTypeAliasForwardReference); ok && c.instantiateAliasReference(ref) == nil {
+				if !isPrimitiveLike(m) {
+					kept = append(kept, m)
+					break
+				}
+				continue
+			}
+			if c.rel.IsAssignable(a, m) {
+				kept = append(kept, m)
+				break
+			}
+		}
+	}
+	if len(kept) == 0 || len(kept) == len(union.Types) {
+		return nil
+	}
+	return types.NewUnionType(kept...)
+}
+
+// hasNarrowingInChain reports whether some enclosing scope narrows key.
+func (c *Checker) hasNarrowingInChain(key string) bool {
+	for e := c.env; e != nil; e = e.outer {
+		if _, ok := e.narrowings[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// dropMemberNarrowings forgets the property narrowings under a reassigned
+// binding: after `st = other`, what was known about `st.n` no longer holds.
+func (c *Checker) dropMemberNarrowings(name string) {
+	prefix := name + "."
+	for e := c.env; e != nil; e = e.outer {
+		for k := range e.narrowings {
+			if strings.HasPrefix(k, prefix) {
+				delete(e.narrowings, k)
+			}
+		}
+	}
+}
+
+// arrayLiteralTuple is the tuple type of an array literal without spreads or
+// holes, with widened element types; nil otherwise.
+func (c *Checker) arrayLiteralTuple(lit *parser.ArrayLiteral) *types.TupleType {
+	elems := make([]types.Type, 0, len(lit.Elements))
+	for _, e := range lit.Elements {
+		if isNilNode(e) {
+			return nil
+		}
+		if _, spread := e.(*parser.SpreadElement); spread {
+			return nil
+		}
+		t := e.GetComputedType()
+		if t == nil {
+			return nil
+		}
+		elems = append(elems, c.rel.GetWidenedType(t))
+	}
+	return &types.TupleType{ElementTypes: elems}
+}
+
+// collectExpandoNames returns the names of function declarations and of
+// consts initialized by a function or arrow function anywhere in program.
+func collectExpandoNames(program *parser.Program) map[string]map[string]bool {
+	js := program.Source != nil && parser.IsJavaScriptName(program.Source.Name)
+	names := map[string]map[string]bool{}
+	assigned := map[string]map[string]bool{}
+	declare := func(name string) {
+		if names[name] == nil {
+			names[name] = map[string]bool{}
+		}
+	}
+	var walk func(n parser.Node)
+	walk = func(n parser.Node) {
+		switch d := n.(type) {
+		case *parser.ExportDefaultDeclaration:
+			if fn, ok := d.Declaration.(*parser.FunctionLiteral); ok && d.IsDeclaration && fn.Name != nil {
+				declare(fn.Name.Value)
+			}
+		case *parser.NamespaceDeclaration:
+			if d.Body != nil {
+				walk(d.Body)
+			}
+			return
+		case *parser.ExpressionStatement:
+			if fn, ok := d.Expression.(*parser.FunctionLiteral); ok && fn.Name != nil {
+				declare(fn.Name.Value)
+			}
+			if ns, ok := d.Expression.(*parser.NamespaceDeclaration); ok {
+				walk(ns)
+				return
+			}
+			if as, ok := d.Expression.(*parser.AssignmentExpression); ok && as.Operator == "=" {
+				if m, ok := as.Left.(*parser.MemberExpression); ok {
+					obj, ok1 := m.Object.(*parser.Identifier)
+					prop, ok2 := m.Property.(*parser.Identifier)
+					if ok1 && ok2 {
+						if assigned[obj.Value] == nil {
+							assigned[obj.Value] = map[string]bool{}
+						}
+						assigned[obj.Value][prop.Value] = true
+					}
+				}
+				// F["prop"] = ... declares prop like F.prop = ... does.
+				if ix, ok := as.Left.(*parser.IndexExpression); ok {
+					obj, ok1 := ix.Left.(*parser.Identifier)
+					key, ok2 := ix.Index.(*parser.StringLiteral)
+					if ok1 && ok2 {
+						if assigned[obj.Value] == nil {
+							assigned[obj.Value] = map[string]bool{}
+						}
+						assigned[obj.Value][key.Value] = true
+					}
+				}
+			}
+		case *parser.ClassDeclaration:
+			if js && d.Name != nil {
+				declare(d.Name.Value)
+			}
+		case *parser.ConstStatement:
+			for _, decl := range d.Declarations {
+				switch decl.Value.(type) {
+				case *parser.ClassExpression, *parser.ObjectLiteral:
+					if js && decl.Name != nil {
+						declare(decl.Name.Value)
+					}
+				case *parser.FunctionLiteral, *parser.ArrowFunctionLiteral:
+					if decl.Name != nil {
+						declare(decl.Name.Value)
+					}
+				}
+			}
+		case *parser.VarStatement, *parser.LetStatement:
+			// JavaScript files take expandos on any variable bound to a function.
+			var decls []*parser.VarDeclarator
+			if v, ok := d.(*parser.VarStatement); ok {
+				decls = v.Declarations
+			} else {
+				decls = d.(*parser.LetStatement).Declarations
+			}
+			for _, decl := range decls {
+				switch decl.Value.(type) {
+				case *parser.FunctionLiteral, *parser.ArrowFunctionLiteral, *parser.ClassExpression, *parser.ObjectLiteral:
+					if js && decl.Name != nil {
+						declare(decl.Name.Value)
+					}
+				}
+			}
+		}
+		forEachChildInScope(n, walk)
+	}
+	walk(program)
+	for name, props := range names {
+		for p := range assigned[name] {
+			props[p] = true
+		}
+	}
+	return names
+}
+
+// declareExpandoRead gives a function's expando property a placeholder
+// before its assignment is checked, for reads checked earlier (a hoisted
+// function body reading its own expando property).
+func (c *Checker) declareExpandoRead(node parser.Expression) {
+	objName, propName, ok := expandoMember(node)
+	if !ok || !c.expandoNames[objName][propName] || strings.HasPrefix(propName, "#") || (c.jsSource && propName == "prototype") {
+		return
+	}
+	t, _, found := c.env.Resolve(objName)
+	if !found {
+		return
+	}
+	ot, ok := t.(*types.ObjectType)
+	if !ok || !c.canHoldExpandos(ot) {
+		return
+	}
+	if _, has := ot.Props()[propName]; !has {
+		setExpandoProperty(ot, propName, types.Any)
+		if c.expandoProps == nil {
+			c.expandoProps = map[expandoKey]bool{}
+		}
+		c.expandoProps[expandoKey{ot, propName}] = true
+	}
+}
+
+// expandoAssignmentTarget returns the function type and property name of an
+// expando assignment `f.prop = value`, where f is a function declaration or
+// a const initialized by a function and prop is not one of its declared
+// members.
+func (c *Checker) expandoAssignmentTarget(node *parser.AssignmentExpression) (*types.ObjectType, string) {
+	if node.Operator != "=" || len(c.expandoNames) == 0 {
+		return nil, ""
+	}
+	objName, propName, ok := expandoMember(node.Left)
+	if !ok || strings.HasPrefix(propName, "#") || (c.jsSource && propName == "prototype") {
+		return nil, ""
+	}
+	if c.expandoNames[objName] == nil {
+		return nil, ""
+	}
+	t, _, found := c.env.Resolve(objName)
+	if !found {
+		return nil, ""
+	}
+	ot, ok := t.(*types.ObjectType)
+	if !ok || !c.canHoldExpandos(ot) {
+		return nil, ""
+	}
+	if pt, has := ot.Props()[propName]; has && pt != types.Any && !c.expandoProps[expandoKey{ot, propName}] {
+		return nil, ""
+	}
+	if c.expandoProps == nil {
+		c.expandoProps = map[expandoKey]bool{}
+	}
+	c.expandoProps[expandoKey{ot, propName}] = true
+	return ot, propName
+}
+
+// expandoMember splits an expando property reference, `f.prop` or
+// `f["prop"]`, into the function's and the property's names.
+func expandoMember(e parser.Expression) (obj, prop string, ok bool) {
+	switch m := e.(type) {
+	case *parser.MemberExpression:
+		o, ok1 := m.Object.(*parser.Identifier)
+		p, ok2 := m.Property.(*parser.Identifier)
+		if ok1 && ok2 {
+			return o.Value, p.Value, true
+		}
+	case *parser.IndexExpression:
+		o, ok1 := m.Left.(*parser.Identifier)
+		p, ok2 := m.Index.(*parser.StringLiteral)
+		if ok1 && ok2 {
+			return o.Value, p.Value, true
+		}
+	}
+	return "", "", false
+}
+
+type expandoKey struct {
+	fn   *types.ObjectType
+	name string
+}
+
+// canHoldExpandos reports whether assignments `x.prop = value` add members to
+// a variable's type: a function, and in JavaScript also a class or an object.
+func (c *Checker) canHoldExpandos(ot *types.ObjectType) bool {
+	if c.jsSource {
+		return true
+	}
+	return ot.IsCallable() && !ot.IsClassConstructor()
+}
+
+// setExpandoProperty adds an expando member; on a class it is a public
+// static member, so the class's access checks know it.
+func setExpandoProperty(ot *types.ObjectType, name string, t types.Type) {
+	if ot.IsClassConstructor() {
+		ot.WithClassMember(name, t, types.AccessPublic, true, false)
+		return
+	}
+	ot.WithProperty(name, t)
+}
+
+// declaredAssignmentTarget is the declared type of a destructuring
+// assignment's plain variable target, or nil for anything else (a nested
+// pattern, a member, an untyped or any variable).
+func (c *Checker) declaredAssignmentTarget(target parser.Expression) types.Type {
+	ident, ok := target.(*parser.Identifier)
+	if !ok || !c.inDestructuringAssignment {
+		return nil
+	}
+	declared, _, found := c.env.Resolve(ident.Value)
+	if !found || declared == nil || declared == types.Any {
+		return nil
+	}
+	return declared
+}
+
+// defaultAssignedType is what a target with a default receives: the source
+// value without undefined, or the default.
+func defaultAssignedType(source, defaultType types.Type) types.Type {
+	if source == nil || source == types.Undefined {
+		return defaultType
+	}
+	if source == types.Any {
+		return source
+	}
+	return types.NewUnionType(removeUndefinedMember(source), defaultType)
 }

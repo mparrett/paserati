@@ -78,6 +78,17 @@ func (g *GlobalsInitializer) InitTypes(ctx *TypeContext) error {
 		return err
 	}
 
+	// Add queueMicrotask(callback) - queues callback as a microtask (#393:
+	// real-world host code, e.g. undici's ReadableStream sources, routinely
+	// closes a controller via `queueMicrotask(() => controller.close())`).
+	queueMicrotaskFunctionType := types.NewSimpleFunction(
+		[]types.Type{types.NewSimpleFunction([]types.Type{}, types.Void)},
+		types.Void,
+	)
+	if err := ctx.DefineGlobal("queueMicrotask", queueMicrotaskFunctionType); err != nil {
+		return err
+	}
+
 	// Add parseFloat function
 	parseFloatFunctionType := types.NewSimpleFunction([]types.Type{types.String}, types.Number)
 	if err := ctx.DefineGlobal("parseFloat", parseFloatFunctionType); err != nil {
@@ -110,13 +121,16 @@ func (g *GlobalsInitializer) InitTypes(ctx *TypeContext) error {
 		}
 	}
 
+	if err := defineAnnexBEscapeTypes(ctx); err != nil {
+		return err
+	}
+
 	// Add globalThis (refers to the global object)
 	return ctx.DefineGlobal("globalThis", types.Any)
 }
 
 func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 	vmInstance := ctx.VM
-
 	// Define global constants
 	if err := ctx.DefineGlobal("Infinity", vm.NumberValue(math.Inf(1))); err != nil {
 		return err
@@ -136,6 +150,29 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 	})
 
 	if err := ctx.DefineGlobal("clock", clockFunc); err != nil {
+		return err
+	}
+
+	// Add queueMicrotask(callback): per spec it throws synchronously if
+	// callback isn't callable, otherwise queues it to run as a microtask on
+	// a later tick. An exception the callback itself throws is reported the
+	// same way an unhandled event-listener exception is elsewhere in this
+	// codebase (e.g. abort_controller_init.go's dispatchEvent) - swallowed
+	// rather than propagated, since there is no promise or caller left to
+	// deliver it to by the time the microtask runs.
+	queueMicrotaskFunc := vm.NewNativeFunction(1, false, "queueMicrotask", func(args []vm.Value) (vm.Value, error) {
+		if len(args) == 0 || !args[0].IsCallable() {
+			return vm.Undefined, vmInstance.NewTypeError("The callback provided as parameter 1 is not a function.")
+		}
+		callback := args[0]
+		rt := vmInstance.GetAsyncRuntime()
+		rt.ScheduleMicrotask(func() {
+			_, _ = vmInstance.Call(callback, vm.Undefined, nil)
+		})
+		return vm.Undefined, nil
+	})
+
+	if err := ctx.DefineGlobal("queueMicrotask", queueMicrotaskFunc); err != nil {
 		return err
 	}
 
@@ -240,6 +277,7 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.NumberValue(float64(sign) * result), nil
 	})
 
+	ctx.SetIntrinsic("parseInt", parseIntFunc)
 	if err := ctx.DefineGlobal("parseInt", parseIntFunc); err != nil {
 		return err
 	}
@@ -350,6 +388,7 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.NumberValue(math.NaN()), nil
 	})
 
+	ctx.SetIntrinsic("parseFloat", parseFloatFunc)
 	if err := ctx.DefineGlobal("parseFloat", parseFloatFunc); err != nil {
 		return err
 	}
@@ -592,7 +631,22 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 			result, evalErrs = driver.IndirectEvalCode(codeStr)
 		})
 		if len(evalErrs) > 0 {
-			// Error (parse/compile/runtime) - throw SyntaxError for compile errors
+			// A genuine runtime exception from the evaluated code (as opposed
+			// to a parse/compile failure) comes back wrapped so the original
+			// thrown value survives - see vm.Interpret's InterpretRuntimeError
+			// handling. Unwrap and re-throw that value as-is, so e.g. a
+			// ReferenceError thrown by eval'd code is still a ReferenceError
+			// (and catchable by the caller's try/catch) rather than every
+			// eval failure - parse, compile, or runtime alike - collapsing
+			// into a SyntaxError.
+			if unwrapper, ok := evalErrs[0].(interface{ Unwrap() error }); ok {
+				if cause := unwrapper.Unwrap(); cause != nil {
+					if exc, ok := cause.(vm.ExceptionError); ok {
+						return vm.Undefined, ctx.VM.NewExceptionError(exc.GetExceptionValue())
+					}
+				}
+			}
+			// Parse/compile error - throw SyntaxError
 			return vm.Undefined, ctx.VM.NewSyntaxError(evalErrs[0].Error())
 		}
 
@@ -672,8 +726,13 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// The input is a Go string (which we treat as a sequence of UTF-16 code units
 	// per JavaScript semantics).
 	uriEncode := func(str string, unescapedPredicate func(rune) bool) (string, error) {
-		// Convert to UTF-16 code units to match JavaScript string semantics
-		runes := []rune(str)
+		// Walk UTF-16 code units, as the spec does: []rune(str) would turn
+		// a WTF-8 lone surrogate into U+FFFD bytes and never see it.
+		units := vm.StringToUTF16(str)
+		runes := make([]rune, len(units))
+		for i, u := range units {
+			runes[i] = rune(u)
+		}
 		var result strings.Builder
 		for i := 0; i < len(runes); i++ {
 			c := runes[i]
@@ -925,6 +984,9 @@ func (g *GlobalsInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.NewString(result), nil
 	})
 	if err := ctx.DefineGlobal("encodeURIComponent", encodeURIComponentFunc); err != nil {
+		return err
+	}
+	if err := defineAnnexBEscape(ctx); err != nil {
 		return err
 	}
 

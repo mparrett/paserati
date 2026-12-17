@@ -1,14 +1,16 @@
 package builtins
 
 import (
-	"errors"
 	"fmt"
+	"github.com/nooga/paserati/pkg/wtf8"
 	"math"
 	"strings"
 
 	"github.com/nooga/paserati/pkg/types"
 	"github.com/nooga/paserati/pkg/vm"
 
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -16,10 +18,45 @@ import (
 // with an exception. When this error is returned, the caller should abort
 // and return vm.Undefined immediately (without returning an error) to let
 // the exception continue to propagate.
-var ErrVMUnwinding = errors.New("VM unwinding")
+var ErrVMUnwinding = vm.ErrUnwinding
 
 // requireObjectCoercible checks if a value can be converted to an object (not null or undefined).
 // Returns an error if the value is null or undefined, nil otherwise.
+// ECMAScript indexes a string by UTF-16 code unit. Go indexes it by byte. The
+// two agree for ASCII and nowhere else, so every method below that reached for
+// len(s) or s[i:j] was returning byte offsets into a UTF-8 buffer: one `é` was
+// enough for "abcédef".substring(4) to start mid-character and hand back the
+// continuation byte 0xA9, and for indexOf to report 5 where the spec says 4.
+//
+// The engine already had the right primitive — String.prototype.length and
+// charAt go through vm.StringToUTF16 — so this is about routing the rest of the
+// surface through the same coordinate system rather than inventing one.
+//
+// These three are thin wrappers over the cached primitives in pkg/vm. They were
+// once local scans, and that was the bug behind nooga#87: each one walked the
+// whole string on every call, so TypeScript's scanner — text.substring(tokenPos,
+// pos) over the entire source, once per token — made per-file parse quadratic in
+// length. A 4.5k-line .d.ts spent 53% of its parse CPU inside these two
+// functions.
+//
+// Keeping them as wrappers rather than deleting them is deliberate: the 46 call
+// sites read better in the local vocabulary, and one definition means there is
+// still exactly one UTF-16 coordinate system rather than a second, uncached one
+// living in builtins.
+
+// utf16Len is the string's length in UTF-16 code units — what .length reports.
+func utf16Len(s string) int { return vm.UTF16Length(s) }
+
+// utf16ToByteOffset maps a UTF-16 code unit offset to a byte offset, clamped to
+// the string. An offset landing between the halves of a surrogate pair rounds
+// up to the end of that character: a UTF-8 buffer cannot hold half of one, and
+// rounding up keeps the result a valid string rather than a broken sequence.
+func utf16ToByteOffset(s string, u16 int) int { return vm.UTF16ToByteOffset(s, u16) }
+
+// byteToUTF16Offset is the inverse, for reporting an index found by a byte-wise
+// search back to the caller in the units the caller thinks in.
+func byteToUTF16Offset(s string, b int) int { return vm.ByteToUTF16Offset(s, b) }
+
 func requireObjectCoercible(vmInstance *vm.VM, val vm.Value, methodName string) error {
 	if val.Type() == vm.TypeNull {
 		return vmInstance.NewTypeError(fmt.Sprintf("String.prototype.%s called on null or undefined", methodName))
@@ -54,8 +91,9 @@ func getStringValueWithVM(vmInstance *vm.VM, val vm.Value) (string, error) {
 
 	// If it's an object, check for [[PrimitiveValue]] (String wrapper)
 	if val.IsObject() {
-		if plainObj := val.AsPlainObject(); plainObj != nil {
-			if primitiveVal, exists := plainObj.GetOwn("[[PrimitiveValue]]"); exists {
+		if val.Type() == vm.TypeObject {
+			plainObj := val.AsPlainObject()
+			if primitiveVal, exists := plainObj.GetInternal("[[PrimitiveValue]]"); exists {
 				if primitiveVal.Type() == vm.TypeString {
 					return primitiveVal.ToString(), nil
 				}
@@ -95,8 +133,9 @@ func getStringValue(val vm.Value) string {
 
 	// If it's an object, check for [[PrimitiveValue]] (String wrapper)
 	if val.IsObject() {
-		if plainObj := val.AsPlainObject(); plainObj != nil {
-			if primitiveVal, exists := plainObj.GetOwn("[[PrimitiveValue]]"); exists {
+		if val.Type() == vm.TypeObject {
+			plainObj := val.AsPlainObject()
+			if primitiveVal, exists := plainObj.GetInternal("[[PrimitiveValue]]"); exists {
 				if primitiveVal.Type() == vm.TypeString {
 					return primitiveVal.ToString()
 				}
@@ -270,7 +309,8 @@ func (s *StringInitializer) InitTypes(ctx *TypeContext) error {
 	templateStringsArrayType := types.NewObjectType().
 		WithProperty("raw", &types.ArrayType{ElementType: types.String}).
 		WithProperty("length", types.Number)
-	templateStringsArrayType.IndexSignatures = append(templateStringsArrayType.IndexSignatures, &types.IndexSignature{
+	templateStringsArrayType.Materialize()
+	templateStringsArrayType.IndexSignatures = append(templateStringsArrayType.IndexSigs(), &types.IndexSignature{
 		KeyType:   types.Number,
 		ValueType: types.String,
 	})
@@ -302,22 +342,24 @@ func (s *StringInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("toLocaleLowerCase", types.NewOptionalFunction([]types.Type{types.String}, types.String, []bool{true})).
 		WithProperty("toLocaleUpperCase", types.NewOptionalFunction([]types.Type{types.String}, types.String, []bool{true})).
 		WithProperty("normalize", types.NewOptionalFunction([]types.Type{types.String}, types.String, []bool{true})).
-		WithProperty("localeCompare", types.NewSimpleFunction([]types.Type{types.String}, types.Number)).
+		WithProperty("localeCompare", types.NewOptionalFunction([]types.Type{types.String, types.Any, types.Any}, types.Number, []bool{false, true, true})).
 		WithProperty("trim", types.NewSimpleFunction([]types.Type{}, types.String)).
 		WithProperty("trimStart", types.NewSimpleFunction([]types.Type{}, types.String)).
 		WithProperty("trimEnd", types.NewSimpleFunction([]types.Type{}, types.String)).
+		WithProperty("trimLeft", types.NewSimpleFunction([]types.Type{}, types.String)).
+		WithProperty("trimRight", types.NewSimpleFunction([]types.Type{}, types.String)).
 		WithProperty("repeat", types.NewSimpleFunction([]types.Type{types.Number}, types.String)).
 		WithProperty("padStart", types.NewOptionalFunction([]types.Type{types.Number, types.String}, types.String, []bool{false, true})).
 		WithProperty("padEnd", types.NewOptionalFunction([]types.Type{types.Number, types.String}, types.String, []bool{false, true})).
-		WithProperty("concat", types.NewVariadicFunction([]types.Type{}, types.String, types.String)).
+		WithProperty("concat", types.NewVariadicFunction([]types.Type{}, types.String, &types.ArrayType{ElementType: types.String})).
 		WithProperty("split", types.NewOptionalFunction([]types.Type{types.NewUnionType(types.String, types.RegExp), types.Number}, &types.ArrayType{ElementType: types.String}, []bool{true, true})).
 		WithProperty("replace", types.NewSimpleFunction([]types.Type{
 			types.NewUnionType(types.String, types.RegExp),
-			types.NewUnionType(types.String, types.NewSimpleFunction([]types.Type{types.String}, types.String)),
+			types.NewUnionType(types.String, types.NewVariadicFunction([]types.Type{types.String}, types.String, &types.ArrayType{ElementType: types.Any})),
 		}, types.String)).
 		WithProperty("replaceAll", types.NewSimpleFunction([]types.Type{
 			types.NewUnionType(types.String, types.RegExp),
-			types.NewUnionType(types.String, types.NewSimpleFunction([]types.Type{types.String}, types.String)),
+			types.NewUnionType(types.String, types.NewVariadicFunction([]types.Type{types.String}, types.String, &types.ArrayType{ElementType: types.Any})),
 		}, types.String)).
 		WithProperty("valueOf", types.NewSimpleFunction([]types.Type{}, types.String)).
 		WithProperty("toString", types.NewSimpleFunction([]types.Type{}, types.String)).
@@ -327,6 +369,7 @@ func (s *StringInitializer) InitTypes(ctx *TypeContext) error {
 		WithProperty("matchAll", types.NewSimpleFunction([]types.Type{types.NewUnionType(types.String, types.RegExp)}, types.Any)). // Returns IterableIterator<RegExpMatchArray>
 		WithProperty("search", types.NewSimpleFunction([]types.Type{types.NewUnionType(types.String, types.RegExp)}, types.Number)).
 		WithProperty("constructor", types.Any) // Avoid circular reference, use Any for constructor property
+	stringProtoType = annexBStringProtoTypes(stringProtoType)
 
 	// Add Symbol.iterator to string prototype type to make strings iterable
 	// Get the Iterator<T> generic type if available (use internal name)
@@ -345,6 +388,12 @@ func (s *StringInitializer) InitTypes(ctx *TypeContext) error {
 
 	// Register string primitive prototype
 	ctx.SetPrimitivePrototype("string", stringProtoType)
+	// The String interface (the wrapper object type) is the prototype's
+	// shape; `string` is assignable to it, but not the other way round.
+	stringProtoType.DisplayName = "String"
+	if err := ctx.DefineTypeAlias("String", stringProtoType); err != nil {
+		return err
+	}
 
 	// Add prototype property to constructor
 	stringCtorType = stringCtorType.WithProperty("prototype", stringProtoType)
@@ -362,9 +411,11 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 	// Create String.prototype inheriting from Object.prototype
 	// String.prototype itself has [[PrimitiveValue]] = "" per ES spec
 	stringProto := vm.NewObject(objectProto).AsPlainObject()
-	stringProto.SetOwnNonEnumerable("[[PrimitiveValue]]", vm.NewString(""))
+	stringProto.SetInternal("[[PrimitiveValue]]", vm.NewString(""))
 	// String.prototype.length should be 0 (length of empty string "")
 	stringProto.SetOwnNonEnumerable("length", vm.NumberValue(0))
+
+	installAnnexBStringHTML(vmInstance, stringProto)
 
 	// Add String prototype methods
 	stringProto.SetOwnNonEnumerable("valueOf", vm.NewNativeFunction(0, false, "valueOf", func(args []vm.Value) (vm.Value, error) {
@@ -376,8 +427,8 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		// If this is a String wrapper object, extract [[PrimitiveValue]]
-		if thisStr.IsObject() {
-			if primitiveVal, exists := thisStr.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisStr.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisStr.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				return primitiveVal, nil
 			}
 		}
@@ -395,8 +446,8 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		// If this is a String wrapper object, extract [[PrimitiveValue]]
-		if thisStr.IsObject() {
-			if primitiveVal, exists := thisStr.AsPlainObject().GetOwn("[[PrimitiveValue]]"); exists {
+		if thisStr.Type() == vm.TypeObject {
+			if primitiveVal, exists := thisStr.AsPlainObject().GetInternal("[[PrimitiveValue]]"); exists {
 				if primitiveVal.Type() == vm.TypeString {
 					return primitiveVal, nil
 				}
@@ -428,13 +479,11 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				return vm.Undefined, err
 			}
 		}
-		// Convert to UTF-16 code units for proper JavaScript string semantics
-		utf16Units := vm.StringToUTF16(thisStr)
-		if index < 0 || index >= len(utf16Units) {
-			return vm.NewString(""), nil
+		// Return the character at the UTF-16 code unit index
+		if ch, ok := vm.UTF16CharAt(thisStr, index); ok {
+			return vm.NewString(ch), nil
 		}
-		// Return the character at the UTF-16 index
-		return vm.NewString(string(rune(utf16Units[index]))), nil
+		return vm.NewString(""), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("charCodeAt", vm.NewNativeFunction(1, false, "charCodeAt", func(args []vm.Value) (vm.Value, error) {
@@ -458,12 +507,10 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				return vm.Undefined, err
 			}
 		}
-		// Convert to UTF-16 code units for proper JavaScript string semantics
-		utf16Units := vm.StringToUTF16(thisStr)
-		if index < 0 || index >= len(utf16Units) {
-			return vm.NaN, nil // Return NaN for out of bounds
+		if u, ok := vm.UTF16CodeUnitAt(thisStr, index); ok {
+			return vm.NumberValue(float64(u)), nil
 		}
-		return vm.NumberValue(float64(utf16Units[index])), nil
+		return vm.NaN, nil // Return NaN for out of bounds
 	}))
 
 	// String.prototype.at - returns character at relative index (supports negative indices)
@@ -479,9 +526,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		// Convert to UTF-16 code units for proper JavaScript string semantics
-		utf16Units := vm.StringToUTF16(thisStr)
-		length := len(utf16Units)
+		length := vm.UTF16Length(thisStr)
 
 		// Default to 0 if no argument provided, using proper ToInteger conversion
 		// that throws TypeError for Symbols
@@ -499,13 +544,11 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			index = length + index
 		}
 
-		// Return undefined if out of bounds
-		if index < 0 || index >= length {
-			return vm.Undefined, nil
+		// Return the character at the UTF-16 code unit index
+		if ch, ok := vm.UTF16CharAt(thisStr, index); ok {
+			return vm.NewString(ch), nil
 		}
-
-		// Return the character at the UTF-16 index
-		return vm.NewString(string(rune(utf16Units[index]))), nil
+		return vm.Undefined, nil
 	}))
 
 	// String.prototype.codePointAt - returns code point at position (handles surrogate pairs)
@@ -521,10 +564,6 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		// Convert to UTF-16 code units for proper JavaScript string semantics
-		utf16Units := vm.StringToUTF16(thisStr)
-		size := len(utf16Units)
-
 		// Default to 0 if no argument provided, using proper ToInteger conversion
 		// that throws TypeError for Symbols
 		position := 0
@@ -536,31 +575,12 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			}
 		}
 
-		// Return undefined if out of bounds
-		if position < 0 || position >= size {
-			return vm.Undefined, nil
+		// UTF16CodePointAt combines a surrogate pair when position points at a
+		// lead surrogate followed by a trail surrogate, and reports out-of-range.
+		if cp, ok := vm.UTF16CodePointAt(thisStr, position); ok {
+			return vm.NumberValue(float64(cp)), nil
 		}
-
-		// Get the first code unit
-		first := utf16Units[position]
-
-		// If not a lead surrogate, or at end of string, return the code unit
-		if first < 0xD800 || first > 0xDBFF || position+1 >= size {
-			return vm.NumberValue(float64(first)), nil
-		}
-
-		// Get the second code unit
-		second := utf16Units[position+1]
-
-		// If not a trail surrogate, return the lead surrogate
-		if second < 0xDC00 || second > 0xDFFF {
-			return vm.NumberValue(float64(first)), nil
-		}
-
-		// Compute the full code point from surrogate pair
-		// Formula: (first - 0xD800) * 0x400 + (second - 0xDC00) + 0x10000
-		codePoint := (int(first)-0xD800)*0x400 + (int(second) - 0xDC00) + 0x10000
-		return vm.NumberValue(float64(codePoint)), nil
+		return vm.Undefined, nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("slice", vm.NewNativeFunction(2, false, "slice", func(args []vm.Value) (vm.Value, error) {
@@ -573,7 +593,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		length := len(thisStr)
+		length := utf16Len(thisStr)
 
 		// Convert start argument via ToInteger (which calls ToPrimitive for objects)
 		// ToInteger(undefined) = 0
@@ -632,7 +652,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if start >= end {
 			return vm.NewString(""), nil
 		}
-		return vm.NewString(thisStr[start:end]), nil
+		return vm.NewString(vm.UTF16Substring(thisStr, start, end)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("substring", vm.NewNativeFunction(2, false, "substring", func(args []vm.Value) (vm.Value, error) {
@@ -645,30 +665,28 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		length := len(thisStr)
+		length := utf16Len(thisStr)
 		if len(args) < 1 || args[0].Type() == vm.TypeUndefined {
 			return vm.NewString(thisStr), nil
 		}
-		start := int(args[0].ToFloat())
-		if start < 0 {
-			start = 0
-		} else if start > length {
-			start = length
+		startF, err := toIntegerOrInfinityF(vmInstance, args[0])
+		if err != nil {
+			return vm.Undefined, err
 		}
+		start := int(math.Max(0, math.Min(startF, float64(length))))
 		end := length
 		if len(args) >= 2 && args[1].Type() != vm.TypeUndefined {
-			end = int(args[1].ToFloat())
-			if end < 0 {
-				end = 0
-			} else if end > length {
-				end = length
+			endF, err := toIntegerOrInfinityF(vmInstance, args[1])
+			if err != nil {
+				return vm.Undefined, err
 			}
+			end = int(math.Max(0, math.Min(endF, float64(length))))
 		}
 		// substring swaps start and end if start > end
 		if start > end {
 			start, end = end, start
 		}
-		return vm.NewString(thisStr[start:end]), nil
+		return vm.NewString(vm.UTF16Substring(thisStr, start, end)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("substr", vm.NewNativeFunction(2, false, "substr", func(args []vm.Value) (vm.Value, error) {
@@ -681,31 +699,68 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		length := len(thisStr)
+		length := utf16Len(thisStr)
 		if len(args) < 1 || args[0].Type() == vm.TypeUndefined {
 			return vm.NewString(thisStr), nil
 		}
-		start := int(args[0].ToFloat())
-		if start < 0 {
-			start = length + start
+		// ToIntegerOrInfinity (7.1.5): NaN -> 0, otherwise Math.trunc first,
+		// *then* classify the truncated value - +/-Infinity must stay
+		// representable through the clamps below rather than going through
+		// Go's undefined float->int conversion for out-of-range values
+		// (that previously fed a garbage negative length into a byte-offset
+		// slice expression and panicked). Truncating before the sign check
+		// also matters for correctness: -0.5 truncates to 0, not "negative".
+		toIntegerOrInfinity := func(f float64) float64 {
+			if math.IsNaN(f) {
+				return 0
+			}
+			return math.Trunc(f)
+		}
+		startNum, err := toNumberWithVM(vmInstance, args[0])
+		if err != nil {
+			return vm.Undefined, err
+		}
+		lengthNum := math.Inf(1)
+		if len(args) >= 2 && args[1].Type() != vm.TypeUndefined {
+			if lengthNum, err = toNumberWithVM(vmInstance, args[1]); err != nil {
+				return vm.Undefined, err
+			}
+		}
+		startFloat := toIntegerOrInfinity(startNum)
+		var start int
+		switch {
+		case math.IsInf(startFloat, -1):
+			start = 0
+		case startFloat < 0:
+			start = length + int(startFloat)
 			if start < 0 {
 				start = 0
 			}
-		} else if start >= length {
+		case math.IsInf(startFloat, 1) || int(startFloat) >= length:
 			return vm.NewString(""), nil
+		default:
+			start = int(startFloat)
 		}
 		substrLength := length - start
 		if len(args) >= 2 && args[1].Type() != vm.TypeUndefined {
-			substrLength = int(args[1].ToFloat())
-			if substrLength < 0 {
+			lengthFloat := toIntegerOrInfinity(lengthNum)
+			switch {
+			case lengthFloat < 0:
 				return vm.NewString(""), nil
+			case math.IsInf(lengthFloat, 1):
+				substrLength = length - start
+			default:
+				substrLength = int(lengthFloat)
 			}
 		}
 		end := start + substrLength
 		if end > length {
 			end = length
 		}
-		return vm.NewString(thisStr[start:end]), nil
+		if end < start {
+			end = start
+		}
+		return vm.NewString(vm.UTF16Substring(thisStr, start, end)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("indexOf", vm.NewNativeFunction(1, false, "indexOf", func(args []vm.Value) (vm.Value, error) {
@@ -748,14 +803,22 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				position = 0
 			}
 		}
-		if position >= len(thisStr) {
+		if position >= utf16Len(thisStr) {
 			return vm.NumberValue(-1), nil
 		}
-		index := strings.Index(thisStr[position:], searchStr)
+		// Search over bytes, report in code units: strings.Index is the fast path
+		// and the offsets it speaks are not the ones the caller asked in.
+		// A needle holding a lone surrogate can match half of a 4-byte character,
+		// which a byte search cannot see: compare code units instead.
+		if wtf8.HasSurrogate(searchStr) {
+			return vm.NumberValue(float64(vm.UTF16IndexOf(thisStr, searchStr, position))), nil
+		}
+		startByte := utf16ToByteOffset(thisStr, position)
+		index := strings.Index(thisStr[startByte:], searchStr)
 		if index == -1 {
 			return vm.NumberValue(-1), nil
 		}
-		return vm.NumberValue(float64(position + index)), nil
+		return vm.NumberValue(float64(byteToUTF16Offset(thisStr, startByte+index))), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("lastIndexOf", vm.NewNativeFunction(1, false, "lastIndexOf", func(args []vm.Value) (vm.Value, error) {
@@ -777,27 +840,34 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				return vm.Undefined, err
 			}
 		}
-		position := len(thisStr)
+		// position is a code unit index; endPos below is a BYTE cut into the
+		// haystack, so the two are kept in their own units and converted once.
+		position := utf16Len(thisStr)
 		if len(args) >= 2 && args[1].Type() != vm.TypeUndefined {
 			// Convert position - throws TypeError for Symbols
 			positionF, err := toNumberWithVM(vmInstance, args[1])
 			if err != nil {
 				return vm.Undefined, err
 			}
-			position = int(positionF)
-			if position < 0 {
-				position = 0
-			} else if position > len(thisStr) {
-				position = len(thisStr)
+			// NaN means +Infinity here (22.1.3.11 step 6).
+			if math.IsNaN(positionF) {
+				positionF = math.Inf(1)
 			}
+			position = int(math.Max(0, math.Min(math.Trunc(positionF), float64(utf16Len(thisStr)))))
+		}
+		if wtf8.HasSurrogate(searchStr) {
+			return vm.NumberValue(float64(vm.UTF16LastIndexOf(thisStr, searchStr, position))), nil
 		}
 		// Ensure we don't go past the end of the string
-		endPos := position + len(searchStr)
+		endPos := utf16ToByteOffset(thisStr, position) + len(searchStr)
 		if endPos > len(thisStr) {
 			endPos = len(thisStr)
 		}
 		index := strings.LastIndex(thisStr[:endPos], searchStr)
-		return vm.NumberValue(float64(index)), nil
+		if index == -1 {
+			return vm.NumberValue(-1), nil
+		}
+		return vm.NumberValue(float64(byteToUTF16Offset(thisStr, index))), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("includes", vm.NewNativeFunction(1, false, "includes", func(args []vm.Value) (vm.Value, error) {
@@ -815,7 +885,12 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.BooleanValue(strings.Contains(thisStr, "undefined")), nil
 		}
 		// Reject RegExp arguments
-		if isRegExp(args[0]) {
+		if isRE, err := (&regexpRT{vm: vmInstance}).isRegExp(args[0]); err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		} else if isRE {
 			return vm.Undefined, vmInstance.NewTypeError("First argument to String.prototype.includes must not be a regular expression")
 		}
 		// Convert searchString - throws TypeError for Symbols
@@ -839,10 +914,13 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if searchStr == "" {
 			return vm.BooleanValue(true), nil
 		}
-		if position >= len(thisStr) {
+		if position >= utf16Len(thisStr) {
 			return vm.BooleanValue(false), nil
 		}
-		return vm.BooleanValue(strings.Contains(thisStr[position:], searchStr)), nil
+		if wtf8.HasSurrogate(searchStr) {
+			return vm.BooleanValue(vm.UTF16IndexOf(thisStr, searchStr, position) >= 0), nil
+		}
+		return vm.BooleanValue(strings.Contains(thisStr[utf16ToByteOffset(thisStr, position):], searchStr)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("startsWith", vm.NewNativeFunction(1, false, "startsWith", func(args []vm.Value) (vm.Value, error) {
@@ -860,7 +938,12 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.BooleanValue(strings.HasPrefix(thisStr, "undefined")), nil
 		}
 		// Reject RegExp arguments
-		if isRegExp(args[0]) {
+		if isRE, err := (&regexpRT{vm: vmInstance}).isRegExp(args[0]); err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		} else if isRE {
 			return vm.Undefined, vmInstance.NewTypeError("First argument to String.prototype.startsWith must not be a regular expression")
 		}
 		// Convert searchString - throws TypeError for Symbols
@@ -880,10 +963,19 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				position = 0
 			}
 		}
-		if position >= len(thisStr) {
+		if position > utf16Len(thisStr) {
+			position = utf16Len(thisStr)
+		}
+		if searchStr == "" {
+			return vm.BooleanValue(true), nil
+		}
+		if position >= utf16Len(thisStr) {
 			return vm.BooleanValue(false), nil
 		}
-		return vm.BooleanValue(strings.HasPrefix(thisStr[position:], searchStr)), nil
+		if wtf8.HasSurrogate(searchStr) {
+			return vm.BooleanValue(vm.UTF16HasPrefixAt(thisStr, searchStr, position)), nil
+		}
+		return vm.BooleanValue(strings.HasPrefix(thisStr[utf16ToByteOffset(thisStr, position):], searchStr)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("endsWith", vm.NewNativeFunction(1, false, "endsWith", func(args []vm.Value) (vm.Value, error) {
@@ -901,7 +993,12 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.BooleanValue(strings.HasSuffix(thisStr, "undefined")), nil
 		}
 		// Reject RegExp arguments
-		if isRegExp(args[0]) {
+		if isRE, err := (&regexpRT{vm: vmInstance}).isRegExp(args[0]); err != nil {
+			if err == ErrVMUnwinding {
+				return vm.Undefined, nil
+			}
+			return vm.Undefined, err
+		} else if isRE {
 			return vm.Undefined, vmInstance.NewTypeError("First argument to String.prototype.endsWith must not be a regular expression")
 		}
 		// Convert searchString - throws TypeError for Symbols
@@ -909,7 +1006,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		length := len(thisStr)
+		length := utf16Len(thisStr)
 		if len(args) >= 2 && args[1].Type() != vm.TypeUndefined {
 			// Convert position - throws TypeError for Symbols
 			lengthF, err := toNumberWithVM(vmInstance, args[1])
@@ -919,14 +1016,20 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			length = int(lengthF)
 			if length < 0 {
 				length = 0
-			} else if length > len(thisStr) {
-				length = len(thisStr)
+			} else if length > utf16Len(thisStr) {
+				length = utf16Len(thisStr)
 			}
 		}
-		if length < len(searchStr) {
+		if wtf8.HasSurrogate(searchStr) {
+			return vm.BooleanValue(vm.UTF16HasSuffixAt(thisStr, searchStr, length)), nil
+		}
+		// endPos is where the caller's `length` lands in bytes; the comparison
+		// below is byte-wise because searchStr is measured the same way.
+		endPos := utf16ToByteOffset(thisStr, length)
+		if endPos < len(searchStr) {
 			return vm.BooleanValue(false), nil
 		}
-		return vm.BooleanValue(strings.HasSuffix(thisStr[:length], searchStr)), nil
+		return vm.BooleanValue(strings.HasSuffix(thisStr[:endPos], searchStr)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("toLowerCase", vm.NewNativeFunction(0, false, "toLowerCase", func(args []vm.Value) (vm.Value, error) {
@@ -939,7 +1042,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		return vm.NewString(strings.ToLower(thisStr)), nil
+		return vm.NewString(jsToLower(thisStr)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("toUpperCase", vm.NewNativeFunction(0, false, "toUpperCase", func(args []vm.Value) (vm.Value, error) {
@@ -952,7 +1055,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		return vm.NewString(strings.ToUpper(thisStr)), nil
+		return vm.NewString(jsToUpper(thisStr)), nil
 	}))
 
 	// String.prototype.toLocaleLowerCase - returns string converted to lower case, according to locale
@@ -967,7 +1070,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, err
 		}
 		// For now, use simple lower case (proper locale support requires Intl)
-		return vm.NewString(strings.ToLower(thisStr)), nil
+		return vm.NewString(jsToLower(thisStr)), nil
 	}))
 
 	// String.prototype.toLocaleUpperCase - returns string converted to upper case, according to locale
@@ -982,7 +1085,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, err
 		}
 		// For now, use simple upper case (proper locale support requires Intl)
-		return vm.NewString(strings.ToUpper(thisStr)), nil
+		return vm.NewString(jsToUpper(thisStr)), nil
 	}))
 
 	// String.prototype.normalize - returns Unicode Normalization Form of the string
@@ -1000,7 +1103,10 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// Default form is "NFC"
 		formName := "NFC"
 		if len(args) >= 1 && args[0].Type() != vm.TypeUndefined {
-			formName = args[0].ToString()
+			formName, err = getStringValueWithVM(vmInstance, args[0])
+			if err != nil {
+				return vm.Undefined, err
+			}
 		}
 
 		var result string
@@ -1031,19 +1137,16 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, err
 		}
 
-		if len(args) < 1 {
-			return vm.NumberValue(0), nil
+		that, err := getStringValueWithVM(vmInstance, intlArg(args, 0))
+		if err != nil {
+			return vm.Undefined, err
 		}
-
-		compareStr := args[0].ToString()
-
-		// Simple comparison (proper locale support requires Intl.Collator)
-		if thisStr < compareStr {
-			return vm.NumberValue(-1), nil
-		} else if thisStr > compareStr {
-			return vm.NumberValue(1), nil
+		// ECMA-402: compare as new Intl.Collator(locales, options) would.
+		c, err := intlCollatorFor(vmInstance, intlArg(args, 1), intlArg(args, 2))
+		if err != nil {
+			return intlAbrupt(err)
 		}
-		return vm.NumberValue(0), nil
+		return vm.NumberValue(float64(c.compare(thisStr, that))), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("trim", vm.NewNativeFunction(0, false, "trim", func(args []vm.Value) (vm.Value, error) {
@@ -1060,7 +1163,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		return vm.NewString(trimECMAScriptWhitespace(thisStr)), nil
 	}))
 
-	stringProto.SetOwnNonEnumerable("trimStart", vm.NewNativeFunction(0, false, "trimStart", func(args []vm.Value) (vm.Value, error) {
+	trimStartFn := vm.NewNativeFunction(0, false, "trimStart", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
 		// RequireObjectCoercible: throw TypeError for null/undefined
 		if err := requireObjectCoercible(vmInstance, thisVal, "trimStart"); err != nil {
@@ -1072,9 +1175,12 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, err
 		}
 		return vm.NewString(trimLeftECMAScriptWhitespace(thisStr)), nil
-	}))
+	})
+	stringProto.SetOwnNonEnumerable("trimStart", trimStartFn)
+	// Annex B.2.3.4: trimLeft is the same function object as trimStart
+	stringProto.SetOwnNonEnumerable("trimLeft", trimStartFn)
 
-	stringProto.SetOwnNonEnumerable("trimEnd", vm.NewNativeFunction(0, false, "trimEnd", func(args []vm.Value) (vm.Value, error) {
+	trimEndFn := vm.NewNativeFunction(0, false, "trimEnd", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
 		// RequireObjectCoercible: throw TypeError for null/undefined
 		if err := requireObjectCoercible(vmInstance, thisVal, "trimEnd"); err != nil {
@@ -1086,7 +1192,10 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			return vm.Undefined, err
 		}
 		return vm.NewString(trimRightECMAScriptWhitespace(thisStr)), nil
-	}))
+	})
+	stringProto.SetOwnNonEnumerable("trimEnd", trimEndFn)
+	// Annex B.2.3.3: trimRight is the same function object as trimEnd
+	stringProto.SetOwnNonEnumerable("trimRight", trimEndFn)
 
 	// String.prototype.isWellFormed - checks if string has no lone surrogates (ES2024)
 	stringProto.SetOwnNonEnumerable("isWellFormed", vm.NewNativeFunction(0, false, "isWellFormed", func(args []vm.Value) (vm.Value, error) {
@@ -1170,18 +1279,22 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if err != nil {
 			return vm.Undefined, err
 		}
-		if len(args) < 1 {
-			return vm.NewString(""), nil
+		// n = ToIntegerOrInfinity(count); RangeError when negative or +Infinity.
+		nf, err := toIntegerOrInfinityF(vmInstance, argAt(args, 0))
+		if err != nil {
+			return vm.Undefined, err
 		}
-		count := int(args[0].ToFloat())
-		if count < 0 {
-			// TODO: Should throw RangeError
-			return vm.NewString(""), nil
+		if nf < 0 || math.IsInf(nf, 1) {
+			return vm.Undefined, vmInstance.NewRangeError("Invalid count value: " + vm.NumberValue(nf).ToString())
 		}
+		if nf*float64(utf16Len(thisStr)) > 1<<29 {
+			return vm.Undefined, vmInstance.NewRangeError("Invalid string length")
+		}
+		count := int(nf)
 		if count == 0 || thisStr == "" {
 			return vm.NewString(""), nil
 		}
-		return vm.NewString(strings.Repeat(thisStr, count)), nil
+		return vm.NewString(wtf8.JoinSurrogatePairs(strings.Repeat(thisStr, count))), nil
 	}))
 
 	// String.prototype.padStart - pads string at the start to reach target length
@@ -1228,24 +1341,19 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		fillLength := targetLength - stringLength
 		padUtf16 := vm.StringToUTF16(padString)
 
-		// Build the padding
-		var result strings.Builder
-		for result.Len() < fillLength {
+		// Build the padding in UTF-16 code units (fillLength counts units), then
+		// encode: a fill string's surrogates survive and are paired where adjacent.
+		padUnits := make([]uint16, 0, fillLength)
+		for len(padUnits) < fillLength && len(padUtf16) > 0 {
 			for _, unit := range padUtf16 {
-				if result.Len() >= fillLength {
+				if len(padUnits) >= fillLength {
 					break
 				}
-				result.WriteRune(rune(unit))
+				padUnits = append(padUnits, unit)
 			}
 		}
-		// Truncate if necessary and append original string
-		padding := result.String()
-		if len(vm.StringToUTF16(padding)) > fillLength {
-			// Truncate to exact fill length
-			padRunes := []rune(padding)
-			padding = string(padRunes[:fillLength])
-		}
-		return vm.NewString(padding + thisStr), nil
+		padding := vm.UTF16ToString(padUnits)
+		return vm.NewString(wtf8.Concat(padding, thisStr)), nil
 	}))
 
 	// String.prototype.padEnd - pads string at the end to reach target length
@@ -1292,24 +1400,19 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		fillLength := targetLength - stringLength
 		padUtf16 := vm.StringToUTF16(padString)
 
-		// Build the padding
-		var result strings.Builder
-		for result.Len() < fillLength {
+		// Build the padding in UTF-16 code units (fillLength counts units), then
+		// encode: a fill string's surrogates survive and are paired where adjacent.
+		padUnits := make([]uint16, 0, fillLength)
+		for len(padUnits) < fillLength && len(padUtf16) > 0 {
 			for _, unit := range padUtf16 {
-				if result.Len() >= fillLength {
+				if len(padUnits) >= fillLength {
 					break
 				}
-				result.WriteRune(rune(unit))
+				padUnits = append(padUnits, unit)
 			}
 		}
-		// Truncate if necessary and prepend original string
-		padding := result.String()
-		if len(vm.StringToUTF16(padding)) > fillLength {
-			// Truncate to exact fill length
-			padRunes := []rune(padding)
-			padding = string(padRunes[:fillLength])
-		}
-		return vm.NewString(thisStr + padding), nil
+		padding := vm.UTF16ToString(padUnits)
+		return vm.NewString(wtf8.Concat(thisStr, padding)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("concat", vm.NewNativeFunction(1, true, "concat", func(args []vm.Value) (vm.Value, error) {
@@ -1333,7 +1436,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			}
 			result += argStr
 		}
-		return vm.NewString(result), nil
+		return vm.NewString(wtf8.JoinSurrogatePairs(result)), nil
 	}))
 
 	stringProto.SetOwnNonEnumerable("split", vm.NewNativeFunction(2, false, "split", func(args []vm.Value) (vm.Value, error) {
@@ -1371,7 +1474,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				if splitter.IsCallable() {
 					// Call splitter with separator as 'this' and (O, limit) as arguments
 					vmInstance.EnterHelperCall()
-					result, err := vmInstance.Call(splitter, separatorArg, []vm.Value{thisVal, limitArg})
+					result, err := vmInstance.CallArgs2(splitter, separatorArg, thisVal, limitArg)
 					vmInstance.ExitHelperCall()
 					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
 						return vm.Undefined, nil
@@ -1457,34 +1560,91 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		}
 
 		if isRegExp {
-			// RegExp separator
+			// RegExp separator. This mirrors RegExp.prototype[Symbol.split]
+			// (which normally handles this via the lookup above); kept as a
+			// spec-correct fallback in case that lookup doesn't fire, and must
+			// interleave captured groups per ECMA-262, not just emit the pieces
+			// around each match.
 			regex := separatorArg.AsRegExpObject()
 			// Check for deferred compile error
 			if regex.HasCompileError() {
 				return vm.Undefined, vmInstance.NewSyntaxError("Invalid regular expression: " + regex.GetCompileError())
 			}
 
-			parts := regex.Split(thisStr, -1)
-			if uint32(len(parts)) > limit {
-				parts = parts[:limit]
+			if len(thisStr) == 0 {
+				if regex.MatchString("") {
+					return vm.NewArray(), nil
+				}
+				return vm.NewArrayWithArgs([]vm.Value{vm.NewString("")}), nil
 			}
-			elements := make([]vm.Value, len(parts))
-			for i, part := range parts {
-				elements[i] = vm.NewString(part)
+
+			var elements []vm.Value
+			appendLimited := func(v vm.Value) bool {
+				elements = append(elements, v)
+				return uint32(len(elements)) >= limit
+			}
+
+			allMatches := regex.FindAllStringSubmatchIndex(thisStr, -1)
+			p := 0
+		splitLoop:
+			for _, match := range allMatches {
+				matchStart, matchEnd := match[0], match[1]
+				if matchStart >= len(thisStr) {
+					break
+				}
+				if matchEnd == p {
+					continue
+				}
+				if appendLimited(vm.NewString(thisStr[p:matchStart])) {
+					break splitLoop
+				}
+				p = matchEnd
+				for i := 2; i < len(match); i += 2 {
+					var capVal vm.Value
+					if match[i] >= 0 && match[i+1] >= 0 {
+						capVal = vm.NewString(thisStr[match[i]:match[i+1]])
+					} else {
+						capVal = vm.Undefined
+					}
+					if appendLimited(capVal) {
+						break splitLoop
+					}
+				}
+			}
+			if uint32(len(elements)) < limit {
+				elements = append(elements, vm.NewString(thisStr[p:]))
 			}
 			return vm.NewArrayWithArgs(elements), nil
 		} else {
 			// String separator
-			if separator == "" {
-				// Split into individual characters
-				runes := []rune(thisStr)
-				count := uint32(len(runes))
-				if limit < count {
-					count = limit
+			if separator == "" || wtf8.HasSurrogate(separator) {
+				// Code-unit based split. "" yields one element per UTF-16 code unit (a
+				// surrogate pair becomes its two lone halves, as in JS), and a separator
+				// holding a lone surrogate can match half of a 4-byte character, which a
+				// byte-level strings.Split cannot see.
+				elements := []vm.Value{}
+				strLen := vm.UTF16Length(thisStr)
+				if separator == "" {
+					for i := 0; i < strLen && uint32(len(elements)) < limit; i++ {
+						if err := pollCancelled(vmInstance, i); err != nil {
+							return vm.Undefined, err
+						}
+						elements = append(elements, vm.NewString(vm.UTF16Substring(thisStr, i, i+1)))
+					}
+					return vm.NewArrayWithArgs(elements), nil
 				}
-				elements := make([]vm.Value, count)
-				for i := uint32(0); i < count; i++ {
-					elements[i] = vm.NewString(string(runes[i]))
+				sepLen := vm.UTF16Length(separator)
+				p := 0
+				for uint32(len(elements)) < limit {
+					q := vm.UTF16IndexOf(thisStr, separator, p)
+					if q < 0 {
+						break
+					}
+					elements = append(elements, vm.NewString(vm.UTF16Substring(thisStr, p, q)))
+					p = q + sepLen
+				}
+				if uint32(len(elements)) < limit {
+					elements = append(elements, vm.NewString(vm.UTF16Substring(thisStr, p, strLen)))
 				}
 				return vm.NewArrayWithArgs(elements), nil
 			}
@@ -1496,248 +1656,22 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			}
 			elements := make([]vm.Value, len(parts))
 			for i, part := range parts {
+				if err := pollCancelled(vmInstance, i); err != nil {
+					return vm.Undefined, err
+				}
 				elements[i] = vm.NewString(part)
 			}
 			return vm.NewArrayWithArgs(elements), nil
 		}
 	}))
 
-	stringProto.SetOwnNonEnumerable("replace", vm.NewNativeFunction(2, false, "replace", func(args []vm.Value) (vm.Value, error) {
-		thisVal := vmInstance.GetThis()
-		// RequireObjectCoercible: throw TypeError for null/undefined
-		if err := requireObjectCoercible(vmInstance, thisVal, "replace"); err != nil {
-			return vm.Undefined, err
-		}
+	stringProto.SetOwnNonEnumerable("replace", vm.NewNativeFunction(2, false, "replace", unwindSafe(func(args []vm.Value) (vm.Value, error) {
+		return stringReplace(vmInstance, false, args)
+	})))
 
-		// Get searchValue and replaceValue from args
-		var searchArg vm.Value
-		var replaceArg vm.Value
-		if len(args) > 0 {
-			searchArg = args[0]
-		} else {
-			searchArg = vm.Undefined
-		}
-		if len(args) > 1 {
-			replaceArg = args[1]
-		} else {
-			replaceArg = vm.Undefined
-		}
-
-		// Step 2: If searchValue is not null/undefined, check for Symbol.replace
-		if searchArg.Type() != vm.TypeUndefined && searchArg.Type() != vm.TypeNull {
-			vmInstance.EnterHelperCall()
-			replacer, ok, err := vmInstance.GetSymbolPropertyWithGetter(searchArg, SymbolReplace)
-			vmInstance.ExitHelperCall()
-			if err != nil {
-				return vm.Undefined, err
-			}
-			if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-				return vm.Undefined, nil
-			}
-
-			// If replacer exists and is callable, invoke it
-			if ok && replacer.Type() != vm.TypeUndefined && replacer.Type() != vm.TypeNull {
-				if replacer.IsCallable() {
-					vmInstance.EnterHelperCall()
-					result, err := vmInstance.Call(replacer, searchArg, []vm.Value{thisVal, replaceArg})
-					vmInstance.ExitHelperCall()
-					if err != nil {
-						return vm.Undefined, err
-					}
-					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-						return vm.Undefined, nil
-					}
-					return vm.NewString(result.ToString()), nil
-				}
-			}
-		}
-
-		// Fallback: Convert this to string
-		thisStr, err := getStringValueWithVM(vmInstance, thisVal)
-		if err != nil {
-			return vm.Undefined, err
-		}
-
-		// Convert searchArg to string
-		searchValue := searchArg.ToString()
-
-		// Check if replaceArg is callable
-		isCallable := replaceArg.IsCallable()
-
-		// Find first occurrence
-		idx := strings.Index(thisStr, searchValue)
-		if idx == -1 {
-			return vm.NewString(thisStr), nil
-		}
-
-		var replacement string
-		if isCallable {
-			// Call replacer function with (matched, position, string)
-			vmInstance.EnterHelperCall()
-			res, err := vmInstance.Call(replaceArg, vm.Undefined, []vm.Value{
-				vm.NewString(searchValue),
-				vm.NumberValue(float64(idx)),
-				vm.NewString(thisStr),
-			})
-			vmInstance.ExitHelperCall()
-			if err != nil {
-				return vm.Undefined, err
-			}
-			replacement = res.ToString()
-		} else {
-			// Process $ patterns in replacement string
-			replaceStr := replaceArg.ToString()
-			// For simple string search, we only have the match itself (no groups)
-			// Build a pseudo match slice: [start, end]
-			match := []int{idx, idx + len(searchValue)}
-			replacement = processStringReplacementPattern(thisStr, match, replaceStr)
-		}
-
-		result := thisStr[:idx] + replacement + thisStr[idx+len(searchValue):]
-		return vm.NewString(result), nil
-	}))
-
-	// String.prototype.replaceAll - replaces all occurrences of a search string/pattern
-	stringProto.SetOwnNonEnumerable("replaceAll", vm.NewNativeFunction(2, false, "replaceAll", func(args []vm.Value) (vm.Value, error) {
-		thisVal := vmInstance.GetThis()
-		// RequireObjectCoercible: throw TypeError for null/undefined
-		if err := requireObjectCoercible(vmInstance, thisVal, "replaceAll"); err != nil {
-			return vm.Undefined, err
-		}
-
-		// Get searchValue and replaceValue from args
-		var searchArg vm.Value
-		var replaceArg vm.Value
-		if len(args) > 0 {
-			searchArg = args[0]
-		} else {
-			searchArg = vm.Undefined
-		}
-		if len(args) > 1 {
-			replaceArg = args[1]
-		} else {
-			replaceArg = vm.Undefined
-		}
-
-		// Step 2: If searchValue is not null/undefined, check for Symbol.replace
-		if searchArg.Type() != vm.TypeUndefined && searchArg.Type() != vm.TypeNull {
-			// If it's a RegExp, check if it's global
-			if searchArg.IsRegExp() {
-				regexObj := searchArg.AsRegExpObject()
-				if !regexObj.IsGlobal() {
-					return vm.Undefined, vmInstance.NewTypeError("String.prototype.replaceAll called with a non-global RegExp argument")
-				}
-			}
-
-			vmInstance.EnterHelperCall()
-			replacer, ok, err := vmInstance.GetSymbolPropertyWithGetter(searchArg, SymbolReplace)
-			vmInstance.ExitHelperCall()
-			if err != nil {
-				return vm.Undefined, err
-			}
-			if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-				return vm.Undefined, nil
-			}
-
-			// If replacer exists and is callable, invoke it
-			if ok && replacer.Type() != vm.TypeUndefined && replacer.Type() != vm.TypeNull {
-				if replacer.IsCallable() {
-					vmInstance.EnterHelperCall()
-					result, err := vmInstance.Call(replacer, searchArg, []vm.Value{thisVal, replaceArg})
-					vmInstance.ExitHelperCall()
-					if err != nil {
-						return vm.Undefined, err
-					}
-					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-						return vm.Undefined, nil
-					}
-					return vm.NewString(result.ToString()), nil
-				}
-			}
-		}
-
-		// Fallback: Convert this to string
-		thisStr, err := getStringValueWithVM(vmInstance, thisVal)
-		if err != nil {
-			return vm.Undefined, err
-		}
-
-		// Convert searchArg to string
-		searchValue := searchArg.ToString()
-
-		// Check if replaceArg is callable
-		isCallable := replaceArg.IsCallable()
-
-		// Handle empty string search
-		if searchValue == "" {
-			// Empty string matches between every character
-			var result strings.Builder
-			runes := []rune(thisStr)
-			for i := 0; i <= len(runes); i++ {
-				var replacement string
-				if isCallable {
-					vmInstance.EnterHelperCall()
-					res, err := vmInstance.Call(replaceArg, vm.Undefined, []vm.Value{
-						vm.NewString(""),
-						vm.NumberValue(float64(i)),
-						vm.NewString(thisStr),
-					})
-					vmInstance.ExitHelperCall()
-					if err != nil {
-						return vm.Undefined, err
-					}
-					replacement = res.ToString()
-				} else {
-					match := []int{i, i}
-					replacement = processStringReplacementPattern(thisStr, match, replaceArg.ToString())
-				}
-				result.WriteString(replacement)
-				if i < len(runes) {
-					result.WriteRune(runes[i])
-				}
-			}
-			return vm.NewString(result.String()), nil
-		}
-
-		// Find all occurrences and replace
-		var result strings.Builder
-		lastIndex := 0
-		for {
-			idx := strings.Index(thisStr[lastIndex:], searchValue)
-			if idx == -1 {
-				break
-			}
-			idx += lastIndex // Convert to absolute index
-
-			// Add the part before the match
-			result.WriteString(thisStr[lastIndex:idx])
-
-			var replacement string
-			if isCallable {
-				vmInstance.EnterHelperCall()
-				res, err := vmInstance.Call(replaceArg, vm.Undefined, []vm.Value{
-					vm.NewString(searchValue),
-					vm.NumberValue(float64(idx)),
-					vm.NewString(thisStr),
-				})
-				vmInstance.ExitHelperCall()
-				if err != nil {
-					return vm.Undefined, err
-				}
-				replacement = res.ToString()
-			} else {
-				match := []int{idx, idx + len(searchValue)}
-				replacement = processStringReplacementPattern(thisStr, match, replaceArg.ToString())
-			}
-
-			result.WriteString(replacement)
-			lastIndex = idx + len(searchValue)
-		}
-
-		// Add the rest of the string
-		result.WriteString(thisStr[lastIndex:])
-		return vm.NewString(result.String()), nil
-	}))
+	stringProto.SetOwnNonEnumerable("replaceAll", vm.NewNativeFunction(2, false, "replaceAll", unwindSafe(func(args []vm.Value) (vm.Value, error) {
+		return stringReplace(vmInstance, true, args)
+	})))
 
 	stringProto.SetOwnNonEnumerable("match", vm.NewNativeFunction(1, false, "match", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
@@ -1843,7 +1777,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 	}))
 
 	// String.prototype.matchAll - returns an iterator of all matches
-	stringProto.SetOwnNonEnumerable("matchAll", vm.NewNativeFunction(1, false, "matchAll", func(args []vm.Value) (vm.Value, error) {
+	stringProto.SetOwnNonEnumerable("matchAll", vm.NewNativeFunction(1, false, "matchAll", unwindSafe(func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
 		// RequireObjectCoercible: throw TypeError for null/undefined
 		if err := requireObjectCoercible(vmInstance, thisVal, "matchAll"); err != nil {
@@ -1859,38 +1793,44 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// ECMAScript step 2: If regexp is neither undefined nor null,
 		// check for Symbol.matchAll method and call it if exists
 		if regexpArg.Type() != vm.TypeUndefined && regexpArg.Type() != vm.TypeNull {
-			// First check: if regexp is a RegExp, check if it's global (required for matchAll)
-			if regexpArg.IsRegExp() {
-				regexObj := regexpArg.AsRegExpObject()
-				if !regexObj.IsGlobal() {
-					return vm.Undefined, vmInstance.NewTypeError("String.prototype.matchAll called with a non-global RegExp argument")
-				}
-			}
-
-			// Check for Symbol.matchAll method
-			vmInstance.EnterHelperCall()
-			matcher, ok, err := vmInstance.GetSymbolPropertyWithGetter(regexpArg, SymbolMatchAll)
-			vmInstance.ExitHelperCall()
-			if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-				return vm.Undefined, nil
-			}
+			// Step 2.a-b: a regexp-like argument must be global.
+			rt := &regexpRT{vm: vmInstance}
+			isRE, err := rt.isRegExp(regexpArg)
 			if err != nil {
 				return vm.Undefined, err
 			}
-			if ok && matcher.Type() != vm.TypeUndefined && matcher.Type() != vm.TypeNull {
-				if matcher.IsCallable() {
-					// Call matcher with regexp as 'this' and (O) as argument
-					vmInstance.EnterHelperCall()
-					result, err := vmInstance.Call(matcher, regexpArg, []vm.Value{thisVal})
-					vmInstance.ExitHelperCall()
-					if vmInstance.IsUnwinding() || vmInstance.IsHandlerFound() {
-						return vm.Undefined, nil
-					}
-					if err != nil {
-						return vm.Undefined, err
-					}
-					return result, nil
+			if isRE {
+				flags, err := rt.get(regexpArg, "flags")
+				if err != nil {
+					return vm.Undefined, err
 				}
+				if flags.Type() == vm.TypeUndefined || flags.Type() == vm.TypeNull {
+					return vm.Undefined, vmInstance.NewTypeError("String.prototype.matchAll called with a RegExp whose flags are " + flags.ToString())
+				}
+				fs, err := rt.toStr(flags)
+				if err != nil {
+					return vm.Undefined, err
+				}
+				if !strings.Contains(fs, "g") {
+					return vm.Undefined, vmInstance.NewTypeError("String.prototype.matchAll called with a non-global RegExp argument")
+				}
+			}
+			// Step 2.c-d: GetMethod(regexp, @@matchAll), and call it.
+			matcher, err := getMethodSym(vmInstance, regexpArg, SymbolMatchAll, "Symbol.matchAll")
+			if err != nil {
+				return vm.Undefined, err
+			}
+			if matcher.Type() != vm.TypeUndefined {
+				vmInstance.EnterHelperCall()
+				result, err := vmInstance.Call(matcher, regexpArg, []vm.Value{thisVal})
+				vmInstance.ExitHelperCall()
+				if err != nil {
+					return vm.Undefined, err
+				}
+				if vmInstance.IsUnwinding() {
+					return vm.Undefined, ErrVMUnwinding
+				}
+				return result, nil
 			}
 		}
 
@@ -1957,7 +1897,7 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// Fallback: no Symbol.matchAll method
 		return vm.Undefined, vmInstance.NewTypeError("RegExp.prototype[@@matchAll] is not a function")
-	}))
+	})))
 
 	stringProto.SetOwnNonEnumerable("search", vm.NewNativeFunction(1, false, "search", func(args []vm.Value) (vm.Value, error) {
 		thisVal := vmInstance.GetThis()
@@ -2122,14 +2062,14 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 
 		// If called with 'new', return a String wrapper object
 		if vmInstance.IsConstructorCall() {
-			return vmInstance.NewStringObject(primitiveValue), nil
+			return withNewTargetPrototype(vmInstance, vmInstance.NewStringObject(primitiveValue), "%StringPrototype%")
 		}
 		// Otherwise, return primitive string (type coercion)
 		return vm.NewString(primitiveValue), nil
 	})
 
 	// Add prototype property
-	ctorWithProps.AsNativeFunctionWithProps().Properties.SetOwnNonEnumerable("prototype", vm.NewValueFromPlainObject(stringProto))
+	ctorWithProps.AsNativeFunctionWithProps().Properties.DefineFixedProperty("prototype", vm.NewValueFromPlainObject(stringProto))
 
 	// Add static methods
 	// ECMAScript spec: String.fromCharCode.length = 1
@@ -2137,8 +2077,9 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		if len(args) == 0 {
 			return vm.NewString(""), nil
 		}
-		// Use runes to properly handle Unicode code points
-		result := make([]rune, len(args))
+		// Collect UTF-16 code units; UTF16ToString pairs adjacent surrogates and
+		// keeps lone ones as WTF-8 (string(rune) would turn them into U+FFFD).
+		units := make([]uint16, len(args))
 		for i, arg := range args {
 			// BigInt to Number throws TypeError per ECMAScript
 			if arg.Type() == vm.TypeBigInt {
@@ -2159,9 +2100,9 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 				// Truncate to integer and mask to 16 bits
 				code = int(math.Trunc(num)) & 0xFFFF
 			}
-			result[i] = rune(code)
+			units[i] = uint16(code)
 		}
-		return vm.NewString(string(result)), nil
+		return vm.NewString(vm.UTF16ToString(units)), nil
 	}))
 
 	// String.fromCodePoint - creates string from code points (supports full Unicode range)
@@ -2194,10 +2135,15 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 			if codePoint < 0 || codePoint > 0x10FFFF {
 				return vm.Undefined, vmInstance.NewRangeError("Invalid code point " + fmt.Sprintf("%d", codePoint))
 			}
-			// Convert code point to string (handles surrogate pairs automatically)
-			result.WriteRune(rune(codePoint))
+			// Surrogate code points are legal here and must survive as WTF-8 (WriteRune
+			// would emit U+FFFD); an adjacent lead+trail pair is joined below.
+			if codePoint >= 0xD800 && codePoint <= 0xDFFF {
+				wtf8.WriteCodeUnit(&result, uint16(codePoint))
+			} else {
+				result.WriteRune(rune(codePoint))
+			}
 		}
-		return vm.NewString(result.String()), nil
+		return vm.NewString(wtf8.JoinSurrogatePairs(result.String())), nil
 	}))
 
 	// String.raw - template tag function for raw string literals (21.1.2.4)
@@ -2300,70 +2246,14 @@ func (s *StringInitializer) InitRuntime(ctx *RuntimeContext) error {
 		// Create a string iterator object
 		return createStringIterator(vmInstance, thisStr), nil
 	})
-	stringProto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolIterator), strIterFn, nil, nil, nil)
+	strIterW, strIterE, strIterC := true, false, true
+	stringProto.DefineOwnPropertyByKey(vm.NewSymbolKey(SymbolIterator), strIterFn, &strIterW, &strIterE, &strIterC)
 
 	// Set String prototype in VM
 	vmInstance.StringPrototype = vm.NewValueFromPlainObject(stringProto)
 
 	// Register String constructor as global
 	return ctx.DefineGlobal("String", stringCtor)
-}
-
-// createMatchAllIterator creates an iterator for String.prototype.matchAll
-func createMatchAllIterator(vmInstance *vm.VM, str string, allMatches [][]int) vm.Value {
-	// Create iterator object inheriting from %RegExpStringIteratorPrototype%
-	iterator := vm.NewObject(vmInstance.RegExpStringIteratorPrototype).AsPlainObject()
-
-	// Iterator state: current match index
-	currentMatchIndex := 0
-
-	// Add next() method to iterator
-	iterator.SetOwnNonEnumerable("next", vm.NewNativeFunction(0, false, "next", func(args []vm.Value) (vm.Value, error) {
-		// Create iterator result object {value, done}
-		result := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
-
-		if currentMatchIndex >= len(allMatches) {
-			// Iterator is exhausted
-			result.SetOwn("value", vm.Undefined)
-			result.SetOwn("done", vm.BooleanValue(true))
-		} else {
-			// Get current match indices
-			matchIndices := allMatches[currentMatchIndex]
-
-			// Create match result array (similar to RegExp.exec result)
-			matchResult := vm.NewArray()
-			arr := matchResult.AsArray()
-
-			// Add full match first
-			if matchIndices[0] >= 0 && matchIndices[1] >= 0 {
-				arr.Append(vm.NewString(str[matchIndices[0]:matchIndices[1]]))
-			} else {
-				arr.Append(vm.Undefined)
-			}
-
-			// Add capture groups
-			for i := 2; i < len(matchIndices); i += 2 {
-				if matchIndices[i] >= 0 && matchIndices[i+1] >= 0 {
-					arr.Append(vm.NewString(str[matchIndices[i]:matchIndices[i+1]]))
-				} else {
-					arr.Append(vm.Undefined)
-				}
-			}
-
-			// Add index property
-			arr.SetOwn("index", vm.NumberValue(float64(matchIndices[0])))
-			// Add input property
-			arr.SetOwn("input", vm.NewString(str))
-
-			result.SetOwn("value", matchResult)
-			result.SetOwn("done", vm.BooleanValue(false))
-			currentMatchIndex++
-		}
-
-		return vm.NewValueFromPlainObject(result), nil
-	}))
-
-	return vm.NewValueFromPlainObject(iterator)
 }
 
 // createStringIterator creates an iterator object for string iteration
@@ -2378,4 +2268,46 @@ func createStringIterator(vmInstance *vm.VM, str string) vm.Value {
 	iterator.SetOwnNonEnumerable("next", makeBuiltinIterNext(vmInstance, state))
 
 	return vm.NewValueFromPlainObject(iterator)
+}
+
+// jsToUpper and jsToLower are the locale-independent full case mappings of
+// String.prototype.toUpperCase/toLowerCase (22.1.3.30-31): they use
+// SpecialCasing.txt's one-to-many mappings (ß -> SS, ﬁ -> FI, İ -> i̇) and
+// the Final_Sigma rule, which unicode.ToUpper's rune-for-rune mapping can't.
+// x/text passes WTF-8 lone surrogates through unchanged. A Caser carries
+// state, so each call builds its own.
+func jsToUpper(s string) string {
+	if isASCII(s) {
+		return strings.ToUpper(s)
+	}
+	return cases.Upper(language.Und).String(s)
+}
+
+func jsToLower(s string) string {
+	if isASCII(s) {
+		return strings.ToLower(s)
+	}
+	return cases.Lower(language.Und).String(s)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// toIntegerOrInfinityF is ToIntegerOrInfinity with exceptions propagated, as
+// a float64 so that the infinities survive.
+func toIntegerOrInfinityF(vmi *vm.VM, v vm.Value) (float64, error) {
+	f, err := toNumberWithVM(vmi, v)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(f) {
+		return 0, nil
+	}
+	return math.Trunc(f) + 0, nil
 }

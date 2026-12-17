@@ -20,6 +20,39 @@ type ModuleBindings struct {
 
 	// Module dependencies (for circular dependency detection)
 	Dependencies map[string]bool // Set of module paths this module depends on
+
+	// StarReExports maps each name a bare `export * from` flattened into this
+	// module to its source module. The name is still installed as a local
+	// copy (see compileExportAllDeclaration), but the live binding is the
+	// source module's, which the VM follows through GetReExports
+	// (paserati#527).
+	StarReExports map[string]string
+
+	// TopLevelDeclNames names this module's own top-level var/let/const/class
+	// declarations (populated once, at the root compiler, before any hoisted
+	// function body compiles - see Compile's pre-registration step). A
+	// hoisted function's body compiled before its module's own var/let/const/
+	// class declaration is reached resolves that name via the general "not
+	// found in any scope, treat as external global" fallback
+	// (compileIdentifier's !found case, and the analogous fallbacks in
+	// compileAssignmentExpression). That fallback must know whether the name
+	// belongs to *this module* (in which case it needs moduleGlobalKey's
+	// namespaced heap key, matching where the real declaration will later
+	// write) or is a genuinely external/undeclared global (which must NOT be
+	// namespaced). See paserati#117 (which introduced this for let/const
+	// only) and paserati#119 (which extended it to var and class - the
+	// pre-registration step a few lines up already computed the namespaced
+	// heap key for var names via moduleGlobalKey, but nothing told this
+	// fallback to use it, so a hoisted function referencing its own module's
+	// top-level var or class still got a ReferenceError).
+	TopLevelDeclNames map[string]bool
+
+	// ExplicitExports names every export this module declares itself: local
+	// exports and indirect ones (`export { x } from`, `export * as ns from`),
+	// but not names flattened in by a bare `export * from`. These always win
+	// over a star export of the same name, wherever they appear in the
+	// source (ResolveExport, paserati#562). Populated with TopLevelDeclNames.
+	ExplicitExports map[string]bool
 }
 
 // ImportReference represents an imported name's runtime binding information
@@ -132,7 +165,7 @@ func (mb *ModuleBindings) ResolveImportedValue(localName string) vm.Value {
 
 	// Try to resolve the value from the source module using ModuleLoader
 	if mb.ModuleLoader != nil {
-		if sourceModule := mb.ModuleLoader.GetModule(reference.SourceModule); sourceModule != nil {
+		if sourceModule := mb.ModuleLoader.GetModule(reference.SourceModule, mb.ModulePath); sourceModule != nil {
 			// Look up the exported value from the source module
 			if reference.ImportType == ImportNamespaceRef {
 				// For namespace imports, create a namespace object with all exports
@@ -223,6 +256,12 @@ func (mb *ModuleBindings) UpdateExportValue(exportName string, newValue vm.Value
 func (mb *ModuleBindings) IsImported(name string) bool {
 	_, exists := mb.ImportedNames[name]
 	return exists
+}
+
+// isImportBinding reports whether an identifier that resolved to no local
+// binding names one of this module's import bindings.
+func (c *Compiler) isImportBinding(name string) bool {
+	return c.IsModuleMode() && c.moduleBindings.IsImported(name)
 }
 
 // IsExported checks if a name is an exported binding
