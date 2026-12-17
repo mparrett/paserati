@@ -29,6 +29,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,10 +45,18 @@ func main() {
 		outPath   = flag.String("out", "", "append StreamRecord JSONL here (default: stdout)")
 		timestamp = flag.String("timestamp", "", "RFC3339 capture time (default: now, UTC)")
 		refPath   = flag.String("refset", "", "restrict the sum to this pinned reference set (docs/perf/test262-refset.txt)")
+		passing   = flag.Bool("passing", false, "print the contributing test paths, sorted, one per line, and exit (input for a new refset)")
 	)
 	flag.Parse()
 
 	out := readResults(*inPath)
+
+	if *passing {
+		for _, p := range contributingPaths(out) {
+			fmt.Println(p)
+		}
+		return
+	}
 
 	capturedAt := strings.TrimSpace(*timestamp)
 	if capturedAt == "" {
@@ -177,7 +186,7 @@ func buildRecords(out test262.Output, capturedAt string, ref *refset) []perfdata
 	total := &acc{}
 
 	for _, r := range out.Results {
-		if !r.Passed || r.TimedOut {
+		if !contributes(r) {
 			continue
 		}
 		if ref != nil && !ref.members[r.Path] {
@@ -260,6 +269,22 @@ func topLevelSuite(path string) string {
 	return "unknown"
 }
 
+// contributes is the one rule for which results count toward a sum. A refset is
+// built from contributingPaths, so the two cannot disagree about membership.
+func contributes(r test262.Result) bool { return r.Passed && !r.TimedOut }
+
+// contributingPaths lists the paths that contribute to a run's sum, sorted.
+func contributingPaths(out test262.Output) []string {
+	var ps []string
+	for _, r := range out.Results {
+		if contributes(r) {
+			ps = append(ps, r.Path)
+		}
+	}
+	sort.Strings(ps)
+	return ps
+}
+
 func readResults(inPath string) test262.Output {
 	f := os.Stdin
 	if inPath != "" {
@@ -277,7 +302,30 @@ func readResults(inPath string) test262.Output {
 	if len(out.Results) == 0 {
 		die("no results in input (did the run produce -json output?)")
 	}
+	for i := range out.Results {
+		out.Results[i].Path = corpusPath(out.Results[i].Path)
+	}
 	return out
+}
+
+// corpusPath spells a result path the way the refset does: test262/test/<rel>.
+//
+// The runner used to report the path as found by walking -path ./test262, which
+// is that spelling already. Since upstream b6f100f1 it resolves -path to an
+// absolute, symlink-free directory first, so results carry the checkout's
+// location. Every comparison here is by path — refset membership and set_hash
+// alike — so an absolute path matched no member (test262.total read 0) and would
+// make set_hash differ between any two machines.
+func corpusPath(p string) string {
+	p = filepath.ToSlash(p)
+	const root = "test262/test/"
+	if strings.HasPrefix(p, root) {
+		return p
+	}
+	if i := strings.LastIndex(p, "/"+root); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 func writeRecords(records []perfdata.StreamRecord, outPath string) {

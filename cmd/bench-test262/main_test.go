@@ -237,3 +237,38 @@ func TestSetHashExcludesFailedAndTimedOut(t *testing.T) {
 		t.Fatalf("passing-only set must match the clean run: h %q vs %q", hN, hC)
 	}
 }
+
+// The runner reports absolute paths since upstream b6f100f1; the refset and
+// set_hash are spelled relative to the checkout. Both spellings must agree.
+func TestCorpusPathCanonicalizesAbsolutePaths(t *testing.T) {
+	cases := map[string]string{
+		"/home/runner/work/paserati/paserati/test262/test/built-ins/Array/isArray/15.4.3.2-0-1.js": "test262/test/built-ins/Array/isArray/15.4.3.2-0-1.js",
+		"test262/test/language/types/x.js":  "test262/test/language/types/x.js",
+		"/Users/x/test262/test/annexB/y.js": "test262/test/annexB/y.js",
+		"elsewhere/z.js":                    "elsewhere/z.js",
+	}
+	for in, want := range cases {
+		if got := corpusPath(in); got != want {
+			t.Errorf("corpusPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// -passing feeds a new refset, so it must list exactly the set a sum counts:
+// passed and not timed out, in canonical spelling, sorted.
+func TestContributingPathsMatchesTheSumsSet(t *testing.T) {
+	out := test262.Output{Results: []test262.Result{
+		{Path: "test262/test/language/b.js", Passed: true},
+		{Path: "test262/test/built-ins/a.js", Passed: true},
+		{Path: "test262/test/built-ins/slow.js", Passed: true, TimedOut: true},
+		{Path: "test262/test/built-ins/fail.js", Passed: false},
+	}}
+	got := contributingPaths(out)
+	want := []string{"test262/test/built-ins/a.js", "test262/test/language/b.js"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("contributingPaths = %v, want %v", got, want)
+	}
+	if setHash(got) != buildRecords(out, "2026-01-01T00:00:00Z", nil)[0].SetHash {
+		t.Fatalf("refset digest differs from the total record's set_hash")
+	}
+}
