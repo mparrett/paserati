@@ -9,6 +9,9 @@
 #   -r, --region R      default us-west-2
 #   -t, --type T        instance type (default c7a.2xlarge; fixed-performance only)
 #   -g, --go V          Go toolchain to install (default 1.26.0; match the corpus)
+#   -a, --ami ID        AMI override. The default is pinned in us-west-2; another
+#                       region needs that same image's ID there (same name, owner
+#                       137112412989), or the kernel under the session changes.
 #   -w, --watchdog M    dead-man switch, minutes (default 300)
 #   -n, --name N        tag/keypair/SG basename (default paserati-perf)
 #   -s, --state DIR     where ids and the key live (default ./.perf-box)
@@ -39,6 +42,7 @@ set -uo pipefail
 REGION=us-west-2
 ITYPE=c7a.2xlarge
 GOVER=1.26.0
+AMI_OVERRIDE=""
 WATCHDOG=300
 NAME=paserati-perf
 STATE=./.perf-box
@@ -57,6 +61,7 @@ while [ $# -gt 0 ]; do
     -r|--region)   REGION="${2:?}"; shift 2;;
     -t|--type)     ITYPE="${2:?}"; shift 2;;
     -g|--go)       GOVER="${2:?}"; shift 2;;
+    -a|--ami)      AMI_OVERRIDE="${2:?}"; shift 2;;
     -w|--watchdog) WATCHDOG="${2:?}"; shift 2;;
     -n|--name)     NAME="${2:?}"; shift 2;;
     -s|--state)    STATE="${2:?}"; shift 2;;
@@ -78,7 +83,7 @@ up)
 
   # AL2023 x86_64. Pinned rather than looked up: an AMI that changes under you
   # changes the kernel a session is measured on.
-  AMI=ami-0b76d82b547c3c077
+  AMI="${AMI_OVERRIDE:-ami-0b76d82b547c3c077}"
 
   MYIP="$(curl -s -4 https://checkip.amazonaws.com | tr -d '\n')" || die "cannot determine my IP"
   VPC="$(aws ec2 describe-vpcs --region "$REGION" --filters Name=isDefault,Values=true \
