@@ -323,7 +323,7 @@ func TestRegisterDirectoryMoveRelocatesAndCopies(t *testing.T) {
 
 func TestRegisterDirectoryMoveOverflowLeavesOldWindowIntact(t *testing.T) {
 	d := newRegisterDirectory(1) // only 1 block available - no room to move into
-	_, _, _, _ = d.push(10)         // padding, so the frame's window starts at offset 10
+	_, _, _, _ = d.push(10)      // padding, so the frame's window starts at offset 10
 	win, start, _, ok := d.push(240)
 	if !ok {
 		t.Fatalf("push(240) failed")
@@ -344,5 +344,159 @@ func TestRegisterDirectoryMoveOverflowLeavesOldWindowIntact(t *testing.T) {
 	}
 	if d.mark() != (registerMark{block: start.block, offset: start.offset + 240}) {
 		t.Fatalf("expected cursor restored to just past the untouched old window")
+	}
+}
+
+// Issue #773: slots released by a pop are cleared by the next sweep, and a
+// sweep never touches live windows.
+func TestRegisterDirectorySweepClearsReleasedSlots(t *testing.T) {
+	d := newRegisterDirectory(10)
+	fill := func(w []Value) {
+		for i := range w {
+			w[i] = NewString("retained")
+		}
+	}
+	base, m0, _, _ := d.push(4)
+	fill(base)
+
+	// Same-block pop: only the released window is cleared.
+	w1, _, r1, _ := d.push(10)
+	fill(w1)
+	d.popTo(r1)
+	d.sweepStale()
+	for i, v := range d.blocks[0].data[4:14] {
+		if v != Undefined {
+			t.Fatalf("slot %d still holds a value after a same-block pop and sweep", 4+i)
+		}
+	}
+	for i, v := range d.blocks[0].data[:4] {
+		if v == Undefined {
+			t.Fatalf("live slot %d was cleared by sweeping above it", i)
+		}
+	}
+
+	// Cross-block pop: fill enough windows to span three blocks, pop them all.
+	var marks []registerMark
+	for d.mark().block < 2 {
+		w, _, r, ok := d.push(100)
+		if !ok {
+			t.Fatalf("push(100) failed")
+		}
+		fill(w)
+		marks = append(marks, r)
+	}
+	blocks := append([]*registerBlock(nil), d.blocks...)
+	d.popTo(marks[0])
+	d.sweepStale()
+	for b, blk := range blocks {
+		lo := 0
+		if b == 0 {
+			lo = 4
+		}
+		for i, v := range blk.data[lo:] {
+			if v != Undefined {
+				t.Fatalf("block %d slot %d still holds a value after a cross-block pop and sweep", b, lo+i)
+			}
+		}
+	}
+	if d.blocks[0].data[0] == Undefined {
+		t.Fatalf("the base window was cleared by a sweep")
+	}
+	d.popTo(m0)
+}
+
+// Blocks dropped by trim must not stay reachable through the slice's
+// capacity once a sweep has run.
+func TestRegisterDirectoryTrimDropsBlockPointers(t *testing.T) {
+	d := newRegisterDirectory(64)
+	_, m0, _, _ := d.push(1)
+	for d.mark().block < registerDirectoryReserveBlocks+6 {
+		if _, _, _, ok := d.push(200); !ok {
+			t.Fatalf("push(200) failed")
+		}
+	}
+	d.popTo(m0)
+	d.sweepStale()
+	full := d.blocks[:cap(d.blocks)]
+	for i := len(d.blocks); i < len(full); i++ {
+		if full[i] != nil {
+			t.Fatalf("block pointer %d is still held in the slice capacity after trim and sweep", i)
+		}
+	}
+}
+
+// popTo leaves a small stale region alone and sweeps once it passes the slack.
+func TestRegisterDirectoryPopSweepsPastSlack(t *testing.T) {
+	d := newRegisterDirectory(10)
+	base, _, _, _ := d.push(4)
+	base[0] = NewString("live")
+	d.sweepStale()
+
+	fill := func(w []Value) {
+		for i := range w {
+			w[i] = NewString("retained")
+		}
+	}
+	w, _, r, _ := d.push(8)
+	fill(w)
+	d.popTo(r)
+	if w[0] == Undefined {
+		t.Fatalf("popTo swept a stale region within the slack")
+	}
+
+	// Two frames; returning from both leaves more than the slack stale.
+	w1, _, r1, _ := d.push(100)
+	fill(w1)
+	w2, _, r2, _ := d.push(100)
+	fill(w2)
+	d.popTo(r2)
+	if w2[0] == Undefined {
+		t.Fatalf("popTo swept 100 stale slots, within the slack of %d", registerSweepSlack)
+	}
+	d.popTo(r1)
+	for i, v := range d.blocks[0].data[4:204] {
+		if v != Undefined {
+			t.Fatalf("stale slot %d survived although the stale region passed the slack", 4+i)
+		}
+	}
+	if base[0] == Undefined {
+		t.Fatalf("a live slot below the cursor was cleared")
+	}
+	if want := d.cur.block*registerBlockSize + d.cur.offset; d.high != want {
+		t.Fatalf("high-water mark %d not reset to the cursor (%d)", d.high, want)
+	}
+}
+
+// A deep unwind made only of pops (no calls in between) must never leave
+// more stale slots than the slack plus one frame.
+func TestRegisterDirectoryDeepUnwindBoundsStaleSlots(t *testing.T) {
+	d := newRegisterDirectory(64)
+	const frame = 20
+	var marks []registerMark
+	var wins [][]Value
+	for i := 0; i < 200; i++ {
+		w, _, r, ok := d.push(frame)
+		if !ok {
+			t.Fatalf("push failed at depth %d", i)
+		}
+		for j := range w {
+			w[j] = NewString("retained")
+		}
+		marks = append(marks, r)
+		wins = append(wins, w)
+	}
+	for i := len(marks) - 1; i >= 0; i-- {
+		d.popTo(marks[i])
+		stale := 0
+		for k := i; k < len(wins); k++ {
+			for _, v := range wins[k] {
+				if v != Undefined {
+					stale++
+				}
+			}
+		}
+		if stale > registerSweepSlack+frame {
+			t.Fatalf("%d stale slots after unwinding to depth %d (slack %d)", stale, i, registerSweepSlack)
+		}
 	}
 }

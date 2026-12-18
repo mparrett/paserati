@@ -68,7 +68,8 @@ paserati-v8bench-prof
 typescript.js
 GEMINI.md
 CLAUDE.md
-.claude/
+.claude/*
+!.claude/settings.json
 .cursor/
 
 # perf-session box state — holds a private key (perf-session-box.sh -s default)

@@ -104,6 +104,12 @@ type registerDirectory struct {
 	// array had, while typical workloads (many frames packed per block) use
 	// far less.
 	maxBlocks int
+
+	// high is the highest position the cursor has reached since the last
+	// sweepStale, as a linear slot index (block*registerBlockSize + offset):
+	// every slot at or above it holds the zero Value, and slots between the
+	// cursor and it may still hold what returned frames left there.
+	high int
 }
 
 // newRegisterDirectory creates an empty directory with no blocks allocated
@@ -136,7 +142,8 @@ func (d *registerDirectory) reset() {
 			blk.data[j] = Undefined
 		}
 	}
-	d.popTo(registerMark{block: 0, offset: 0})
+	d.cur = registerMark{block: 0, offset: 0}
+	d.sweepStale() // trims to the reserve and drops the trimmed block pointers
 }
 
 // RegisterDirectoryBlockCount returns the number of blocks currently
@@ -213,6 +220,9 @@ func (d *registerDirectory) push(n int) (window []Value, start registerMark, rel
 	start = d.cur
 	window = d.blocks[d.cur.block].data[d.cur.offset : d.cur.offset+n]
 	d.cur.offset += n
+	if lin := d.cur.block*registerBlockSize + d.cur.offset; lin > d.high {
+		d.high = lin
+	}
 	return window, start, release, true
 }
 
@@ -227,14 +237,71 @@ func (d *registerDirectory) window(start registerMark, n int) []Value {
 
 // popTo restores the directory's cursor to a previously recorded mark,
 // releasing every register allocated since (LIFO, so this is always exactly
-// "everything the popped frame and anything it called are done with") and
-// opportunistically trims trailing now-empty blocks back to a bounded
-// reserve. Because push/pop are strictly LIFO, this alone is always
+// "everything the popped frame and anything it called are done with"). Because push/pop are strictly LIFO, this alone is always
 // correct - unlike the old `nextRegSlot -= amount`, there is no amount that
 // can be wrong.
+//
+// Released slots are NOT cleared here: a memclr on every return is
+// measurable on call-heavy code (about 8% on a tight recursion), and so is
+// even a per-return counter. Instead popTo only compares the cursor with
+// the high-water mark, and sweepStale clears the stale region once it has
+// grown past registerSweepSlack slots (issue #773). Trimming trailing
+// blocks happens in the same sweep.
 func (d *registerDirectory) popTo(mark registerMark) {
 	d.cur = mark
-	d.trim()
+	if d.high-(mark.block*registerBlockSize+mark.offset) > registerSweepSlack {
+		d.sweepStale()
+	}
+}
+
+// registerSweepSlack is how many released register slots may sit between
+// the cursor and the high-water mark before popTo sweeps them. Stale slots
+// keep their referents alive, so this bounds retention to that many Values;
+// in exchange a call/return loop at one depth, or a recursion moving up and
+// down within the slack, never sweeps at all (its windows are simply
+// reused), so the common return path pays one compare.
+//
+// Triggering on the garbage collector instead (sweep once per GC cycle) does
+// not work: the collector counts each cycle's stale data as live, paces the
+// next cycle further out, and retention compounds - util.inspect on a
+// 1000-node chain still reached 5 GB that way.
+const registerSweepSlack = 128
+
+// sweepStale clears the slots between the cursor and the highest position
+// reached since the last sweep. Those slots belong to frames that have
+// returned, but still hold whatever Values those frames left, and so keep
+// them reachable until a later call happens to overwrite the same slots. A
+// recursion returning a larger string at each level otherwise retains every
+// level's string - O(depth x size) live memory instead of O(size).
+//
+//go:noinline
+func (d *registerDirectory) sweepStale() {
+	cur := d.cur
+	high := registerMark{block: d.high / registerBlockSize, offset: d.high % registerBlockSize}
+	if high.block == cur.block {
+		if high.offset > cur.offset && cur.block < len(d.blocks) {
+			clear(d.blocks[cur.block].data[cur.offset:high.offset])
+		}
+	} else if high.block > cur.block {
+		if cur.block < len(d.blocks) {
+			clear(d.blocks[cur.block].data[cur.offset:])
+		}
+		for b := cur.block + 1; b <= high.block && b < len(d.blocks); b++ {
+			if b == high.block {
+				clear(d.blocks[b].data[:high.offset])
+			} else {
+				clear(d.blocks[b].data[:])
+			}
+		}
+	}
+	d.high = cur.block*registerBlockSize + cur.offset
+	if len(d.blocks) > cur.block+1+registerDirectoryReserveBlocks {
+		d.trim()
+		// Blocks trim dropped are still referenced from the slice's
+		// capacity; nil those pointers so the blocks can be collected.
+		full := d.blocks[:cap(d.blocks)]
+		clear(full[len(d.blocks):])
+	}
 }
 
 // trim releases blocks beyond a small fixed reserve past the current
@@ -301,6 +368,9 @@ func (d *registerDirectory) tryExpand(start registerMark, oldSize, newSize int) 
 		return nil, false
 	}
 	d.cur = registerMark{block: start.block, offset: start.offset + newSize}
+	if lin := d.cur.block*registerBlockSize + d.cur.offset; lin > d.high {
+		d.high = lin
+	}
 	return d.blocks[start.block].data[start.offset : start.offset+newSize], true
 }
 
