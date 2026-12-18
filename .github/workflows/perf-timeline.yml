@@ -352,6 +352,16 @@ jobs:
         run: |
           set -euo pipefail
           out="${{ steps.snap.outputs.out }}"
+          # The v2 refset is defined for the runner upstream b6f100f1 introduced
+          # (every test timed in both strict modes, outcomes judged strictly). An
+          # older target runs the old runner, which still passes every v2 member,
+          # so its set_hash would MATCH v2 and its single-mode times would plot on
+          # the v2 line as a ~2x speedup. Skip the macro there; micro and Octane
+          # still publish.
+          if ! git merge-base --is-ancestor b6f100f1324c13a7bd6f74ed5d7960eac27a2218 HEAD; then
+            echo "test262: target predates the b6f100f1 runner, which refset v2 requires; skipped"
+            exit 0
+          fi
           ./setup-test262.sh
           anchor_ns="$(jq -r '.anchor.ns_per_op' "$out")"
 
