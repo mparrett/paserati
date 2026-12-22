@@ -413,6 +413,15 @@ type VM struct {
 	SymbolDispose            Value
 	SymbolAsyncDispose       Value
 
+	// hasInstanceLockedProto is the last Function.prototype found to own
+	// hasInstanceLockedFor as a non-writable, non-configurable data property
+	// (see intrinsicHasInstance). Such a property can never change, so the
+	// check holds for that pair for good. The pair matters: NewContext
+	// replaces FunctionProtoHasInstance, and the old realm's handler is then
+	// no longer the intrinsic.
+	hasInstanceLockedProto *PlainObject
+	hasInstanceLockedFor   Value
+
 	// %ThrowTypeError% intrinsic - singleton function used for strict mode arguments callee/caller
 	// Per ECMAScript spec, this function is NOT extensible (unlike normal functions)
 	ThrowTypeErrorFunc Value
@@ -4323,7 +4332,7 @@ startExecution:
 
 			// 2-4. Check for Symbol.hasInstance method
 			var hasInstanceHandler Value = Undefined
-			if constructorVal.IsObject() || constructorVal.IsCallable() {
+			if (constructorVal.IsObject() || constructorVal.IsCallable()) && !vm.intrinsicHasInstance(constructorVal) {
 				// Try to get @@hasInstance from the constructor
 				// Per spec: GetMethod may throw an error (e.g., from getter)
 				frame.ip = ip
@@ -9396,6 +9405,28 @@ startExecution:
 						registers[destReg] = Undefined
 					}
 				}
+
+			case TypeBigInt:
+				frame.ip = ip
+				res, handled, gerr := vm.getIndexOnBigInt(baseVal, indexVal)
+				if !handled {
+					// The key's own toString/valueOf threw.
+					if vm.unwinding {
+						return InterpretRuntimeError, Undefined
+					}
+					vm.handlerFound = false
+					goto reloadFrame
+				}
+				if gerr != nil {
+					if ee, ok := gerr.(ExceptionError); ok {
+						vm.throwException(ee.GetExceptionValue())
+					}
+					if vm.unwinding {
+						return InterpretRuntimeError, Undefined
+					}
+					goto reloadFrame
+				}
+				registers[destReg] = res
 
 			default:
 				// Check if we're trying to index null or undefined - throw TypeError per ECMAScript spec
@@ -14761,12 +14792,17 @@ startExecution:
 		case OpGetOwnKeys:
 			destReg := code[ip]
 			objReg := code[ip+1]
-			ip += 2
+			proxyFlagReg := code[ip+2]
+			ip += 3
 
 			objValue := registers[objReg]
 
 			// Get object keys based on object type
 			var keys []string
+			// sawProxy: a Proxy lies on the chain, so for-in re-checks each key
+			// with OpForInHasKey rather than OpIn. forInErr: a trap threw.
+			var sawProxy bool
+			var forInErr error
 			switch objValue.Type() {
 			case TypeObject:
 				// Enumerate own and inherited enumerable string-named properties (for-in semantics)
@@ -14826,7 +14862,7 @@ startExecution:
 					}
 					if pv.Type() != TypeObject {
 						// A function, array, Map... further up the chain.
-						keys = vm.appendForInChainKeys(pv, seen, keys)
+						keys, sawProxy, forInErr = vm.appendForInChainKeys(pv, seen, keys)
 						break
 					}
 					cur = pv.AsPlainObject()
@@ -15035,15 +15071,30 @@ startExecution:
 						cur = pv.AsPlainObject()
 					}
 				}
+			case TypeProxy:
+				// EnumerateObjectProperties through the proxy's traps
+				// (ownKeys, getOwnPropertyDescriptor, getPrototypeOf).
+				frame.ip = ip
+				sawProxy = true
+				keys, forInErr = vm.forInKeysFromProxy(objValue)
 			default:
 				// For primitive types, return empty array
 				keys = []string{}
 			}
 			// Every kind but a plain object (whose walk is above) gets its
 			// inherited enumerable keys here.
-			if t := objValue.Type(); t != TypeObject && t != TypeProxy && (objValue.IsObject() || objValue.IsCallable()) {
-				keys = vm.appendInheritedForInKeys(objValue, keys)
+			if t := objValue.Type(); forInErr == nil && t != TypeObject && t != TypeProxy && (objValue.IsObject() || objValue.IsCallable()) {
+				keys, sawProxy, forInErr = vm.appendInheritedForInKeys(objValue, keys)
 			}
+			if forInErr != nil {
+				vm.throwForInError(frame, ip, forInErr)
+				if !vm.unwinding {
+					ip = frame.ip
+					continue
+				}
+				return InterpretRuntimeError, Undefined
+			}
+			registers[proxyFlagReg] = BooleanValue(sawProxy)
 
 			// Convert string keys to Value array
 			keyValues := make([]Value, len(keys))
@@ -15054,6 +15105,22 @@ startExecution:
 			// Create array with the keys
 			keysArray := NewArrayWithArgs(keyValues)
 			registers[destReg] = keysArray
+
+		case OpForInHasKey:
+			destReg := code[ip]
+			keyReg := code[ip+1]
+			objReg := code[ip+2]
+			ip += 3
+			present, perr := vm.forInKeyPresent(registers[objReg], registers[keyReg].ToString())
+			if perr != nil {
+				vm.throwForInError(frame, ip, perr)
+				if !vm.unwinding {
+					ip = frame.ip
+					continue
+				}
+				return InterpretRuntimeError, Undefined
+			}
+			registers[destReg] = BooleanValue(present)
 
 		case OpArraySlice:
 			destReg := code[ip]
@@ -21600,7 +21667,12 @@ func (vm *VM) resumeAsyncFunctionWithException(promiseObj *PromiseObject, except
 	vm.restoreFrameWithObjects(promiseObj.Frame.withObjects)
 
 	// Throw the exception at the await point
-	// This will be handled by the VM's exception handling system
+	// This will be handled by the VM's exception handling system.
+	// The body's own pending completion must be installed BEFORE throwing:
+	// entering a finally block stashes the thrown value in vm.pendingAction/
+	// pendingValue, and installing the body's state afterwards wiped it, so
+	// `try { await rejected } finally {}` resolved instead of rethrowing.
+	callerPending := vm.enterAsyncBody(promiseObj)
 	vm.throwException(exception)
 
 	// Check if the exception unwound all frames (uncaught exception), OR
@@ -21631,11 +21703,11 @@ func (vm *VM) resumeAsyncFunctionWithException(promiseObj *PromiseObject, except
 		vm.frameCount = savedFrameCount
 		vm.regDir.popTo(savedRegMark)
 		promiseObj.Frame = nil
+		vm.leaveAsyncBody(callerPending)
 		return Undefined, exceptionError{exception: exc}
 	}
 
 	// Execute the VM run loop - it will return when the exception is handled or propagates
-	callerPending := vm.enterAsyncBody(promiseObj)
 	status, result := vm.run()
 	vm.leaveAsyncBody(callerPending)
 
